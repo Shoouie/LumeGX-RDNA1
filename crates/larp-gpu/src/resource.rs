@@ -2776,7 +2776,12 @@ fn host_texture(
                     && crate::heaps::small()
                     && crate::poolheap::alias_pool_high()
                 {
-                    crate::poolheap::stay_on_card(host, &t);
+                    // (Below the pool: a heap needs one unbroken stretch of the card's memory,
+                    // and the system moves only what ranks lower out of its way. Ranked alike,
+                    // these lay all over the card and a new pool went to the PC's memory with
+                    // room free: frames of 126 to 136 ms against 37 to 55, RX 5700 XT.)
+                    use windows::Win32::Graphics::Direct3D12::D3D12_RESIDENCY_PRIORITY_HIGH;
+                    crate::poolheap::rank(host, &t, D3D12_RESIDENCY_PRIORITY_HIGH);
                 }
             }
             name(&t, !casts.is_empty());

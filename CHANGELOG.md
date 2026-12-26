@@ -37,6 +37,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Launcher
 
 #### Added
+- **RDNative (experimental driver), for RX 5000 cards only and off until you turn it on.** It takes the place of AMD's Direct3D driver, for this game alone. It is a separate closed-source program, not part of LumeGX and not in its ZIP: **Tools** > **Get it** downloads its latest release from [its own page](https://github.com/SonicRaT/RDNative/releases), checks the SHA-256 and asks whether to turn it on. One switch turns it off again, **Remove** deletes it, and a newer version is only named, never taken by itself. It can crash the game or lose the graphics card, which then needs a restart of the PC; the launcher turns it off after a lost card. The first start with it takes minutes, and more frames are not promised. Tried only on the RX 5700 XT with 8 GB. Its own logs go into the logs' zip. [How to get it, turn it off and remove it](docs/rdnative.md).
 - **The launcher says how old an AMD graphics driver is.** The Game page shows the driver, its date and whether it is recent. With one that is more than a year old the launcher recommends an update at the start, once a week at most, with the version found and the one recommended; `Don't tell me again` ends it, and you can play all the same. It says nothing for laptop cards, whose drivers come from the PC's maker. An update may not solve everything: players' logs do not show that newer drivers lose the graphics card less often.
 
 #### Changed

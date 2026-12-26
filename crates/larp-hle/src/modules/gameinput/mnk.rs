@@ -39,8 +39,7 @@ use std::time::Instant;
 use super::events::Clicks;
 
 use larp_core::pad::{PadControl, letter_in_layout};
-use windows_sys::Win32::Foundation::{HWND, POINT, RECT};
-use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 use super::{
@@ -97,8 +96,21 @@ pub fn enabled() -> bool {
 
 /// The F10 menu's switch: mouse and keyboard on or off while the title runs. Off lets the
 /// mouse go at once; the camera hook and the raw mouse input stay in place and only act
-/// while it is on.
+/// while it is on. Not on while keys and mouse are the title's own sources
+/// ([`crate::nativekeys`]): this would take the mouse's messages, and nothing would ask for them.
 pub fn set_enabled(on: bool) {
+    set(on, crate::nativekeys::chosen());
+}
+
+fn set(on: bool, native: bool) {
+    static REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let refused = on && native;
+    if REFUSED.swap(refused, Ordering::Relaxed) < refused {
+        tracing::warn!("mouse and keyboard: Darner's stays off, LARP_CONTROLS=native has the keyboard and the mouse");
+    }
+    if refused {
+        return;
+    }
     if ON.swap(on, Ordering::SeqCst) == on {
         return;
     }
@@ -624,100 +636,39 @@ pub fn take_mouse_delta_for_block(block: usize) -> (i32, i32) {
     (dx, dy)
 }
 
-/// Asks for raw mouse input on the title's window (its own thread).
-pub(crate) fn register_raw_mouse(hwnd: HWND) {
-    use windows_sys::Win32::UI::Input::{RAWINPUTDEVICE, RegisterRawInputDevices};
-    if !native_mouse_allowed() || hwnd.is_null() {
-        return;
-    }
+/// The title's window, and with it the mouse's raw input.
+pub(crate) fn window(hwnd: HWND) {
     // SAFETY: a plain query.
-    if !unsafe { wm::GetParent(hwnd) }.is_null() {
+    if !native_mouse_allowed() || hwnd.is_null() || !unsafe { wm::GetParent(hwnd) }.is_null() {
         return;
     }
     GAME_HWND.store(hwnd as usize, Ordering::Relaxed);
-    let rid = RAWINPUTDEVICE {
-        usUsagePage: 0x01,
-        usUsage: 0x02,
-        dwFlags: 0,
-        hwndTarget: hwnd,
-    };
-    // SAFETY: one valid entry for `hwnd`.
-    if unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) } == 0 {
-        tracing::warn!(error = %std::io::Error::last_os_error(), "mouse and keyboard: RegisterRawInputDevices failed");
+    super::rawmouse::ask();
+}
+
+/// `WM_INPUT` and `WM_MOUSEMOVE`: the mouse's motion, while captured.
+pub(crate) fn on_motion(hwnd: HWND, message: u32, lparam: isize) {
+    super::rawmouse::keep(hwnd, false);
+    let by = if message == wm::WM_INPUT {
+        super::rawmouse::read(lparam)
     } else {
-        tracing::info!("mouse and keyboard: raw mouse input on the title's window");
+        super::rawmouse::by_message(hwnd, lparam)
+    };
+    if let Some((dx, dy)) = by {
+        moved(dx, dy);
     }
 }
 
-/// `WM_INPUT`: the mouse's motion, while captured.
-pub(crate) fn on_raw_input(lparam: isize) {
-    use windows_sys::Win32::UI::Input::{
-        GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTHEADER, RID_INPUT,
-        RIM_TYPEMOUSE,
-    };
-    let mut buf = [0u64; 8];
-    let mut size = size_of_val(&buf) as u32;
-    // SAFETY: a buffer large enough for a mouse's `RAWINPUT` (48 bytes).
-    let read = unsafe {
-        GetRawInputData(
-            lparam as HRAWINPUT,
-            RID_INPUT,
-            buf.as_mut_ptr().cast(),
-            &mut size,
-            size_of::<RAWINPUTHEADER>() as u32,
-        )
-    };
-    if read == u32::MAX || (read as usize) < size_of::<RAWINPUTHEADER>() {
-        return;
-    }
-    // SAFETY: 8-byte aligned, holds at least the header.
-    let raw = unsafe { &*(buf.as_ptr() as *const RAWINPUT) };
-    if raw.header.dwType != RIM_TYPEMOUSE {
-        return;
-    }
-    // SAFETY: a mouse's data.
-    let mouse = unsafe { &raw.data.mouse };
-    // Absolute pointers (tablets, remote desktop) give positions, not motion: left out.
-    if (mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0 {
-        RAW_DX.fetch_add(mouse.lLastX, Ordering::Relaxed);
-        RAW_DY.fetch_add(mouse.lLastY, Ordering::Relaxed);
-    }
+/// The captured mouse's motion, for the look hook.
+pub(super) fn moved(dx: i32, dy: i32) {
+    RAW_DX.fetch_add(dx, Ordering::Relaxed);
+    RAW_DY.fetch_add(dy, Ordering::Relaxed);
 }
 
-/// Keeps the cursor inside the window's client area (1 px in).
-pub(crate) fn refresh_cursor_clip(hwnd: HWND) {
-    if !mouse_captured() || hwnd.is_null() {
-        return;
-    }
-    let mut rect = RECT::default();
-    // SAFETY: plain queries on a live window.
-    unsafe {
-        if wm::GetClientRect(hwnd, &mut rect) == 0 {
-            return;
-        }
-        let mut tl = POINT {
-            x: rect.left,
-            y: rect.top,
-        };
-        let mut br = POINT {
-            x: rect.right,
-            y: rect.bottom,
-        };
-        if ClientToScreen(hwnd, &mut tl) == 0 || ClientToScreen(hwnd, &mut br) == 0 {
-            return;
-        }
-        if br.x - tl.x > 4 && br.y - tl.y > 4 {
-            tl.x += 1;
-            tl.y += 1;
-            br.x -= 1;
-            br.y -= 1;
-        }
-        wm::ClipCursor(&RECT {
-            left: tl.x,
-            top: tl.y,
-            right: br.x,
-            bottom: br.y,
-        });
+/// The window moved or changed its size.
+pub(crate) fn on_window_changed(hwnd: HWND) {
+    if mouse_captured() {
+        super::rawmouse::keep(hwnd, true);
     }
 }
 
@@ -743,6 +694,7 @@ fn apply_capture(capture: bool) {
     if CAPTURED.swap(capture, Ordering::SeqCst) == capture {
         return;
     }
+    super::positions::forget();
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);
     let hwnd = GAME_HWND.load(Ordering::Relaxed) as HWND;
@@ -750,12 +702,11 @@ fn apply_capture(capture: bool) {
         // Buttons already down (the click that took it) stay the player's own.
         LATCHED.forget_presses();
         SWALLOWED.store(LATCHED.held(), Ordering::Relaxed);
-        refresh_cursor_clip(hwnd);
+        super::rawmouse::keep(hwnd, true);
         tracing::info!("mouse and keyboard: mouse captured");
     } else {
         SWALLOWED.store(0, Ordering::Relaxed);
-        // SAFETY: lets the cursor go.
-        unsafe { wm::ClipCursor(std::ptr::null()) };
+        super::rawmouse::free();
         tracing::info!(
             cause = mousehook::menu_or_paused_cause(),
             "mouse and keyboard: mouse let go"
@@ -900,6 +851,14 @@ mod tests {
                 ..Default::default()
             })
             .collect()
+    }
+
+    #[test]
+    fn it_is_not_switched_on_beside_the_native_keys() {
+        set(true, true);
+        assert!(!enabled());
+        set(false, true);
+        assert!(!enabled());
     }
 
     #[test]

@@ -100,6 +100,7 @@ fn every_way(card: &Card) {
 
 #[test]
 fn a_grid_of_more_probes_than_a_row_reads_none_past_the_last() {
+    let _one = crate::softdevice::one();
     every_way(&Card::software());
 }
 

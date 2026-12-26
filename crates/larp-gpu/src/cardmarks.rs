@@ -23,7 +23,7 @@
 
 use std::borrow::Cow;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -40,20 +40,54 @@ pub(crate) fn on() -> bool {
 const SLOTS: usize = 8192;
 /// The words of a list, 32 bits each: begun, done.
 const SLOT_BYTES: usize = 8;
+/// Behind them, where [`crate::indirect::sizes_kept`]: four words of a list, what the one indirect dispatch
+/// looked at took its size from ([`Marks::sizes`]): groups in x, y and z, and the count they were made of.
+const SIZES_BYTES: usize = 16;
+/// Those words where the card has copied nothing.
+const NO_SIZES: u32 = u32::MAX;
 /// Marks of a list with a name of their own; those past them share the last one's.
 const NAMED: usize = 1024;
+/// Programs a list keeps inside its marks' works ([`Marks::within`]).
+const WITHIN: usize = 16384;
 /// One mark in this many is written on the card, a list's first and then each so many; the names of
 /// all are kept. A report so names up to as many works for the place the card stood at, for a
 /// quarter of the cost.
 const STEP: u32 = 4;
-/// Programs with a mark on the card of their own, whatever [`STEP`] says: the lamps' shadow masks and what
-/// follows them in one list, where a card stopped and four works were all that could be said.
-const APART: [&str; 4] = ["0a5ecfee6b79e13b", "5cf00dc39042edaf", "495c6013589afd60", "0ea6fac38d096770"];
+/// Works with a mark on the card of their own, whatever [`STEP`] says, by the end of their name: where a card
+/// stopped and four works were all that could be said.
+const APART: [u128; 13] = [
+    // The lamps' shadow masks and what follows them in one list.
+    tail("0a5ecfee6b79e13b"),
+    tail("5cf00dc39042edaf"),
+    tail("495c6013589afd60"),
+    tail("0ea6fac38d096770"),
+    // The sky's mip levels and its atmosphere table: with these the sky's picture before them and the ambient
+    // cube between them have marks too.
+    tail("88994c3496045f51"),
+    tail("e3d5f313df8f0bd0"),
+    // The depth of field's tiles put on the picture, and our works behind them.
+    tail("456f02b52910aabc"),
+    tail("layer: screen probes, the lit colour kept"),
+    tail("layer: the upscaler's evaluation"),
+    tail("layer: upscaler (XeSS)"),
+    tail("layer: NIS sharpening of DLSS's picture"),
+    tail("layer: the second sharpening pass"),
+    tail("layer: the frame's inputs copied for frame generation"),
+];
+
+/// The last 16 bytes of a name, a program's hash or the end of a pass's words, as one number: every mark is
+/// held against all of [`APART`].
+const fn tail(name: &str) -> u128 {
+    match name.as_bytes().last_chunk::<16>() {
+        Some(bytes) => u128::from_le_bytes(*bytes),
+        None => 0,
+    }
+}
 
 /// Whether mark `number` of a list whose marks have these `names` is written on the card.
 fn written(number: u32, names: &[Cow<'static, str>]) -> bool {
     // (A name ends with the program's hash, unless a file of names gives it another.)
-    let apart = |n: u32| names.get(n as usize - 1).is_some_and(|name| APART.iter().any(|hash| name.ends_with(hash)));
+    let apart = |n: u32| names.get(n as usize - 1).is_some_and(|name| APART.contains(&tail(name)));
     number % STEP == 1 || apart(number) || number > 1 && apart(number - 1)
 }
 
@@ -62,7 +96,9 @@ struct Words {
     at: *const AtomicU32,
     gpu: u64,
     /// Holds the memory for the card.
-    _buffer: ID3D12Resource,
+    buffer: ID3D12Resource,
+    /// Whether it goes on with the words of [`SIZES_BYTES`].
+    sizes: bool,
 }
 
 // SAFETY: the memory is never freed and is read and written as atomics; the resource is only held.
@@ -71,10 +107,10 @@ unsafe impl Send for Words {}
 unsafe impl Sync for Words {}
 
 impl Words {
-    fn new(device: &ID3D12Device) -> windows::core::Result<Words> {
+    fn new(device: &ID3D12Device, sizes: bool) -> windows::core::Result<Words> {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
-        let bytes = SLOTS * SLOT_BYTES;
-        const { assert!(SLOTS * SLOT_BYTES == 1 << 16) };
+        let bytes = SLOTS * (SLOT_BYTES + if sizes { SIZES_BYTES } else { 0 });
+        const { assert!(SLOTS * SLOT_BYTES == 1 << 16 && SLOTS * SIZES_BYTES == 2 << 16) };
         // SAFETY: a plain allocation, kept for the run: a heap over it lives as long as the device.
         let at = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) };
         if at.is_null() {
@@ -101,13 +137,24 @@ impl Words {
         let buffer = buffer.ok_or_else(windows::core::Error::empty)?;
         // SAFETY: a plain query.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        Ok(Words { at: at.cast(), gpu, _buffer: buffer })
+        Ok(Words { at: at.cast(), gpu, buffer, sizes })
     }
 
     /// Slot `slot`'s words: begun, done.
     fn of(&self, slot: u32) -> [&AtomicU32; 2] {
         // SAFETY: inside the allocation, which stays.
         [0, 1].map(|i| unsafe { &*self.at.add(slot as usize * 2 + i) })
+    }
+
+    /// Where slot `slot`'s four words of [`SIZES_BYTES`] begin.
+    fn sizes_at(slot: u32) -> usize {
+        SLOTS * SLOT_BYTES + slot as usize * SIZES_BYTES
+    }
+
+    /// Those words. None: this memory has none.
+    fn sizes_of(&self, slot: u32) -> Option<[&AtomicU32; 4]> {
+        // SAFETY: inside the allocation, which was made with them and stays.
+        self.sizes.then(|| [0, 1, 2, 3].map(|i| unsafe { &*self.at.add(Self::sizes_at(slot) / 4 + i) }))
     }
 }
 
@@ -116,7 +163,7 @@ fn words() -> Option<&'static Words> {
     WORDS
         .get_or_init(|| {
             let host = crate::host::host()?;
-            Words::new(&host.device)
+            Words::new(&host.device, crate::indirect::sizes_kept())
                 .inspect_err(|e| tracing::warn!(error = %e, "card marks: no memory for them; a lost card's work is not named"))
                 .ok()
         })
@@ -128,12 +175,27 @@ struct Row {
     slot: u32,
     /// The marks' names; mark `i` is number `i + 1`.
     names: Mutex<Vec<Cow<'static, str>>>,
+    /// Programs inside a mark's work, each with the mark's number ([`Marks::within`]).
+    within: Mutex<Vec<(u32, &'static str)>>,
     /// The number its last mark has, the close's; 0 while it is open.
     closed: AtomicU32,
     /// The submission it went in (0: none since its reset), its place in it and the host queue.
     sent: Mutex<(u64, u32, usize)>,
     /// One of the layer's own lists ([`layer`]), which nothing says is finished.
     layer: bool,
+    /// The list copies its words of [`SIZES_BYTES`].
+    sizes: AtomicBool,
+}
+
+impl Row {
+    /// Nothing is copied yet, for a list that copies them.
+    fn no_sizes(&self, words: &Words) {
+        if self.sizes.load(Relaxed) {
+            for word in words.sizes_of(self.slot).into_iter().flatten() {
+                word.store(NO_SIZES, Relaxed);
+            }
+        }
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -175,7 +237,7 @@ fn take(words: &Words, layer: bool) -> Option<std::sync::Arc<Row>> {
     for word in words.of(slot) {
         word.store(0, Relaxed);
     }
-    let row = std::sync::Arc::new(Row { slot, names: Mutex::default(), closed: AtomicU32::new(0), sent: Mutex::default(), layer });
+    let row = std::sync::Arc::new(Row { slot, names: Mutex::default(), within: Mutex::default(), closed: AtomicU32::new(0), sent: Mutex::default(), layer, sizes: AtomicBool::new(false) });
     table.rows[slot as usize] = Some(row.clone());
     Some(row)
 }
@@ -201,6 +263,27 @@ impl Marks {
         if written {
             write(words, row.slot, list, number);
         }
+    }
+
+    /// The work marked last runs `program` too, one of many in it (a batch of mesh records): kept for a
+    /// report, in the order recorded, with nothing written on the card (`LARP_LOST_LOOK`).
+    pub(crate) fn within(&self, program: &'static str) {
+        let Some(row) = self.row() else { return };
+        let number = lock(&row.names).len() as u32;
+        let mut within = lock(&row.within);
+        if number != 0 && within.len() < WITHIN && within.last() != Some(&(number, program)) {
+            within.push((number, program));
+        }
+    }
+
+    /// Where the list is to copy the sizes of the indirect dispatch looked at, right before it: the buffer
+    /// and the byte, room for four words. None: the list has no marks, or the memory no room for them.
+    pub(crate) fn sizes(&self) -> Option<(&'static ID3D12Resource, u64)> {
+        let (words, row) = (words()?, self.row()?);
+        words.sizes_of(row.slot)?;
+        row.sizes.store(true, Relaxed);
+        row.no_sizes(words);
+        Some((&words.buffer, Words::sizes_at(row.slot) as u64))
     }
 
     /// `list` is about to be closed.
@@ -229,6 +312,7 @@ impl Marks {
         if let Some(row) = self.row() {
             *lock(&row.names) = vec![Cow::Borrowed("layer: a list's barriers alone, its work lost or left out for want of memory")];
             row.closed.store(2, Relaxed);
+            row.sizes.store(false, Relaxed);
         }
     }
 
@@ -239,6 +323,7 @@ impl Marks {
             for word in words.of(row.slot) {
                 word.store(0, Relaxed);
             }
+            row.no_sizes(words);
             *lock(&row.sent) = (number, place as u32, queue);
         }
     }
@@ -255,7 +340,9 @@ impl Marks {
     pub(crate) fn reset(&self) {
         let (Some(words), Some(row)) = (words(), self.row()) else { return };
         lock(&row.names).clear();
+        lock(&row.within).clear();
         row.closed.store(0, Relaxed);
+        row.sizes.store(false, Relaxed);
         *lock(&row.sent) = (0, 0, 0);
         for word in words.of(row.slot) {
             word.store(0, Relaxed);
@@ -306,6 +393,8 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     });
 }
 
+static COPIES_MARKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// [`layer`] for `list` of the copy queue's, where the device can write words there. (A report has it
 /// among the graphics queue's, which waits for it, by this name.)
 pub(crate) fn copies(list: &ID3D12GraphicsCommandList) {
@@ -321,7 +410,8 @@ pub(crate) fn copies(list: &ID3D12GraphicsCommandList) {
         asked && o.WriteBufferImmediateSupportFlags.0 & D3D12_COMMAND_LIST_SUPPORT_FLAG_COPY.0 != 0
     };
     if on() && *CAN.get_or_init(can) {
-        layer(list, true, "layer: copies from upload memory, on the copy queue");
+        layer(list, true, COPIES);
+        COPIES_MARKED.store(true, Relaxed);
     }
 }
 
@@ -362,6 +452,8 @@ struct Stand {
     closed: u32,
     /// Of the work begun and not finished, or for a list not begun its first.
     names: Vec<String>,
+    /// Its words of [`SIZES_BYTES`], if it copies them.
+    sizes: Option<[u32; 4]>,
 }
 
 /// Of a list's works those that may be begun and not finished.
@@ -371,8 +463,76 @@ fn open<'a>(begun: u32, done: u32, closed: u32, names: &'a [Cow<'static, str>]) 
     names.get(from as usize - 1..(to as usize).min(names.len())).unwrap_or_default()
 }
 
+/// What stands between a mark's name and its work's programs ([`with_programs`]).
+pub(crate) const PROGRAMS: &str = " [programs, ";
+/// The characters of a line: a crash record cuts longer ones.
+const WIDE: usize = 1_400;
+const ON: &str = "card marks: (goes on) ";
+
+/// Whether `line` is the rest of the one before it.
+pub(crate) fn goes_on(line: &str) -> bool {
+    line.starts_with(ON)
+}
+
+/// `line` in lines short enough for a crash record, parted at spaces.
+fn parted(line: &str) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    for word in line.split_inclusive(' ') {
+        if lines[lines.len() - 1].len() + word.len() > WIDE {
+            lines.push(ON.to_owned());
+        }
+        lines.last_mut().expect("one at least").push_str(word);
+    }
+    lines
+}
+
+/// The name `name` of mark `number` with the programs `within` its work, if any were kept.
+fn with_programs(name: &str, number: u32, within: &[(u32, &'static str)]) -> String {
+    let short = |program: &str| program.trim_start_matches("draws: ").replace("-records", "").replace("vertex ", "").replace("mesh ", "").replace(" + pixel ", "+");
+    let programs: Vec<String> = within.iter().filter(|w| w.0 == number).map(|w| short(w.1)).collect();
+    if programs.is_empty() { name.to_owned() } else { format!("{name}{PROGRAMS}{} in turn: {}]", programs.len(), programs.join("; ")) }
+}
+
 /// The most works of a list a line names.
 const SAID: usize = 12;
+
+/// The name of the copy queue's lists ([`copies`]).
+const COPIES: &str = "layer: copies from upload memory, on the copy queue";
+
+/// Of the copy queue's lists sent and not finished how many there are, and the first: its submission and
+/// whether the card began it. None: the marks could not be read, or the queue's lists have none.
+pub(crate) fn first_copies() -> Option<(usize, Option<(u64, bool)>)> {
+    // (Asked once a list of the queue had words.)
+    if !on() || !COPIES_MARKED.load(Relaxed) {
+        return None;
+    }
+    let all = stands()?;
+    let copies: Vec<&Stand> = all.iter().filter(|s| s.names.first().is_some_and(|n| n == COPIES)).collect();
+    Some((copies.len(), copies.first().map(|s| (s.submission, s.begun != 0))))
+}
+
+/// Which of the places with a switch of its own ([`crate::losslearned`]) the card stands at.
+pub(crate) fn stands_at() -> Option<crate::losslearned::Place> {
+    if on() { place_of(&stands()?) } else { None }
+}
+
+/// By the first list begun and not finished, if a mark or two of works are open in it (more are no
+/// place); with none begun, by the first in line.
+fn place_of(all: &[Stand]) -> Option<crate::losslearned::Place> {
+    use crate::losslearned::Place;
+    let Some(first) = all.iter().find(|s| s.begun != 0) else {
+        return all.first().filter(|s| s.names.first().is_some_and(|n| n == COPIES)).map(|_| Place::Copies);
+    };
+    let has = |program: &str| first.names.len() <= 8 && first.names.iter().any(|n| n.contains(program));
+    if has(crate::indirect::WINDOWS) {
+        Some(Place::Windows)
+    } else if has("25ebc92075b62822") {
+        // (`VS_TiledLighting`: draws in a row share one name, the first one's.)
+        Some(Place::Light)
+    } else {
+        None
+    }
+}
 
 fn stands() -> Option<Vec<Stand>> {
     let words = words()?;
@@ -395,8 +555,11 @@ fn stands() -> Option<Vec<Stand>> {
             let names = row.names.try_lock().ok()?;
             // Mark `done` was reached with all before it finished: its own work is the first not finished.
             // (Those up to the next mark written may have begun with the last.)
-            let names = open(begun, done, closed, &names).iter().map(|n| n.to_string()).collect();
-            Some(Stand { queue, submission, place, begun, done, closed, names })
+            let within = row.within.try_lock().ok()?;
+            let from = done.max(1);
+            let names = open(begun, done, closed, &names).iter().zip(from..).map(|(n, at)| with_programs(n, at, &within)).collect();
+            let sizes = words.sizes_of(row.slot).filter(|_| row.sizes.load(Relaxed)).map(|s| s.map(|w| w.load(Relaxed)));
+            Some(Stand { queue, submission, place, begun, done, closed, names, sizes })
         })
         .collect();
     all.sort_by_key(|s| (s.queue, s.submission, s.place));
@@ -422,6 +585,16 @@ fn place(place: u32) -> String {
     }
 }
 
+/// What the card had copied of the sizes of the indirect dispatch looked at.
+fn sizes_said([x, y, z, count]: [u32; 4]) -> String {
+    let of = crate::indirect::SIZES_OF;
+    if [x, y, z, count] == [NO_SIZES; 4] {
+        return format!("no sizes of compute {of} arrived: not reached, or not written out in time");
+    }
+    let count = if count == NO_SIZES { "not read".to_owned() } else { count.to_string() };
+    format!("compute {of} was given {x} x {y} x {z} groups, made of a count of {count} (32 a group; at most 163840 are expected)")
+}
+
 fn told(all: &[Stand]) -> Vec<String> {
     let mut lines = Vec::new();
     for queue in all.chunk_by(|a, b| a.queue == b.queue) {
@@ -441,10 +614,13 @@ fn told(all: &[Stand]) -> Vec<String> {
                 format!("{} | ({} more) | {}", head.join(" | "), s.names.len() - SAID, tail.join(" | "))
             };
             let place = place(s.place);
-            lines.push(format!(
+            lines.extend(parted(&format!(
                 "card marks: {name} queue, submission {}, {place}: done up to mark {} of {}, begun up to {}; not finished: {names}",
                 s.submission, s.done, s.closed, s.begun
-            ));
+            )));
+            if let Some(sizes) = s.sizes {
+                lines.push(format!("card marks: {name} queue, submission {}, {place}: {}", s.submission, sizes_said(sizes)));
+            }
         }
         if let Some(next) = queue.iter().find(|s| s.begun == 0) {
             lines.push(format!(
@@ -467,7 +643,31 @@ mod tests {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 
     fn stand(submission: u64, place: u32, begun: u32, done: u32, names: &[&str]) -> Stand {
-        Stand { queue: crate::queues::GRAPHICS, submission, place, begun, done, closed: 9, names: names.iter().map(|n| n.to_string()).collect() }
+        Stand { queue: crate::queues::GRAPHICS, submission, place, begun, done, closed: 9, names: names.iter().map(|n| n.to_string()).collect(), sizes: None }
+    }
+
+    #[test]
+    fn a_report_says_the_sizes_the_card_was_given() {
+        let at = |sizes| Stand { sizes: Some(sizes), ..stand(7, 8, 1, 1, &["compute ba8d7e9186d13c60"]) };
+        let line = |sizes| told(&[at(sizes)])[2].clone();
+        assert_eq!(told(&[at([12, 1, 1, 371])]).len(), 3);
+        assert_eq!(
+            line([12, 1, 1, 371]),
+            "card marks: graphics queue, submission 7, list 8: compute ba8d7e9186d13c60 was given 12 x 1 x 1 groups, made of a \
+             count of 371 (32 a group; at most 163840 are expected)"
+        );
+        assert!(line([1 << 27, 1, 1, NO_SIZES]).contains("given 134217728 x 1 x 1 groups, made of a count of not read"));
+        assert!(line([NO_SIZES; 4]).ends_with("no sizes of compute ba8d7e9186d13c60 arrived: not reached, or not written out in time"));
+        // Of a list not begun, and of one without them, nothing.
+        assert_eq!(told(&[Stand { begun: 0, done: 0, ..at([12, 1, 1, 371]) }]).len(), 2);
+        assert_eq!(told(&[stand(7, 8, 1, 1, &["compute a"])]).len(), 2);
+    }
+
+    #[test]
+    fn the_sizes_lie_behind_the_marks_words() {
+        assert_eq!(Words::sizes_at(0), SLOTS * SLOT_BYTES);
+        assert_eq!(Words::sizes_at(SLOTS as u32 - 1) + SIZES_BYTES, SLOTS * (SLOT_BYTES + SIZES_BYTES));
+        assert_eq!(SLOTS * (SLOT_BYTES + SIZES_BYTES) % (1 << 16), 0, "a heap over memory is of whole 64 KB");
     }
 
     #[test]
@@ -479,6 +679,25 @@ mod tests {
         assert!(lines[1].contains("submission 7, list 2: done up to mark 3 of 9, begun up to 4; not finished: layer: a pass | compute b"), "{lines:?}");
         assert!(lines[2].contains("submission 7, list 3: draws: c"), "{lines:?}");
         assert_eq!(told(&[]), ["card marks: every list sent was finished"]);
+    }
+
+    /// Names and marks as players' reports had them.
+    #[test]
+    fn a_stand_is_a_place_with_a_switch_or_none() {
+        use crate::losslearned::Place;
+        let copies = stand(25629, 0, 0, 0, &[COPIES]);
+        let next = stand(25629, 1, 0, 0, &["compute b4db8c3785b6fbc5"]);
+        assert_eq!(place_of(&[copies.clone(), next.clone()]), Some(Place::Copies));
+        assert_eq!(place_of(&[next.clone(), copies.clone()]), None, "not the first in line");
+        let windows = ["compute 5741294cf872ffb9", "compute f11c3ddeaeb7d602", "compute a1f6cdf8874960a9", "draws: vertex 81749e9de9a48b7b + pixel a09dcf112c9345a7"];
+        assert_eq!(place_of(&[stand(7, 31, 1, 1, &windows), copies.clone()]), Some(Place::Windows));
+        assert_eq!(place_of(&[stand(7, 31, 1, 1, &windows[..2])]), None);
+        let light = ["draws: vertex cb47fdb3b37b7880 + pixel b335d5633b1ed53f", "draws: vertex 25ebc92075b62822 + pixel 1cd9bc634417a981"];
+        assert_eq!(place_of(&[stand(7, 31, 1, 1, &light)]), Some(Place::Light));
+        assert_eq!(place_of(&[stand(7, 30, 1, 1, &["compute a"]), stand(7, 31, 1, 1, &light)]), None, "a list before it is open");
+        let many: Vec<&str> = std::iter::repeat_n("compute a", 8).chain([light[1]]).collect();
+        assert_eq!(place_of(&[stand(7, 31, 9, 1, &many)]), None);
+        assert_eq!(place_of(&[]), None);
     }
 
     #[test]
@@ -496,6 +715,62 @@ mod tests {
         assert_eq!(said(3, 3, 8, &mixed), ["compute 0a5ecfee6b79e13b"]);
         assert_eq!(said(5, 5, 8, &mixed), ["compute d", "compute e", "compute f"]);
         assert_eq!(said(0, 0, 8, &mixed), ["compute a", "compute b"]);
+    }
+
+    #[test]
+    fn the_first_works_of_the_sky_are_told_apart() {
+        let names = [
+            "draws: vertex 88dc833624e2c5ec + pixel a7cfe758751c20aa",
+            "compute 88994c3496045f51",
+            "compute fb9c7f430da14c4c",
+            "compute e3d5f313df8f0bd0",
+            "compute 5fae02b711504eee",
+            "compute a64f464c720ebaed",
+        ]
+        .map(Cow::Borrowed);
+        assert_eq!((1..=6).filter(|&n| written(n, &names)).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
+        // Two real losses stood at 1 and could name all four.
+        for n in 1..=4 {
+            assert_eq!(open(n, n, 7, &names), &names[n as usize - 1..n as usize]);
+        }
+    }
+
+    #[test]
+    fn the_works_behind_the_depth_of_field_are_told_apart() {
+        let names = [
+            "compute a",
+            "compute b",
+            "compute c",
+            "compute d",
+            "draws: vertex e732a8b4bea4c0dd + pixel 456f02b52910aabc",
+            "layer: screen probes, the lit colour kept",
+            "layer: the upscaler's evaluation",
+            "layer: NIS sharpening of DLSS's picture",
+            "layer: the frame's inputs copied for frame generation",
+            "compute e",
+            "compute f",
+        ]
+        .map(Cow::Borrowed);
+        assert_eq!((1..=11).filter(|&n| written(n, &names)).collect::<Vec<_>>(), [1, 5, 6, 7, 8, 9, 10]);
+        // A real loss stood at 5 of 9 and could name all four.
+        for n in 5..=8 {
+            assert_eq!(open(n, n, 9, &names), &names[n as usize - 1..n as usize]);
+        }
+        assert!(!APART.contains(&0), "each is 16 bytes or longer");
+        assert!(!APART.contains(&tail("layer: a")) && !APART.contains(&tail("")));
+    }
+
+    #[test]
+    fn the_programs_of_a_batch_are_named_with_its_mark() {
+        let within = [(3, "draws: vertex a-records"), (5, "draws: vertex b-records + pixel c"), (5, "mesh a")];
+        assert_eq!(with_programs("batch, draws", 5, &within), "batch, draws [programs, 2 in turn: b+c; a]");
+        // A full batch: nothing is cut in a crash record, which takes 1,500 characters a line.
+        let program: &'static str = "draws: vertex f2b41c6914a39f9f-records + pixel e6bc7adbe2d3542b";
+        let full = with_programs("batch, draws", 1, &[(1, program); 128]);
+        let lines = told(&[stand(1, 1, 1, 1, &[&full])]);
+        assert!(lines.len() <= 6 && lines.iter().all(|l| l.len() <= 1_500), "{}", lines.len());
+        assert_eq!(lines.join("").matches("f2b41c6914a39f9f+e6bc7adbe2d3542b").count(), 128);
+        assert_eq!(with_programs("batch, draws", 4, &within), "batch, draws");
     }
 
     #[test]
@@ -612,8 +887,9 @@ mod tests {
     /// inside a submission, the second list is not begun and the first is done.
     #[test]
     fn the_words_say_how_far_a_queue_came() {
+        let _one = crate::softdevice::one();
         let b = Bench::new(true);
-        let words = Words::new(&b.device).expect("the software device takes a heap over our memory");
+        let words = Words::new(&b.device, false).expect("the software device takes a heap over our memory");
         let ((_a, one), (_b, two)) = (b.list(), b.list());
         write(&words, 0, &one, 1);
         // SAFETY: open lists of ours.
@@ -630,6 +906,33 @@ mod tests {
         assert_eq!(words.of(1).map(|w| w.load(Relaxed)), [0, 0]);
         b.run(&two, 2);
         assert_eq!(words.of(1).map(|w| w.load(Relaxed)), [1, 1]);
+    }
+
+    /// The sizes come to their own list's four words, and no others change.
+    #[test]
+    fn the_card_copies_the_sizes_behind_the_words() {
+        let _one = crate::softdevice::one();
+        let b = Bench::new(true);
+        let words = Words::new(&b.device, true).expect("the software device takes a heap over our memory");
+        for slot in 0..3 {
+            for word in words.sizes_of(slot).expect("made with them") {
+                word.store(NO_SIZES, Relaxed);
+            }
+        }
+        let ((_a, one), (_b, two)) = (b.list(), b.list());
+        // SAFETY: open lists of ours, closed before they run. (Each of the first 64 dwords is 0 + 1 + .. + 7 then.)
+        unsafe {
+            one.Dispatch(1, 1, 1);
+            one.Close().expect("closed");
+            crate::indirect::copy_sizes(&two, (&words.buffer, Words::sizes_at(1) as u64), (&b.buffer, 248), Some((&b.buffer, 16)));
+            two.Close().expect("closed");
+        }
+        b.run(&one, 1);
+        b.run(&two, 2);
+        let read = |slot| words.sizes_of(slot).expect("made with them").map(|w| w.load(Relaxed));
+        assert_eq!(read(1), [28, 28, 0, 28], "three dwords from the 62nd on, and the counter's");
+        assert_eq!([read(0), read(2)], [[NO_SIZES; 4]; 2]);
+        assert_eq!(words.of(1).map(|w| w.load(Relaxed)), [0, 0]);
     }
 
     /// The copy queue's lists write the words too, where the device says so ([`copies`]).
@@ -649,7 +952,7 @@ mod tests {
                 b.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: kind, ..Default::default() }).expect("a queue");
             let alloc: ID3D12CommandAllocator = b.device.CreateCommandAllocator(kind).expect("a pool");
             let list: ID3D12GraphicsCommandList = b.device.CreateCommandList(0, kind, &alloc, None).expect("a list");
-            let words = Words::new(&b.device).expect("a heap over our memory");
+            let words = Words::new(&b.device, false).expect("a heap over our memory");
             write(&words, 0, &list, 1);
             list.Close().expect("closed");
             queue.ExecuteCommandLists(&[Some(list.cast().expect("a list"))]);
@@ -721,7 +1024,7 @@ mod tests {
         // `LARP_MARKS_BARRIERS=1`: each dispatch waited for by the next, as most of the title's are.
         let barriers = std::env::var("LARP_MARKS_BARRIERS").is_ok_and(|v| v.trim() == "1");
         let b = Bench::new(false);
-        let words = Words::new(&b.device).expect("a heap over our memory");
+        let words = Words::new(&b.device, false).expect("a heap over our memory");
         let mut times: [[Vec<f64>; 2]; 2] = Default::default();
         // SAFETY: plain creations and reads of mapped memory after the lists have run.
         unsafe {

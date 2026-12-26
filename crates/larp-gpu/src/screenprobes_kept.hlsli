@@ -32,6 +32,9 @@ static const uint KEPT_SKY_WAS = KEPT_STATE + 88;
 static const uint KEPT_OUTSIDE = KEPT_STATE + 116;
 // - how often what was kept was dropped for an hour skipped, for the log (`simple::DROPPED`).
 static const uint KEPT_DROPPED = KEPT_STATE + 120;
+// - how many of last frame's probes near the camera (TOLD_NEAR) stood outside (low half) and in rooms (high half), lit or not:
+//   with SIMPLE_GLARE, for the processor (`simple::glare`).
+static const uint KEPT_VIEW = KEPT_STATE + 124;
 // The share of the light kept that a probe takes (under 1: our own light in it cannot grow without end).
 static const float KEPT_SHARE = 0.9;
 // A slot's share of the new light a tick, and what bounds that: a pixel's to so many times the mean of its slot's others
@@ -224,6 +227,12 @@ void kept_find(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 groupshared float4 kept_out[64];
 groupshared float4 kept_in[64];
 groupshared uint kept_rooms;
+#ifdef SIMPLE_GLARE
+groupshared uint kept_view;
+// A bit of a probe's word: what stands near the camera and is no person and no vehicle.
+static const uint TOLD_NEAR = 8;
+static bool told_near = false;
+#endif
 
 // Once a frame, for every probe: the held means from what the probes' ways ended on last frame, the sky cube's levels,
 // the clock. Where most of the surfaces that stay in view have, from one frame to the next, clearly more or less light
@@ -235,13 +244,24 @@ void kept_means(uint gi : SV_GroupIndex)
     float4 o = 0, s = 0;
     uint rooms = 0;
     if (gi == 0) kept_rooms = 0;
+#ifdef SIMPLE_GLARE
+    if (gi == 0) kept_view = 0;
+    uint view = 0;
+#endif
     GroupMemoryBarrierWithGroupSync();
     for (uint i = gi; i < KEPT_PROBES; i += 64) {
         uint2 w = sky.Load2(KEPT_PROBES_AT + i * 8);
+#ifdef SIMPLE_GLARE
+        if ((w.y & TOLD_NEAR) != 0) view += (w.y & 1) + ((w.y & 2) << 15);
+        w.y &= 7;
+#endif
         if (w.y == 1) o += float4(un_e5(w.x), 1);
         if (w.y == 2) s += float4(un_e5(w.x), 1);
         if ((w.y & 2) != 0) rooms = 1;
     }
+#ifdef SIMPLE_GLARE
+    InterlockedAdd(kept_view, view);
+#endif
     if (rooms != 0) InterlockedOr(kept_rooms, 1);
     kept_out[gi] = o;
     kept_in[gi] = s;
@@ -254,6 +274,9 @@ void kept_means(uint gi : SV_GroupIndex)
         GroupMemoryBarrierWithGroupSync();
     }
     if (gi != 0) return;
+#ifdef SIMPLE_GLARE
+    sky.Store(KEPT_VIEW, kept_view);
+#endif
     CubeLevels cube = cube_levels();
     sky.Store4(KEPT_CUBE, asuint(float4(cube.ground, cube.sky)));
     float day = (g4_flags & G4_CUBE) != 0 ? daylight_gate() : 0;
@@ -734,6 +757,10 @@ void air_told(uint p, bool active, bool inside) {
         bool known = active && air_got > 0;
         float3 mean = 0;
         for (uint i = 0; i < 6; i++) mean += air_faces[i] / 6;
+#ifdef SIMPLE_GLARE
+        sky.Store2(KEPT_PROBES_AT + p / every * 8, uint2(known ? e5(mean) : 0, active ? (inside ? 2 : 1) | (known ? 0 : 4) | (told_near ? TOLD_NEAR : 0) : 0));
+#else
         sky.Store2(KEPT_PROBES_AT + p / every * 8, uint2(known ? e5(mean) : 0, active ? (inside ? 2 : 1) | (known ? 0 : 4) : 0));
+#endif
     }
 }

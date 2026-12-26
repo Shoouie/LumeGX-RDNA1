@@ -622,3 +622,32 @@ fn a_dim_room_after_a_cut_has_its_light() {
         println!("dim room after a cut, {what}: {got:.4?}, should be {should:.4?}: {:+.2} / {:+.2} EV", (got[0] / should[0]).log2(), (got[1] / should[1]).log2());
     }
 }
+
+/// A leaf of the window, on its outer side and so marked as outside like the title's sashes, seen from the room by day: with
+/// the camera known to be in a room (`glare::HY_ROOM`) its inner side is lit about as it should be, and not from the street;
+/// the room about it has the light it had.
+#[test]
+#[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored simple::street"]
+fn a_sash_seen_from_the_room_is_lit_as_the_room() {
+    let leafed = || {
+        let mut s = day_house();
+        s.solids.push(Solid([3.4, 5.09, 1.0], [4.4, 5.13, 2.3], 0.7));
+        s
+    };
+    let leaf: Box3 = ([3.45, 5.05, 1.05], [4.35, 5.11, 2.25], [0.0, -1.0, 0.0]);
+    let should = leafed().truth([3.9, 5.09, 1.65], leaf.2, 1.0);
+    let got = [0, simple::glare::HY_ROOM].map(|bits| {
+        let mut b = Bench::of(Way::Simple, 1.0, leafed());
+        b.openings = vec![WINDOW];
+        b.bits = bits;
+        let seen = b.look(FACING.0, FACING.1);
+        let room = b.stay_at(&seen, 90, at(LIT_ROOM));
+        (mean_at(&seen, &b.means, leaf), room)
+    });
+    println!("a window's leaf from the room: as outside {:.3}, as the room {:.3}, should be {should:.3}; the room {:.3?} and {:.3?}", got[0].0, got[1].0, got[0].1, got[1].1);
+    assert!(far(got[1].0, should) < 2.5, "{:.3} against {should:.3}", got[1].0);
+    assert!(far(got[1].0, should) < far(got[0].0, should), "no nearer than before");
+    for i in 0..2 {
+        assert!(far(got[0].1[i], got[1].1[i]) < 1.1, "{}: the room's own light changed", PLACES[i]);
+    }
+}

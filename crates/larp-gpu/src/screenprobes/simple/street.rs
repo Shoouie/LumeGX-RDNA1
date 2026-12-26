@@ -334,6 +334,8 @@ struct Bench {
     sets: u32,
     /// The openings the trace of the lighting set takes light from, a quad each.
     openings: Vec<[V3; 4]>,
+    /// Bits of the pass's word a test asks for beside the bench's own.
+    bits: u32,
     /// The light store of the normal light, its fill's programs and the title's cache's constants.
     store: Option<(ID3D12Resource, [ID3D12PipelineState; 2], Vec<u8>)>,
     /// The probes' light of the frame before as the title's resolve has it.
@@ -368,7 +370,7 @@ impl Bench {
     }
     fn on(card: Card, way: Way, day: f32, scene: Scene) -> Bench {
         let text = match way {
-            Way::Simple => tried(super::mended().to_owned() + &super::text(true, false, false)),
+            Way::Simple => tried(super::mended().to_owned() + super::glare::define(true) + &super::text(true, false, false)),
             Way::Glowing => super::mended().to_owned() + &super::text(false, false, false),
             Way::Steady => super::mended().to_owned() + &super::text(true, true, true),
             Way::Trace => source_with(true, false, &["OCC_OWN", "OCC_START", "OCC_THIN", "OCC_NO_BODIES"]),
@@ -406,7 +408,7 @@ impl Bench {
         let store = way.in_play().then(|| (card.buffer(&vec![0u8; 163_840 * 64 + 512]), [card.pso(&text, s!("cache_room")), card.pso(&text, s!("cache_fill"))], consts()));
         // (No haze in the house: lit by the sky, it would light a dark room.)
         let haze = if scene.rooms.is_empty() { 0.004 } else { 0.0 };
-        Bench { card, way, scene, cube, day, haze, passes, traced, sky, occ, frame: 1, means: vec![0.0; PROBES as usize], before: None, tint_before: None, repeat: 1, sets: 1, openings: Vec::new(), store, words: vec![0; PROBES as usize], took: 0.0, steps: STEPS, texels: None }
+        Bench { card, way, scene, cube, day, haze, passes, traced, sky, occ, frame: 1, means: vec![0.0; PROBES as usize], before: None, tint_before: None, repeat: 1, sets: 1, openings: Vec::new(), bits: 0, store, words: vec![0; PROBES as usize], took: 0.0, steps: STEPS, texels: None }
     }
 
     fn look(&self, eye: V3, yaw: f32) -> Seen {
@@ -545,7 +547,7 @@ impl Bench {
             HY_EXPIRE | HY_SUN | HY_SCRUB | HY_SCALE | HY_JITTER | HY_SKY_CUBE | HY_ROBUST | HY_REJECT_FILL | HY_OCC_QUICK | HY_LOCAL_CAP | HY_OPEN_SOLID
         };
         c[19] = have_history;
-        (c[24], c[25], c[27]) = (hygiene | kept::HY_KEPT | if cut { HY_RESET } else { 0 }, MEAN_LIFE, 1.0f32.to_bits());
+        (c[24], c[25], c[27]) = (hygiene | self.bits | kept::HY_KEPT | if cut { HY_RESET } else { 0 }, MEAN_LIFE, 1.0f32.to_bits());
         if self.way.in_play() {
             c[24] |= HY_REPROJECT | HY_EYE | HY_CEIL | HY_STEADY | HY_LAMP_OUTLIER | HY_LOOP | lampterm::HY_ALBEDO | street::HY_STREET;
             (c[21], c[26]) = (worldcache::WC_READ, 1.0f32.to_bits());

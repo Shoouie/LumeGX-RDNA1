@@ -125,6 +125,8 @@ mod rays;
 mod rayweight;
 mod score;
 mod simple;
+/// The stops the simple light takes off the title's exposure in a room by day (`crate::exposure`).
+pub(crate) use simple::glare::drop_now as exposure_drop;
 mod street;
 pub(crate) mod sun;
 mod switch;
@@ -1817,7 +1819,7 @@ fn traced_pass(
     if keeps.is_some() {
         hygiene |= kept::HY_KEPT;
     }
-    hygiene |= simple::mend_bit();
+    hygiene |= simple::mend_bit() | simple::glare::bit();
     // The street's light by place, likewise; it needs the cube for the time of day.
     let street = pass.street.as_ref().filter(|_| !simple::on() && keeps.is_some() && cube.is_some());
     if street.is_some() {
@@ -2131,6 +2133,7 @@ fn traced_pass(
     if simple::on() {
         simple::steady::after(list, device, pass, list7);
         simple::after(list, device, pass, list7);
+        simple::glare::after(list, device, pass, list7, g4.constants[0] >> 8, cut);
     }
     // The probes' light by term (LARP_PROBE_TERMS_LOG), on the trace that counted: copied back and set to zero.
     if constants[22] != 0 {

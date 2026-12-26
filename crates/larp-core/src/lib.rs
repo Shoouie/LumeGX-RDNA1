@@ -1,5 +1,6 @@
 //! Shared plumbing for every larp crate and tool.
 //!
+//! * [`caught`]: work of ours whose panic ends that work alone, and leaves no crash record.
 //! * [`config`]: where the user's files live (never inside the repository).
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
@@ -7,8 +8,12 @@
 //! * [`runlog`]: the marks of a run in its play log, and the logs kept of runs that ended badly.
 //! * [`recording`]: the title's recording threads by the PC's processors.
 //! * [`refused`]: memory that did not come back, for the crash record.
+//! * [`boot`]: how long Windows has been up, for the log and the crash record.
 
 pub mod aside;
+#[cfg(windows)]
+pub mod boot;
+pub mod caught;
 pub mod config;
 pub mod displays;
 pub mod i18n;
@@ -22,6 +27,7 @@ pub mod refused;
 pub mod runlog;
 pub mod stack;
 pub mod switch;
+pub mod tls;
 #[cfg(windows)]
 pub mod wine;
 

@@ -51,12 +51,12 @@ static NAMED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static CARD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Every crash record from now on names `build` and the run, with its play
-/// log where the launcher keeps one, and Wine where it runs under it.
+/// log where the launcher keeps one, how long Windows was up at the start, and Wine where it runs under it.
 pub fn crash_records_name(build: &str) {
     let (run, launcher) = larp_core::runlog::this_run();
     let log = if *launcher { larp_core::runlog::kept_name(run) } else { "not kept".to_owned() };
     let wine = larp_core::wine::mark().map(|w| format!(", under {w}")).unwrap_or_default();
-    let _ = NAMED.set(format!(", {build}, run {run}, play log {log}{wine}"));
+    let _ = NAMED.set(format!(", {build}, run {run}, play log {log}, {}{wine}", larp_core::boot::said()));
 }
 
 /// Every crash record from now on names the card and its driver, `card`.
@@ -79,13 +79,20 @@ fn write_record(to: &mut impl std::io::Write, now: u64, named: &str, card: &str,
 /// Also appends every unhandled-exception report and panic to `file`, so a
 /// crash can be read after the console is gone.
 pub fn log_crashes_to(file: std::path::PathBuf) {
+    first::keep_open(&file);
     if LOG.set(file).is_ok() {
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             print(info);
+            // (One that ends no more than the work it was in is said there.)
+            if larp_core::caught::noted(&info) {
+                return;
+            }
+            let first = larp_core::caught::first().map_or_else(String::new, |f| format!("larp: it came while this one was being caught: {f}\n"));
             append_to_log(&format!(
-                "larp: panic on thread {:?}: {info}\n{}",
+                "larp: panic on thread {:?}: {info}\n{first}{}{}",
                 std::thread::current().name().unwrap_or("?"),
+                larp_core::refused::memory_line().as_str(),
                 title_output()
             ));
         }));
@@ -95,23 +102,127 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
 /// Appends a failure that is not an exception (the host GPU's) to the crash
 /// log, with the title's last debug output, and prints it.
 pub fn log_crash(text: &str) {
+    log_failure(text, false);
+}
+
+/// [`log_crash`] of the failure that [`log_crash_ahead`] told of: in the place of that record.
+pub fn log_crash_whole(text: &str) {
+    log_failure(text, true);
+}
+
+fn log_failure(text: &str, over_ahead: bool) {
     let text = format!("{text}
-{}{}", damaged_files(), title_output());
+{}{}{}", larp_core::refused::memory_line().as_str(), damaged_files(), title_output());
     eprint!("{text}");
-    append_to_log(&text);
+    write_to_log(&text, over_ahead);
+}
+
+/// Writes the record of a failure whose report is still being made: the next of these, or [`log_crash_whole`], takes its
+/// place if nothing came behind it.
+pub fn log_crash_ahead(text: &str) {
+    let Some(file) = LOG.get() else { return };
+    let _lock = first::FileLock::take();
+    let Some((mut f, begin)) = first::ahead_or_end(file) else { return };
+    let mut record = Vec::new();
+    if write_record(&mut record, seconds(), named(), card(), &format!("{text}\n{}{}", larp_core::refused::memory_line().as_str(), damaged_files())).is_ok()
+        && std::io::Write::write_all(&mut f, &record).is_ok()
+        && f.set_len(begin + record.len() as u64).is_ok()
+    {
+        first::ahead_is([begin, begin + record.len() as u64]);
+        // (Now, not with the whole one: the process may be ended before that, and is then known to have a record.)
+        larp_core::runlog::record_written();
+    }
+}
+
+fn seconds() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn named() -> &'static str {
+    NAMED.get().map_or("", String::as_str)
+}
+
+fn card() -> &'static str {
+    CARD.get().map_or(", no card opened yet", String::as_str)
+}
+
+/// The bit an address has that would else be an empty pointer plus a field's place: one bit from 32 on, and
+/// nothing else above the first 64 KiB. No memory of the title's or ours lies there. A program seldom makes
+/// such a number; a memory module with a bad cell or line does, and always with the same bit.
+fn stray_bit(address: usize) -> Option<u32> {
+    let high = address >> 32;
+    (high.is_power_of_two() && address >> 47 == 0 && address & 0xffff_ffff < 0x1_0000).then(|| 32 + high.trailing_zeros())
+}
+
+/// Where in the code the records of `log` faulted whose address has this [`stray_bit`].
+fn with_stray_bit(log: &[u8], bit: u32) -> Vec<String> {
+    String::from_utf8_lossy(log)
+        .lines()
+        .filter_map(|l| l.strip_prefix("larp: unhandled exception 0xc0000005 at ")?.rsplit_once(" ("))
+        .filter(|(_, fault)| {
+            let at = fault.split_whitespace().nth(1).map(|at| at.trim_start_matches("0x").trim_end_matches(':'));
+            at.and_then(|at| usize::from_str_radix(at, 16).ok()).and_then(stray_bit) == Some(bit)
+        })
+        .map(|(place, _)| place.to_owned())
+        .collect()
+}
+
+/// `here`: where this one is, `before`: the earlier ones. (At one place it can be a fault of the code: two
+/// numbers of 32 bits read as one pointer. The same bit at two places is hardly that.)
+fn stray_bit_said(bit: u32, here: &str, before: &[String]) -> String {
+    let what = format!("  that address is an empty pointer with bit {bit} set");
+    if before.iter().all(|place| place == here) {
+        return what;
+    }
+    format!("{what}, as in {} earlier records of this PC at other places: its memory (RAM) may be faulty, test it", before.len())
+}
+
+/// How long the end of the game waits for [`add_stacks`].
+const STACKS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Adds the stacks of the threads of these names to the record just written, each as it is there. By a
+/// thread of its own, waited for [`STACKS_WAIT`] at most.
+fn add_stacks(names: &'static [&'static str]) {
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let started = std::thread::Builder::new().name("larp-crash-stacks".into()).spawn(move || {
+        crate::stacks::stacks_of(names, add_to_record);
+        let _ = done.send(());
+    });
+    if started.is_ok() && wait.recv_timeout(STACKS_WAIT).is_err() {
+        add_to_record("  (a thread's stack could not be taken in 5 s: it stands in a call of Windows')\n");
+    }
+}
+
+/// Lines behind the last record.
+fn add_to_record(text: &str) {
+    eprint!("{text}");
+    if let Some(file) = LOG.get()
+        && let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(file)
+    {
+        let _ = std::io::Write::write_all(&mut f, text.as_bytes());
+    }
 }
 
 fn append_to_log(text: &str) {
+    write_to_log(text, false);
+}
+
+fn write_to_log(text: &str, over_ahead: bool) {
     larp_core::logqueue::settle();
     let Some(file) = LOG.get() else { return };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let opened = std::fs::OpenOptions::new().create(true).append(true).open(file);
+    let _lock = first::FileLock::take();
+    // (In the place of its short form, where that is the file's end still.)
+    let ahead = if over_ahead { first::ahead(file) } else { None };
+    let opened = match ahead.or_else(|| first::to_replace(file)) {
+        Some(f) => Ok(f),
+        None => std::fs::OpenOptions::new().create(true).append(true).open(file),
+    };
     if let Ok(mut f) = opened {
-        let named = NAMED.get().map_or("", String::as_str);
-        let card = CARD.get().map_or(", no card opened yet", String::as_str);
-        if write_record(&mut f, now, named, card, text).is_ok() {
+        if write_record(&mut f, seconds(), named(), card(), text).is_ok() {
+            if over_ahead && let Ok(end) = std::io::Seek::stream_position(&mut f) {
+                // (What it replaced may have been longer.)
+                let _ = f.set_len(end);
+            }
             larp_core::runlog::record_written();
         }
     }
@@ -145,9 +256,11 @@ fn title_output() -> String {
 
 /// The places of the game's files found damaged in this run, for crash
 /// records: the title stops at what it built from them, soon after or much
-/// later, at an address that says nothing of the file.
-static DAMAGED: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
-const DAMAGED_KEPT: usize = 4;
+/// later, at an address that says nothing of the file. The one met last comes first, as it is the likeliest
+/// to have ended the run; with no place left the one met longest ago goes.
+static DAMAGED: std::sync::Mutex<Damaged> = std::sync::Mutex::new([const { None }; DAMAGED_KEPT]);
+type Damaged = [Option<(String, u64)>; DAMAGED_KEPT];
+const DAMAGED_KEPT: usize = 16;
 
 /// What a record's line about a damaged game file starts with: the launcher
 /// tells the player by it (`services::newest_in`).
@@ -158,10 +271,16 @@ const DAMAGED_LINE: &str = "  damaged game file: ";
 pub fn note_damaged_file(file: &str, offset: u64) {
     let name = file.split_once(':').map_or(file, |(_, rest)| rest).replace('/', "\\").replace("\\.\\", "\\");
     let name = name.trim_start_matches('\\').to_owned();
-    let mut damaged = DAMAGED.lock().unwrap_or_else(|e| e.into_inner());
-    if damaged.len() < DAMAGED_KEPT && !damaged.iter().any(|(f, _)| *f == name) {
-        damaged.push((name, offset));
-    }
+    keep_damaged(&mut DAMAGED.lock().unwrap_or_else(|e| e.into_inner()), name, offset);
+}
+
+fn keep_damaged(damaged: &mut Damaged, name: String, offset: u64) {
+    let known = damaged.iter().position(|kept| kept.as_ref().is_some_and(|(f, _)| *f == name));
+    let place = known.unwrap_or(DAMAGED_KEPT - 1);
+    // (0: the place is not known. The one known before stays.)
+    let before = known.and_then(|i| damaged[i].as_ref()).map_or(0, |(_, at)| *at);
+    damaged[place] = Some((name, if offset == 0 { before } else { offset }));
+    damaged[..=place].rotate_right(1);
 }
 
 /// Those files, a line each; nothing if another thread holds them.
@@ -169,7 +288,18 @@ fn damaged_files() -> String {
     let Ok(damaged) = DAMAGED.try_lock() else {
         return String::new();
     };
-    damaged.iter().map(|(f, at)| format!("{DAMAGED_LINE}{f} (at {at})\n")).collect()
+    damaged_lines(&damaged)
+}
+
+fn damaged_lines(damaged: &Damaged) -> String {
+    use std::fmt::Write;
+    let kept = || damaged.iter().flatten();
+    // (Room for all at once: this is asked for in a crash.)
+    let mut lines = String::with_capacity(kept().map(|(f, _)| DAMAGED_LINE.len() + f.len() + 32).sum());
+    for (f, at) in kept() {
+        let _ = writeln!(lines, "{DAMAGED_LINE}{f} (at {at})");
+    }
+    lines
 }
 
 /// What a record's line about another program's file starts with: the
@@ -283,6 +413,11 @@ pub unsafe fn set_filter(filter: Filter) {
 
 /// Ours, then the other module's that stood in its place.
 unsafe extern "system" fn both(info: *const EXCEPTION_POINTERS) -> i32 {
+    if !larp_core::tls::here() {
+        // SAFETY: the system's exception; this thread waits in its filter meanwhile.
+        unsafe { hand_over(info) };
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     let call = |filter: &AtomicUsize| match filter.load(Ordering::Acquire) {
         0 => EXCEPTION_CONTINUE_SEARCH,
         // SAFETY: only filters are stored; the system's exception.
@@ -299,16 +434,21 @@ unsafe extern "system" fn both(info: *const EXCEPTION_POINTERS) -> i32 {
 /// whatever a mod or an overlay did since ([`both`]). A filter that was
 /// replaced is a crash with no record.
 fn own_filter() {
+    if let Some(before) = take_filter() {
+        eprintln!("larp: the filter for unhandled exceptions was another's ({}): ours is asked first again", locate(before));
+    }
+}
+
+/// The filter is [`both`]; another's found there for the first time.
+fn take_filter() -> Option<usize> {
     let ours = FILTER.load(Ordering::Acquire);
     if ours == 0 {
-        return;
+        return None;
     }
     let both = both as *const () as usize;
     // SAFETY: a filter of ours for the process's life.
     let before = unsafe { SetUnhandledExceptionFilter(Some(self::both)) }.map_or(0, |f| f as *const () as usize);
-    if before != 0 && before != ours && before != both && THEIRS.swap(before, Ordering::AcqRel) != before {
-        eprintln!("larp: the filter for unhandled exceptions was another's ({}): ours is asked first again", locate(before));
-    }
+    (before != 0 && before != ours && before != both && THEIRS.swap(before, Ordering::AcqRel) != before).then_some(before)
 }
 
 /// A failure for the thread kept for it ([`start_reporter`]).
@@ -318,7 +458,7 @@ struct Handed {
     done: usize,
 }
 static REPORTER: std::sync::OnceLock<Handed> = std::sync::OnceLock::new();
-static HANDED: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+static HANDED: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 /// A thread's overflow is under way there: another's is not recorded.
 static HANDING: AtomicBool = AtomicBool::new(false);
 /// A stack overflow was recorded there.
@@ -342,8 +482,8 @@ fn start_reporter() {
                 // thread waits in its handler until `done`.
                 unsafe {
                     WaitForSingleObject(ask as _, INFINITE);
-                    let [info, low, high] = HANDED.each_ref().map(|v| v.load(Ordering::Acquire));
-                    report("unhandled exception", info as *const EXCEPTION_POINTERS, true, Some((low, high)));
+                    let [info, low, high, thread] = HANDED.each_ref().map(|v| v.load(Ordering::Acquire));
+                    report("unhandled exception", info as *const EXCEPTION_POINTERS, true, Some((low, high, thread as u32)));
                     SetEvent(done as _);
                 }
             }
@@ -352,8 +492,8 @@ fn start_reporter() {
     });
 }
 
-/// The record of a stack overflow, written by the thread kept for it while
-/// this one waits. Little of the stack is used.
+/// The record of a stack overflow, or of a thread without thread-locals, written by the thread kept for it
+/// while this one waits. Little of the stack is used.
 unsafe fn hand_over(info: *const EXCEPTION_POINTERS) {
     use windows_sys::Win32::System::Threading::{SetEvent, WaitForSingleObject};
     let Some(reporter) = REPORTER.get().filter(|r| r.ask != 0) else { return };
@@ -364,7 +504,7 @@ unsafe fn hand_over(info: *const EXCEPTION_POINTERS) {
     // SAFETY: this thread's stack bounds; our events.
     unsafe {
         GetCurrentThreadStackLimits(&mut low, &mut high);
-        for (to, value) in HANDED.iter().zip([info as usize, low, high]) {
+        for (to, value) in HANDED.iter().zip([info as usize, low, high, first::this_thread() as usize]) {
             to.store(value, Ordering::Release);
         }
         SetEvent(reporter.ask as _);
@@ -390,6 +530,9 @@ pub(crate) fn keep_overflow_room() {
 /// Windows found its heap damaged: it ends the process after the vectored
 /// handlers, without the filter.
 const HEAP_CORRUPTION: i32 = 0xC000_0374_u32 as i32;
+/// What the C++ runtime raises where a DLL a program loads late, at its first call, is not there (Windows'
+/// error 126), or lacks the function called (127): `VcppException` in Microsoft's `delayimp.h`.
+const DELAY_LOAD: [i32; 2] = [0xC06D_007E_u32 as i32, 0xC06D_007F_u32 as i32];
 
 /// What the vectored handler reports as it happens.
 const FATAL: [i32; 5] = [
@@ -647,6 +790,27 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     // SAFETY: as above.
     let code = unsafe { (*(*info).ExceptionRecord).ExceptionCode };
+    // Windows' own search for the last fault's handler faulted, as it did for the one before: not reported again, and
+    // ended before the stack is gone.
+    // SAFETY: as above.
+    if FATAL.contains(&code) && unsafe { first::searching(info) } {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // A fault of this thread's own report (its part of the heap is damaged, say): a report of that one would
+    // fault the same way, again and again, until the stack is gone and the first fault with it.
+    if (code == EXCEPTION_STACK_OVERFLOW || code == HEAP_CORRUPTION || FATAL.contains(&code))
+        && let Some(under_way) = first::under_way()
+    {
+        if FATAL.contains(&code) {
+            // (Whoever expects it may still take it; else the filter comes, and ends it.)
+            // SAFETY: as above.
+            unsafe { first::say_second(info) };
+            take_filter();
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        // SAFETY: as above.
+        unsafe { first::give_up(under_way, info) };
+    }
     if code == EXCEPTION_STACK_OVERFLOW {
         // SAFETY: as above.
         unsafe { hand_over(info) };
@@ -659,6 +823,12 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
             // SAFETY: as above.
             unsafe { report("unhandled exception", info, true, None) };
         }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // A thread at its very start or end has no thread-locals, which the log and the console's output need: the
+    // filter has its record written by another ([`hand_over`]).
+    if code < 0 && !larp_core::tls::here() {
+        take_filter();
         return EXCEPTION_CONTINUE_SEARCH;
     }
     // SAFETY: as above; the context is this thread's to change.
@@ -704,6 +874,10 @@ fn stacks_at_kill() -> bool {
 /// # Safety
 /// `info` comes from the system, for an exception being dispatched.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
+    if let Some(under_way) = first::under_way() {
+        // SAFETY: the caller's.
+        unsafe { first::give_up(under_way, info) };
+    }
     // SAFETY: forwarded from the caller.
     if OVERFLOWED.load(Ordering::Acquire) && unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_STACK_OVERFLOW {
         return; // recorded as it happened
@@ -771,11 +945,51 @@ unsafe fn thrown(p: &[usize]) -> String {
     }
 }
 
-/// `stack`: the bounds of the failing thread's, where it is not this one.
+/// The DLL and the function of a [`DELAY_LOAD`] exception, from the record at `at` that comes with it
+/// (`DelayLoadInfo` in `delayimp.h`). Read by the system: nothing of it is trusted.
+fn loaded_late(at: usize) -> Option<String> {
+    let mut words = [0u64; 9];
+    let bytes = size_of_val(&words);
+    // SAFETY: the bytes of plain integers.
+    let to = unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), bytes) };
+    // (Its first field is its own size.)
+    if !crate::stacks::read_memory(at, to) || (words[0] as u32 as usize) < bytes {
+        return None;
+    }
+    let name = |at: u64| {
+        let mut name = String::new();
+        for i in 0..128 {
+            let mut byte = [0];
+            if !crate::stacks::read_memory((at as usize).checked_add(i)?, &mut byte) {
+                return None;
+            }
+            match byte[0] {
+                0 => break,
+                b @ b' '..=b'~' => name.push(b.into()),
+                _ => return None,
+            }
+        }
+        (!name.is_empty()).then_some(name)
+    };
+    let dll = name(words[3]).unwrap_or_else(|| "a DLL with no readable name".to_owned());
+    // By name, or by its number.
+    let function = if words[4] as u32 != 0 { name(words[5]) } else { Some(format!("number {}", words[5] as u32)) };
+    let function = function.unwrap_or_else(|| "a function with no readable name".to_owned());
+    Some(format!("{dll}, for {function}; Windows' error {}", words[8] as u32))
+}
+
+/// `stack`: the bounds of the failing thread's and its number, where it is not this one.
 ///
 /// # Safety
 /// See [`report_unhandled`].
-unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool, stack: Option<(usize, usize)>) {
+unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool, stack: Option<(usize, usize, u32)>) {
+    // Before anything that asks for memory or a lock.
+    let failed = stack.map_or_else(first::this_thread, |(.., thread)| thread);
+    let _under_way = first::enter(info, failed, std::ptr::from_ref(&failed) as usize);
+    // SAFETY: the system passes valid exception pointers.
+    unsafe {
+        if to_file { first::record(info, failed) } else { first::say(info, failed) }
+    }
     // SAFETY: the system passes valid exception pointers.
     let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
     let code = record.ExceptionCode;
@@ -798,6 +1012,9 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool, sta
         " (memory of the heap was written over: by whom, the frames below need not say)".to_owned()
     } else if code == EXCEPTION_STACK_OVERFLOW {
         " (stack overflow)".to_owned()
+    } else if DELAY_LOAD.contains(&code) && record.NumberParameters >= 1 {
+        let what = if code == DELAY_LOAD[0] { "a DLL loaded at its first use could not be loaded" } else { "a DLL loaded at its first use lacks the function called" };
+        loaded_late(p[0]).map_or_else(|| format!(" ({what})"), |which| format!(" ({what}: {which})"))
     } else {
         String::new()
     };
@@ -839,7 +1056,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool, sta
     ));
     let frames = match stack {
         None => unwind(*context),
-        Some((low, high)) => {
+        Some((low, high, _)) => {
             let mut frames = Vec::with_capacity(MAX_FRAMES);
             unwind_into(*context, low, high, &mut frames);
             frames
@@ -881,11 +1098,22 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool, sta
             }
         }
     }
+    if to_file && code == EXCEPTION_ACCESS_VIOLATION
+        && let Some(bit) = stray_bit(p[1])
+    {
+        let log = LOG.get().and_then(|file| std::fs::read(file).ok()).unwrap_or_default();
+        line(stray_bit_said(bit, &locate(at), &with_stray_bit(&log, bit)));
+    }
     if to_file {
-        let said = pointed_to(context) + &larp_core::refused::line() + &damaged_files() + &title_output();
+        let said = pointed_to(context) + &larp_core::refused::line() + larp_core::refused::memory_line().as_str() + &damaged_files() + &title_output();
         eprint!("{said}");
         text.push_str(&said);
         append_to_log(&text);
+        // The title's watchdog ends it as no frame begins: what the frame waits for is in these two. (Behind the
+        // record: a thread in a call of Windows' that lasts cannot be stopped until that is over.)
+        if writes_zero(record) {
+            add_stacks(&["title render", "title submit"]);
+        }
     }
 }
 
@@ -917,57 +1145,63 @@ pub(crate) fn unwind_into(context: CONTEXT, low: usize, high: usize, frames: &mu
     let context = &mut aligned.0;
     frames.push(context.Rip);
     while frames.len() < MAX_FRAMES {
-        // Stop where reading the stack would fault inside this handler.
-        let rsp = context.Rsp as usize;
-        if rsp < low || rsp + 8 > high {
-            break;
-        }
-        let mut image = 0;
-        // SAFETY: looks up the function table entry covering `Rip`, if any.
-        let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
-        if entry.is_null() {
-            // SAFETY: `rsp` is inside this thread's stack.
-            context.Rip = unsafe { (rsp as *const u64).read() };
-            context.Rsp += 8;
-        } else {
-            // A function that keeps a frame register is unwound through it:
-            // RtlVirtualUnwind reads the stack at that register. Walking a
-            // thread that was stopped anywhere (`stacks::dump_stacks`), the
-            // register can hold anything, and the read faulted inside ntdll.
-            // Stop where it does not point into this thread's stack.
-            // SAFETY: `entry` is the table entry the lookup gave for `image`;
-            // its unwind information lies in that image, the frame register
-            // in the low four bits of its fourth byte.
-            let frame_register = unsafe {
-                let info = image as usize + (*entry).Anonymous.UnwindInfoAddress as usize;
-                (info as *const u8).add(3).read() & 0x0F
-            };
-            if frame_register != 0 {
-                let value = register(context, frame_register) as usize;
-                if value < low || value >= high {
-                    break;
-                }
-            }
-            let (mut data, mut frame) = (null_mut(), 0);
-            // SAFETY: `entry` belongs to `image`; the context is our copy.
-            unsafe {
-                RtlVirtualUnwind(
-                    UNW_FLAG_NHANDLER,
-                    image,
-                    context.Rip,
-                    entry,
-                    context,
-                    &mut data,
-                    &mut frame,
-                    null_mut(),
-                )
-            };
-        }
-        if context.Rip == 0 {
+        if !step(context, low, high) || context.Rip == 0 {
             break;
         }
         frames.push(context.Rip);
     }
+}
+
+/// One frame up from `context`, of a thread whose stack is `low..high`; it must be 16-byte aligned ([`Aligned16`]).
+/// False where the way up is lost.
+fn step(context: &mut CONTEXT, low: usize, high: usize) -> bool {
+    // Stop where reading the stack would fault inside this handler.
+    let rsp = context.Rsp as usize;
+    if rsp < low || rsp + 8 > high {
+        return false;
+    }
+    let mut image = 0;
+    // SAFETY: looks up the function table entry covering `Rip`, if any.
+    let entry = unsafe { RtlLookupFunctionEntry(context.Rip, &mut image, null_mut()) };
+    if entry.is_null() {
+        // SAFETY: `rsp` is inside this thread's stack.
+        context.Rip = unsafe { (rsp as *const u64).read() };
+        context.Rsp += 8;
+    } else {
+        // A function that keeps a frame register is unwound through it:
+        // RtlVirtualUnwind reads the stack at that register. Walking a
+        // thread that was stopped anywhere (`stacks::dump_stacks`), the
+        // register can hold anything, and the read faulted inside ntdll.
+        // Stop where it does not point into this thread's stack.
+        // SAFETY: `entry` is the table entry the lookup gave for `image`;
+        // its unwind information lies in that image, the frame register
+        // in the low four bits of its fourth byte.
+        let frame_register = unsafe {
+            let info = image as usize + (*entry).Anonymous.UnwindInfoAddress as usize;
+            (info as *const u8).add(3).read() & 0x0F
+        };
+        if frame_register != 0 {
+            let value = register(context, frame_register) as usize;
+            if value < low || value >= high {
+                return false;
+            }
+        }
+        let (mut data, mut frame) = (null_mut(), 0);
+        // SAFETY: `entry` belongs to `image`; the context is our copy.
+        unsafe {
+            RtlVirtualUnwind(
+                UNW_FLAG_NHANDLER,
+                image,
+                context.Rip,
+                entry,
+                context,
+                &mut data,
+                &mut frame,
+                null_mut(),
+            )
+        };
+    }
+    true
 }
 
 /// The general register an unwind code numbers `n` (0 rax .. 15 r15).
@@ -1159,6 +1393,9 @@ fn memory_at(address: usize) -> String {
     }
 }
 
+#[path = "crash/first.rs"]
+mod first;
+
 /// Ends that left no record, each made in a process of its own (this test
 /// program started again for that one test).
 #[cfg(test)]
@@ -1175,7 +1412,7 @@ mod end_tests {
             how();
             return None;
         }
-        let file = std::env::temp_dir().join(format!("larp-end-{}-{}.log", std::process::id(), test.len()));
+        let file = std::env::temp_dir().join(format!("larp-end-{}-{test}.log", std::process::id()));
         let _ = std::fs::remove_file(&file);
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", &format!("crash::end_tests::{test}"), "--nocapture", "--test-threads=1"])
@@ -1195,6 +1432,217 @@ mod end_tests {
         if n == u64::MAX { 0 } else { deeper(n + 1) + std::hint::black_box(here[(n % 64) as usize]) }
     }
 
+    /// A fault, and another as its report asks for memory, as with a damaged heap: 1.0.14 reported that one, faulted in the
+    /// same way, and so on until the stack was gone. `also`: the thread kept for reports fails as well.
+    fn twice(test: &str, also: bool) -> Option<String> {
+        record_of(test, || {
+            tests_heap::FAILS.store(if also { 2 } else { 1 }, Ordering::SeqCst);
+            let t = std::thread::Builder::new().name("fails".into()).spawn(|| {
+                tests_heap::HERE.store(first::this_thread(), Ordering::SeqCst);
+                // SAFETY: none: on purpose.
+                unsafe { std::ptr::without_provenance::<u32>(0x18).read_volatile() }
+            });
+            let _ = t.unwrap().join();
+        })
+    }
+
+    #[test]
+    fn a_fault_in_its_own_report_keeps_the_first() {
+        if let Some(text) = twice("a_fault_in_its_own_report_keeps_the_first", false) {
+            // The whole record, by the thread kept for it, in the place of the short one.
+            assert_eq!(text.matches("unix time ").count(), 1, "{text}");
+            let line = text.lines().nth(1).unwrap();
+            assert!(line.starts_with("larp: unhandled exception 0xc0000005 at ") && line.contains("(read 0x18"), "{text}");
+            assert!(text.contains("  rax ") && text.contains("  #1 "), "{text}");
+            assert!(text.contains("report") && text.contains("0x28"), "the second is named: {text}");
+        }
+    }
+
+    #[test]
+    fn with_no_report_at_all_the_short_record_stays() {
+        if let Some(text) = twice("with_no_report_at_all_the_short_record_stays", true) {
+            assert_eq!(text.matches("unix time ").count(), 1, "{text}");
+            let lines: Vec<&str> = text.lines().collect();
+            assert!(lines[0].starts_with("unix time ") && lines[0].contains(&", process "), "{text}");
+            assert!(lines[1].starts_with("larp: unhandled exception 0xc0000005 at ") && lines[1].contains("(read 0x18: thread "), "{text}");
+            assert!(!text.contains("  rax "), "{text}");
+        }
+    }
+
+    /// A report was left without its end (somebody further out took a fault that came inside it), and its stack was used
+    /// again. The next fault, deeper in it, is no second one of that report.
+    #[test]
+    fn a_report_left_without_its_end_does_not_hide_the_next_fault() {
+        #[inline(never)]
+        fn left(info: &EXCEPTION_POINTERS) {
+            let here = 0u8;
+            std::mem::forget(first::enter(info, first::this_thread(), std::ptr::from_ref(&here) as usize));
+            assert!(under(info), "under it still");
+        }
+        #[inline(never)]
+        fn under(_: &EXCEPTION_POINTERS) -> bool {
+            std::hint::black_box([0u8; 256]);
+            first::under_way().is_some()
+        }
+        let text = record_of("a_report_left_without_its_end_does_not_hide_the_next_fault", || {
+            // SAFETY: plain data.
+            let (mut record, mut context): (windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD, CONTEXT) = unsafe { std::mem::zeroed() };
+            record.ExceptionCode = FATAL[0];
+            let mut info = EXCEPTION_POINTERS { ExceptionRecord: &mut record, ContextRecord: &mut context };
+            left(&info);
+            info.ExceptionRecord = std::ptr::without_provenance_mut(0x10);
+            std::hint::black_box(&mut info);
+            #[inline(never)]
+            fn fails(n: u32) -> u32 {
+                // SAFETY: none: on purpose.
+                if n == 0 { unsafe { std::ptr::without_provenance::<u32>(0x18).read_volatile() } } else { std::hint::black_box(fails(n - 1)) + 1 }
+            }
+            std::hint::black_box(fails(100));
+        });
+        if let Some(text) = text {
+            assert_eq!(text.matches("unix time ").count(), 1, "{text}");
+            assert!(text.contains("(read 0x18") && text.contains("  rax ") && !text.contains("failed itself"), "{text}");
+        }
+    }
+
+    /// A fault in a function whose unwind data has its caller by a register that is lost: Windows' search for a handler
+    /// reads there and faults, and so does the search for that one's.
+    fn fault_with_no_way_out() {
+        use windows_sys::Win32::System::Diagnostics::Debug::{IMAGE_RUNTIME_FUNCTION_ENTRY, RtlAddFunctionTable};
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc};
+        const CODE: [u8; 14] = [
+            0x55, // push rbp
+            0x48, 0x89, 0xE5, // mov rbp, rsp
+            0x31, 0xED, // xor ebp, ebp
+            0x8B, 0x04, 0x25, 0x18, 0, 0, 0,    // mov eax, [0x18]
+            0xC3, // ret
+        ];
+        // Version 1, a prologue of 4 bytes, 2 codes, the frame in rbp: set at 4, rbp pushed at 1.
+        const UNWIND: [u8; 8] = [1, 4, 2, 5, 4, 3, 1, 5 << 4];
+        // SAFETY: a page of our own that stays, the code and its unwind data in it; the fault is on purpose.
+        unsafe {
+            let at = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE).cast::<u8>();
+            at.copy_from_nonoverlapping(CODE.as_ptr(), CODE.len());
+            at.add(0x100).copy_from_nonoverlapping(UNWIND.as_ptr(), UNWIND.len());
+            let entry = at.add(0x200).cast::<IMAGE_RUNTIME_FUNCTION_ENTRY>();
+            entry.cast::<[u32; 3]>().write([0, CODE.len() as u32, 0x100]);
+            assert!(RtlAddFunctionTable(entry, 1, at as u64));
+            std::mem::transmute::<*mut u8, extern "system" fn()>(at)();
+        }
+    }
+
+    #[test]
+    fn a_search_for_a_handler_that_faults_itself_keeps_the_first_fault() {
+        let text = record_of("a_search_for_a_handler_that_faults_itself_keeps_the_first_fault", || {
+            let _ = std::thread::spawn(fault_with_no_way_out).join();
+        });
+        if let Some(text) = text {
+            assert_eq!(text.matches("unix time ").count(), 1, "{text}");
+            let line = text.lines().nth(1).unwrap();
+            assert!(line.starts_with("larp: unhandled exception 0xc0000005 at ") && line.contains("(read 0x18"), "{text}");
+            assert!(text.contains("  the search for its handler failed itself: 0xc0000005 at ") && !text.contains("0xc00000fd"), "{text}");
+        }
+    }
+
+    /// A fault that was handled, whose record stands further out in the stack still, is not the one that is named: neither
+    /// one of any code nor one in Windows' own.
+    #[test]
+    fn a_fault_handled_before_is_not_named_for_a_later_one() {
+        let text = record_of("a_fault_handled_before_is_not_named_for_a_later_one", || {
+            let _ = std::thread::spawn(|| {
+                // SAFETY: plain data.
+                let (mut record, mut context): (windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD, CONTEXT) = unsafe { std::mem::zeroed() };
+                record.ExceptionCode = FATAL[0];
+                // SAFETY: a module always there.
+                record.ExceptionAddress = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(windows_sys::core::w!("ntdll.dll")) }.wrapping_byte_add(0x1000);
+                record.ExceptionInformation[1] = 0x77;
+                let info = EXCEPTION_POINTERS { ExceptionRecord: &mut record, ContextRecord: &mut context };
+                // SAFETY: as an exception's.
+                assert!(!unsafe { first::searching(std::hint::black_box(&info)) });
+                fault_with_no_way_out();
+                std::hint::black_box(&info);
+            })
+            .join();
+        });
+        if let Some(text) = text {
+            assert_eq!(text.matches("unix time ").count(), 1, "{text}");
+            let line = text.lines().nth(1).unwrap();
+            assert!(line.contains("(read 0x18") && !text.contains("(read 0x77") && text.contains("  the search for its handler failed itself: "), "{text}");
+        }
+    }
+
+    /// Faults that are handled, one in the call of the other, are no loop.
+    #[test]
+    fn faults_that_are_handled_deeper_and_deeper_go_on() {
+        #[inline(never)]
+        fn again(n: usize) -> usize {
+            // SAFETY: plain data.
+            let (mut record, mut context): (windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD, CONTEXT) = unsafe { std::mem::zeroed() };
+            record.ExceptionCode = FATAL[0];
+            record.ExceptionAddress = std::ptr::without_provenance_mut(0x1000);
+            let info = EXCEPTION_POINTERS { ExceptionRecord: &mut record, ContextRecord: &mut context };
+            // SAFETY: as an exception's.
+            assert!(!unsafe { first::searching(&info) }, "{n}");
+            if n == 0 { 0 } else { std::hint::black_box(again(n - 1)) + 1 }
+        }
+        assert_eq!(again(30), 30);
+    }
+
+    /// A fault in a module of Windows' own.
+    fn faults_in_windows() {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        // SAFETY: a module always there, and the C function of that name; the fault is on purpose.
+        unsafe {
+            let fill: unsafe extern "C" fn(usize, i32, usize) -> usize =
+                std::mem::transmute(GetProcAddress(GetModuleHandleW(windows_sys::core::w!("ntdll.dll")), c"memset".as_ptr().cast()).unwrap());
+            fill(0x18, 1, 4);
+        }
+    }
+
+    /// The name takes the bare address's place in the short record, which stays here as no report can be made.
+    #[test]
+    fn the_name_is_put_in_the_short_record() {
+        let text = record_of("the_name_is_put_in_the_short_record", || {
+            let t = std::thread::spawn(|| {
+                // (The test program's own thread asks for memory too, until it waits.)
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                tests_heap::HERE.store(first::this_thread(), Ordering::SeqCst);
+                tests_heap::FAILS.store(2, Ordering::SeqCst);
+                faults_in_windows();
+            });
+            let _ = t.join();
+        });
+        if let Some(text) = text {
+            let lines: Vec<&str> = text.lines().collect();
+            assert!(lines.len() == 3 && lines[0].starts_with("unix time "), "{text}");
+            assert!(lines[1].starts_with("larp: unhandled exception 0xc0000005 at ntdll.dll+0x") && lines[1].ends_with(')'), "{text}");
+            assert!(lines[2].contains("failed itself"), "{text}");
+        }
+    }
+
+    /// Windows' loader never answers (its lock is held by a thread that is gone, say): the short record is there all the
+    /// same, with the bare address of a fault in a module of Windows'.
+    #[test]
+    fn the_first_words_do_not_wait_for_a_name() {
+        let text = record_of("the_first_words_do_not_wait_for_a_name", || {
+            tests_heap::NO_NAMES.store(true, Ordering::SeqCst);
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                // SAFETY: the end of this test's own process.
+                unsafe {
+                    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+                    TerminateProcess(GetCurrentProcess(), 7);
+                }
+            });
+            faults_in_windows();
+        });
+        if let Some(text) = text {
+            assert_eq!(text.lines().count(), 2, "{text}");
+            let line = text.lines().nth(1).unwrap();
+            assert!(line.starts_with("larp: unhandled exception 0xc0000005 at 0x7ff") && line.contains(" (write 0x"), "{text}");
+        }
+    }
+
     /// On a thread as the title makes its own, with no room of its own kept.
     #[test]
     fn a_stack_overflow_leaves_a_record() {
@@ -1212,6 +1660,70 @@ mod end_tests {
         });
         if let Some(text) = text {
             assert!(text.contains("0xc00000fd") && text.contains("stack overflow"), "{text}");
+            assert_eq!(text.matches("unix time ").count(), 1, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_empty_pointer_with_one_bit_set_is_told() {
+        assert_eq!([0x8_0000_0000, 0x8_0000_00b0, 0x2_0000_000c].map(stray_bit), [Some(35), Some(35), Some(33)]);
+        assert_eq!([0, 0x18, 0x5be_c05d_9600, 0xd_0000_00aa, 0x8_0002_0000, 0x8000_0000_0000].map(stray_bit), [None; 6]);
+        let log = "unix time 1, process 2\nlarp: unhandled exception 0xc0000005 at title.dll+0x1 (read 0x800000008: reserved, never committed)\n  rax 0x0\n\
+            larp: unhandled exception 0xc0000005 at title.dll+0x2 (write 0x800000000: reserved, never committed)\n\
+            larp: unhandled exception 0xc0000005 at title.dll+0x3 (read 0x0: nothing mapped there)\n\
+            larp: unhandled exception 0xc0000374 at ntdll.dll+0x4 (memory of the heap was written over: by whom, the frames below need not say)\n";
+        let before = with_stray_bit(log.as_bytes(), 35);
+        assert_eq!(before, ["title.dll+0x1", "title.dll+0x2"]);
+        assert!(with_stray_bit(log.as_bytes(), 33).is_empty());
+        assert!(stray_bit_said(35, "title.dll+0x1", &before).contains("2 earlier"));
+        // At one place alone, once or more: not said.
+        assert!(!stray_bit_said(35, "title.dll+0x1", &[]).contains("faulty"));
+        assert!(!stray_bit_said(35, "title.dll+0x1", &[before[0].clone(), before[0].clone()]).contains("faulty"));
+    }
+
+    /// The title's watchdog writes to nothing: the record has the threads the frame waits for.
+    #[test]
+    fn a_watchdogs_record_has_the_frames_threads() {
+        let text = record_of("a_watchdogs_record_has_the_frames_threads", || {
+            for name in ["title render", "title other"] {
+                std::thread::Builder::new().name(name.into()).spawn(|| std::thread::sleep(std::time::Duration::from_secs(60))).unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            // SAFETY: none: on purpose.
+            unsafe { std::ptr::without_provenance_mut::<u32>(0).write_volatile(1) };
+        });
+        if let Some(text) = text {
+            assert!(text.contains("\"title render\"") && !text.contains("\"title other\""), "{text}");
+            // The launcher reads a record's first two lines.
+            let mut lines = text.lines();
+            assert!(lines.next().is_some_and(|l| l.starts_with("unix time ")), "{text}");
+            assert!(lines.next().is_some_and(|l| l.starts_with("larp: unhandled exception 0xc0000005 at ")), "{text}");
+            assert!(text.find("  rax ") < text.find("\"title render\""), "the stacks come behind the record: {text}");
+        }
+    }
+
+    /// As a thread at its very end, whose thread-locals are taken away: a handler that touched one faulted
+    /// in itself, again and again, and Windows named the handler, not the place.
+    #[test]
+    fn a_fault_without_thread_locals_leaves_a_record() {
+        #[inline(never)]
+        unsafe extern "system" fn run(_: *mut std::ffi::c_void) -> u32 {
+            // SAFETY: none: this thread's array is taken away, then nothing is read, on purpose.
+            unsafe {
+                std::arch::asm!("mov gs:[0x58], {}", in(reg) 0usize);
+                std::ptr::without_provenance::<u32>(0x18).read_volatile()
+            }
+        }
+        let text = record_of("a_fault_without_thread_locals_leaves_a_record", || {
+            use windows_sys::Win32::System::Threading::{CreateThread, WaitForSingleObject};
+            // SAFETY: a plain thread, waited for.
+            unsafe {
+                let t = CreateThread(std::ptr::null(), 0, Some(run), std::ptr::null(), 0, null_mut());
+                WaitForSingleObject(t, 30_000);
+            }
+        });
+        if let Some(text) = text {
+            assert!(text.contains("unhandled exception 0xc0000005") && text.contains("read 0x18"), "{text}");
             assert_eq!(text.matches("unix time ").count(), 1, "{text}");
         }
     }
@@ -1269,6 +1781,35 @@ mod end_tests {
     }
 
     #[test]
+    fn a_record_names_the_dll_that_was_not_there() {
+        use windows_sys::Win32::System::Diagnostics::Debug::RaiseException;
+        // `DelayLoadInfo`: its size, two pointers, the DLL's name, by name or not, the function, two handles, the error.
+        let (dll, function) = (c"missing-one.dll", c"MakeSomething");
+        let mut info = [72u64, 0, 0, dll.as_ptr() as u64, 1, function.as_ptr() as u64, 0, 0, 126];
+        let at = info.as_ptr() as usize;
+        let text = record_of("a_record_names_the_dll_that_was_not_there", || {
+            // SAFETY: one parameter, as the C++ runtime passes it.
+            unsafe { RaiseException(DELAY_LOAD[0] as u32, 0, 1, &at) };
+        });
+        if let Some(text) = text {
+            let said = "(a DLL loaded at its first use could not be loaded: missing-one.dll, for MakeSomething; Windows' error 126)";
+            assert!(text.lines().any(|l| l.starts_with("larp: unhandled exception 0xc06d007e at ") && l.ends_with(said)), "{text}");
+        }
+        info[4] = 0;
+        info[5] = 17;
+        assert_eq!(loaded_late(info.as_ptr() as usize).as_deref(), Some("missing-one.dll, for number 17; Windows' error 126"));
+        // Pointers that lead nowhere, and a record that is none.
+        (info[3], info[4], info[5]) = (8, 1, u64::MAX);
+        assert_eq!(
+            loaded_late(info.as_ptr() as usize).as_deref(),
+            Some("a DLL with no readable name, for a function with no readable name; Windows' error 126")
+        );
+        info[0] = 0;
+        assert_eq!(loaded_late(info.as_ptr() as usize), None);
+        assert_eq!((loaded_late(0), loaded_late(usize::MAX - 8)), (None, None));
+    }
+
+    #[test]
     fn a_record_shows_what_the_registers_point_to() {
         let words = [1u64, 2, 3, 4, 5, 6, 7, 0xABC];
         // SAFETY: a zeroed context is valid.
@@ -1283,8 +1824,69 @@ mod end_tests {
         note_damaged_file(r"g:\.\data\ttdb\x.ttpf", 342_048);
         note_damaged_file(r"g:\levels.rpf", 5);
         note_damaged_file(r"g:\levels.rpf", 9);
-        assert_eq!(damaged_files(), "  damaged game file: data\\ttdb\\x.ttpf (at 342048)\n  damaged game file: levels.rpf (at 5)\n");
+        assert_eq!(damaged_files(), "  damaged game file: levels.rpf (at 9)\n  damaged game file: data\\ttdb\\x.ttpf (at 342048)\n");
     }
+
+    #[test]
+    fn the_damaged_file_met_last_comes_first_and_the_oldest_goes() {
+        let mut damaged: Damaged = [const { None }; DAMAGED_KEPT];
+        let names = |damaged: &Damaged| -> Vec<String> { damaged.iter().flatten().map(|(f, at)| format!("{f} {at}")).collect() };
+        assert_eq!(damaged_lines(&damaged), "");
+        for i in 1..=5 {
+            keep_damaged(&mut damaged, format!("f{i}"), i);
+        }
+        // (A player's record had four files, and not the fifth, which ended the run.)
+        assert_eq!(names(&damaged), ["f5 5", "f4 4", "f3 3", "f2 2", "f1 1"]);
+        // One met again comes to the front, once; with no place in it the one before stays.
+        keep_damaged(&mut damaged, "f2".into(), 0);
+        keep_damaged(&mut damaged, "f4".into(), 44);
+        assert_eq!(names(&damaged), ["f4 44", "f2 2", "f5 5", "f3 3", "f1 1"]);
+        for i in 6..=30 {
+            keep_damaged(&mut damaged, format!("f{i}"), i);
+        }
+        let kept = names(&damaged);
+        assert_eq!((kept.len(), kept[0].as_str(), kept[DAMAGED_KEPT - 1].as_str()), (DAMAGED_KEPT, "f30 30", "f15 15"));
+        assert_eq!(damaged_lines(&damaged).lines().count(), DAMAGED_KEPT);
+    }
+}
+
+/// The tests' heap: Windows', but for the threads that are to fail in it.
+#[cfg(test)]
+mod tests_heap {
+    use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::AtomicU32;
+
+    /// 1: the thread [`HERE`] faults as it asks for memory; 2: any does, once that one has.
+    pub(super) static FAILS: AtomicU32 = AtomicU32::new(0);
+    pub(super) static HERE: AtomicU32 = AtomicU32::new(0);
+    static FAILED: AtomicBool = AtomicBool::new(false);
+    /// Asking for a module's name never returns.
+    pub(super) static NO_NAMES: AtomicBool = AtomicBool::new(false);
+
+    struct Heap;
+    // SAFETY: Windows' heap.
+    unsafe impl GlobalAlloc for Heap {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let fails = FAILS.load(Ordering::Relaxed);
+            if fails != 0 {
+                let here = HERE.load(Ordering::Relaxed);
+                if here != 0 && (here == first::this_thread() || fails == 2 && FAILED.load(Ordering::Relaxed)) {
+                    FAILED.store(true, Ordering::Relaxed);
+                    // SAFETY: none: on purpose, as a damaged list of free memory.
+                    unsafe { std::ptr::without_provenance::<u32>(0x28).read_volatile() };
+                }
+            }
+            // SAFETY: the caller's.
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+            // SAFETY: the caller's.
+            unsafe { System.dealloc(at, layout) }
+        }
+    }
+    #[global_allocator]
+    static HEAP: Heap = Heap;
 }
 
 #[cfg(test)]
@@ -1300,6 +1902,114 @@ mod record_tests {
         let process = std::process::id();
         assert_eq!(lines[0], format!("unix time 100, process {process}, LumeGX 1.0.12 (commit 0123456789ab), run r, card, driver 1.2"));
         assert_eq!(lines[1..], ["larp: x", "  #0 y"]);
+    }
+
+    /// What is written ahead of a report's end stands alone until the whole one is there, and stays where anything else
+    /// came behind it. (In a process of its own: the crash log is set once.)
+    #[test]
+    fn a_record_ahead_gives_way_to_the_whole_one_alone() {
+        const FILE: &str = "LARP_TEST_RECORD_AHEAD";
+        if let Some(file) = std::env::var_os(FILE) {
+            let file = std::path::PathBuf::from(file);
+            super::log_crashes_to(file.clone());
+            let said = || {
+                let text = std::fs::read_to_string(&file).unwrap();
+                assert!(text.lines().next().unwrap().starts_with("unix time "), "{text}");
+                text.lines().filter(|l| l.starts_with("larp: ")).map(str::to_owned).collect::<Vec<_>>()
+            };
+            super::log_crash_ahead("larp: loss, a long one at first");
+            assert_eq!(said(), ["larp: loss, a long one at first"]);
+            super::log_crash_ahead("larp: loss 2");
+            assert_eq!(said(), ["larp: loss 2"]);
+            super::log_crash_whole("larp: whole");
+            assert_eq!(said(), ["larp: whole"]);
+            super::log_crash_ahead("larp: loss 3");
+            super::log_crash("larp: another");
+            assert_eq!(said(), ["larp: whole", "larp: loss 3", "larp: another"]);
+            super::log_crash_whole("larp: whole 3");
+            assert_eq!(said(), ["larp: whole", "larp: loss 3", "larp: another", "larp: whole 3"]);
+            return;
+        }
+        let file = std::env::temp_dir().join(format!("larp-ahead-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["a_record_ahead_gives_way_to_the_whole_one_alone", "--nocapture"])
+            .env(FILE, &file)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&file);
+        assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+    }
+
+    /// A process stopped at once behind the early record, as a driver does it: the record is there, and the play log says so.
+    #[test]
+    fn a_record_ahead_is_noted_though_the_process_is_stopped() {
+        const FILE: &str = "LARP_TEST_STOPPED_AHEAD";
+        if let Some(file) = std::env::var_os(FILE) {
+            super::log_crashes_to(file.into());
+            super::log_crash_ahead("larp: loss");
+            std::process::abort();
+        }
+        let file = std::env::temp_dir().join(format!("larp-stopped-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["a_record_ahead_is_noted_though_the_process_is_stopped", "--nocapture"])
+            .env(FILE, &file)
+            .output()
+            .unwrap();
+        let record = std::fs::read_to_string(&file).unwrap_or_default();
+        let _ = std::fs::remove_file(&file);
+        let play = String::from_utf8_lossy(&ran.stderr);
+        assert!(!ran.status.success() && record.contains("\nlarp: loss\n"), "{record}");
+        assert!(play.lines().any(|l| l == larp_core::runlog::record_noted().trim_end()), "{play}");
+    }
+
+    /// A panic that ends only the work it was in is told to whoever asked for that work, with its place, and leaves no record;
+    /// any other does.
+    #[test]
+    fn a_caught_panic_leaves_no_record() {
+        let file = std::env::temp_dir().join(format!("larp-caught-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        super::log_crashes_to(file.clone());
+        let records = |of: &str| std::fs::read_to_string(&file).unwrap_or_default().matches(of).count();
+        let said = std::thread::spawn(|| larp_core::caught::run(|| -> () { panic!("in work of its own") })).join().unwrap().unwrap_err();
+        assert!(said.contains("crash.rs:") && said.contains("in work of its own"), "{said}");
+        assert_eq!(records("in work of its own"), 0);
+        assert!(std::thread::spawn(|| panic!("caught by nobody")).join().is_err());
+        assert_eq!(records("caught by nobody"), 1);
+        let _ = std::fs::remove_file(&file);
+    }
+
+    /// A second panic while the first is on its way to who catches it ends the program: both are in the record. (In a process of
+    /// its own, which it ends.)
+    #[test]
+    fn a_second_panic_while_one_is_caught_leaves_a_record() {
+        const FILE: &str = "LARP_TEST_SECOND_PANIC";
+        struct Second;
+        impl Drop for Second {
+            fn drop(&mut self) {
+                panic!("the second, in a drop");
+            }
+        }
+        if let Some(file) = std::env::var_os(FILE) {
+            super::log_crashes_to(file.into());
+            let _ = larp_core::caught::run(|| {
+                let _second = Second;
+                panic!("the first, to be caught")
+            });
+            return;
+        }
+        let file = std::env::temp_dir().join(format!("larp-second-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let ended = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "crash::record_tests::a_second_panic_while_one_is_caught_leaves_a_record", "--nocapture"])
+            .env(FILE, &file)
+            .output()
+            .unwrap();
+        let record = std::fs::read_to_string(&file).unwrap_or_default();
+        let _ = std::fs::remove_file(&file);
+        assert!(!ended.status.success(), "the program ends");
+        assert!(record.contains("the second, in a drop") && record.contains("the first, to be caught"), "{record}");
     }
 
     /// Threads that fail together each open the file and append their record.

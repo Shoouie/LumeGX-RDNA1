@@ -23,6 +23,7 @@ pub fn run(
     if execute {
         const BUILD: &str = env!("LUMEGX_BUILD");
         larp_core::runlog::started(BUILD);
+        tracing::info!("run: {}", larp_core::boot::said());
         larp_loader::crash_records_name(BUILD);
         larp_gpu::on_card(larp_loader::crash_records_card);
     }
@@ -142,6 +143,9 @@ pub fn run(
         return Ok(());
     }
 
+    // Whether `LARP_CONTROLS=native` can be: the prompts below ask.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::nativekeys::check(&hash, image.base()) };
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
     // and PC Keyboard key-cap prompts:
     //   LARP_PROMPTS=auto (default): by the input asked for and the pads connected at the start
@@ -153,7 +157,29 @@ pub fn run(
     {
         let prompts_env = std::env::var("LARP_PROMPTS").ok();
         let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
+        let native = larp_hle::nativekeys::chosen();
+        if let (true, Some(b)) = (native, build) {
+            // Keys and pad in one icon movie, by what was used last; a style asked for stays.
+            use larp_game::prompts::{Style, hook, live};
+            let playstation = || larp_hle::modules::gameinput::playstation_pad_present().then_some(Style::PlayStation);
+            let pad = match env_lc.as_deref() {
+                Some("xbox") => None,
+                Some("playstation" | "ps" | "dualsense") => Some(Style::PlayStation),
+                _ => playstation(),
+            };
+            match env_lc.as_deref() {
+                Some("xbox" | "playstation" | "ps" | "dualsense") => live::always(false),
+                Some("keys" | "keycaps" | "keyboard" | "kb") => live::always(true),
+                _ => {}
+            }
+            // SAFETY: the mapped title image; no title thread runs yet.
+            match unsafe { hook::install_live(&image, b.key_prompts, pad, larp_hle::nativekeys::keys_of_icon) } {
+                Ok(()) => println!("prompts        by the device in use: hook placed"),
+                Err(refused) => println!("prompts        by the device in use: {refused}"),
+            }
+        }
         let style = match env_lc.as_deref() {
+            _ if native => None,
             Some("xbox") => None,
             Some("playstation" | "ps" | "dualsense") => Some(larp_game::prompts::Style::PlayStation),
             Some("keys" | "keycaps" | "keyboard" | "kb") => Some(larp_game::prompts::Style::KeyCaps),
@@ -222,6 +248,7 @@ pub fn run(
             "crashes       the last run ended in a host GPU failure: device-removed data is on until a run ends in order (LARP_D3D12_DRED=0 turns it off)"
         );
     }
+    larp_gpu::losslearned::use_file(temp.with_file_name(larp_gpu::losslearned::FILE), larp_core::runlog::last_end(&last_end));
     larp_loader::log_crashes_to(crashes);
     larp_core::runlog::ended_file(last_end);
     larp_hle::modules::kernel::report_host_aborts();
@@ -267,12 +294,14 @@ pub fn run(
     dlss(&hash, &image)?;
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::rt_scene_pass(&hash, image.base());
+    crate::rtbooks::install(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::population(&hash, image.base());
     crate::hooks::local_shadows(&hash, image.base());
+    crate::hooks::frame_counters(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -292,6 +321,10 @@ pub fn run(
     // (`controls.ini`), after the camera hook it checks for.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // Keys and mouse as sources of the title's own mapper (`LARP_CONTROLS=native`), after the
+    // mouse's hooks.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::nativekeys::install(image.base()) };
     // The vignette, film grain and lens flares switches (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::screenfx::install(&hash, image.base()) };
@@ -322,6 +355,7 @@ pub fn run(
     let _title_watchdog = quiet_title_watchdog(image.base(), &original_hash);
     // The game on the player's Discord profile (`LARP_DISCORD=1`), until this process ends.
     crate::discord::start(larp_hle::runtime::title().id);
+    larp_hle::modules::d3d12x::title_begins();
     // SAFETY: imports are bound; from here on we run title code.
     let main =
         unsafe { image.clone().spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
@@ -663,6 +697,7 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
             ControlsMode::Mnk => "mnk",
             ControlsMode::Pad => "pad",
             ControlsMode::Auto => "auto",
+            ControlsMode::Native => "native",
         },
         style = match style {
             Some(larp_game::prompts::Style::KeyCaps) => "key caps",

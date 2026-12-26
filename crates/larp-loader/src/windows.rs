@@ -11,7 +11,9 @@ use anyhow::{Context, Result, bail};
 use larp_pe::{ImageInfo, ImportSymbol};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
+use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::thunks::{ImportSite, ThunkBlock, UnimplementedPolicy};
 use crate::{
@@ -190,6 +192,49 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
     std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))?;
     Ok(())
+}
+
+/// How often a slot is tried whose page another thread makes read-only again.
+const SLOT_TRIES: u32 = 1000;
+
+/// Writes `value` in the pointer slot at `at` and gives its page its protection back; how many tries it
+/// took. Another thread (a mod's, with a hook of its own in the same table) may set the page's protection
+/// between two calls of ours, and a plain write then faults and ends the game: Windows writes the slot,
+/// which refuses instead, and the page is opened again. The last try is the plain write all the same, for a
+/// PC where something refuses every such call.
+///
+/// # Safety
+/// `at` is a pointer slot of an image whose code does not run yet.
+unsafe fn put_in_slot(at: usize, value: u64) -> Result<u32> {
+    let mut kept = None;
+    let mut error = std::io::Error::other("no try");
+    for n in 1..=SLOT_TRIES {
+        let (mut old, mut written) = (0, 0);
+        // SAFETY: the caller's slot; Windows copies the 8 bytes or says that it cannot.
+        let done = unsafe {
+            if VirtualProtect(at as *const c_void, 8, PAGE_READWRITE, &mut old) == 0 {
+                error = std::io::Error::last_os_error();
+                break;
+            }
+            // (The page's own is what it had at the first try.)
+            kept.get_or_insert(old);
+            if n == SLOT_TRIES {
+                (at as *mut u64).write_volatile(value);
+                written = 8;
+            }
+            written == 8 || WriteProcessMemory(GetCurrentProcess(), at as *const c_void, (&raw const value).cast(), 8, &mut written) != 0
+                && written == 8
+        };
+        if done {
+            let mut ignored = 0;
+            // SAFETY: the protection the page had.
+            unsafe { VirtualProtect(at as *const c_void, 8, kept.unwrap_or(old), &mut ignored) };
+            return Ok(n);
+        }
+        error = std::io::Error::last_os_error();
+        std::thread::yield_now();
+    }
+    Err(error.into())
 }
 
 impl LoadedImage {
@@ -378,21 +423,25 @@ impl LoadedImage {
     /// Protects and restores each slot on its own: import tables can sit in
     /// sections with different protections (delay-load tables in `.didat`).
     fn write_slots(&self, slots: &[(u32, usize)]) -> Result<()> {
+        let mut again = 0;
+        let mut first = None;
         for &(rva, address) in slots {
-            let slot = (self.base() + rva as usize) as *mut u64;
-            let mut old = 0;
-            // SAFETY: the parser only yields slots inside the image.
-            if unsafe { VirtualProtect(slot as *const c_void, 8, PAGE_READWRITE, &mut old) } == 0 {
-                bail!(
-                    "VirtualProtect(IAT slot {rva:#x}) failed: {}",
-                    std::io::Error::last_os_error()
-                );
+            // SAFETY: the parser only yields slots inside the image, 8-byte aligned by the PE format.
+            let tries = unsafe { put_in_slot(self.base() + rva as usize, address as u64) }
+                .with_context(|| format!("import slot {rva:#x}: could not be written"))?;
+            if tries > 1 {
+                again += tries - 1;
+                first.get_or_insert((rva, tries));
             }
-            // SAFETY: inside the image, now writable, 8-byte aligned by the PE format.
-            unsafe { slot.write_volatile(address as u64) };
-            let mut ignored = 0;
-            // SAFETY: restoring the protection we just changed.
-            unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
+        }
+        if let Some((rva, tries)) = first {
+            tracing::warn!(
+                again,
+                slot = format_args!("{rva:#x}"),
+                page = format_args!("{:#x}", (self.base() + rva as usize) & !0xFFF),
+                tries,
+                "imports: a page of the import table was made read-only while it was written (another thread changes it as well): written again"
+            );
         }
         Ok(())
     }
@@ -554,4 +603,55 @@ unsafe fn write_slot(slot: *mut usize, rva: u32, value: usize) -> Result<(), Slo
     let mut ignored = 0;
     unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READONLY, VirtualAlloc, VirtualQuery};
+
+    /// A thread that makes the page read-only all the while, as one that hooks the same table.
+    #[test]
+    fn a_slot_is_written_while_another_thread_protects_its_page() {
+        // SAFETY: a page of the test's own, never given back.
+        let page = unsafe { VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY) } as usize;
+        assert_ne!(page, 0);
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Relaxed) {
+                    let mut old = 0;
+                    // SAFETY: the page above.
+                    unsafe { VirtualProtect(page as *const c_void, 8, PAGE_READONLY, &mut old) };
+                }
+            });
+            let mut tries = 0;
+            let mut wrong = 0;
+            for i in 0..20_000usize {
+                let at = page + i % 512 * 8;
+                // SAFETY: a slot of that page, readable whatever its protection.
+                unsafe {
+                    tries += put_in_slot(at, i as u64).unwrap_or(0);
+                    wrong += usize::from((at as *const u64).read_volatile() != i as u64);
+                }
+            }
+            stop.store(true, Relaxed);
+            eprintln!("20000 slots in {tries} tries, {wrong} wrong");
+            assert_eq!(wrong, 0);
+        });
+    }
+
+    #[test]
+    fn a_slot_written_keeps_its_pages_protection() {
+        // SAFETY: a page of the test's own; plain data.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY) as usize;
+            assert_eq!(put_in_slot(page + 8, 7).expect("written"), 1);
+            let mut info: windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            VirtualQuery(page as *const c_void, &mut info, size_of_val(&info));
+            assert_eq!(info.Protect, PAGE_READONLY);
+            assert!(put_in_slot(0x1000, 7).is_err(), "nothing there");
+        }
+    }
 }

@@ -47,7 +47,7 @@ pub mod vehicle_notch;
 mod windows;
 
 pub use crash::{
-    crash_records_card, crash_records_name, locate, log_crash, log_crashes_to, note_damaged_file, note_title_output, report_crashes, report_unhandled, set_filter,
+    crash_records_card, crash_records_name, locate, log_crash, log_crash_ahead, log_crash_whole, log_crashes_to, note_damaged_file, note_title_output, report_crashes, report_unhandled, set_filter,
 };
 pub use after::call_after;
 pub use nullread::{BadRead, Interpreter, NoFile, Places, Step, name_files_by, title_faults};

@@ -410,6 +410,7 @@ mod tests {
     /// textures and let go; none where the title was first.
     #[test]
     fn a_feature_is_evaluated_once_and_let_go() {
+        let _one = crate::softdevice::one();
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
         // SAFETY: plain creations on the software adapter.

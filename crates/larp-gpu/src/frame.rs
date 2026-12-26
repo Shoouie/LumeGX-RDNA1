@@ -226,6 +226,9 @@ pub(crate) extern "system" fn wait(
         wait = Duration::ZERO;
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
+    if !origin {
+        crate::inputage::slept(wait.min(limit).as_micros() as u64);
+    }
     crate::stutter::add(crate::stutter::Work::Pacing, wait.min(limit).as_micros() as u64);
     let hr = if wait > limit {
         std::thread::sleep(limit);
@@ -257,6 +260,7 @@ pub(crate) extern "system" fn wait(
         crate::firsttargets::frame();
         crate::stall::start();
         crate::reflex::submit_begin();
+        crate::inputage::submit_begins();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };

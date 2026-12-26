@@ -419,7 +419,14 @@ float4 kept_end(float3 from, float3 d, int3 origin, out uint what) {
     [loop] for (uint i = 0; i < 32; i++) {
         int3 c = int3(floor((from + d * (occ_cell * (0.5 + i))) / occ_cell));
         int cell = occ_at(c, origin);
-        if (cell < 0) break;
+        if (cell < 0) {
+#ifdef KEPT_EDGE
+            // A way near level that leaves what is known of the world within 8 m has met nothing only for want of room: far
+            // down a hall that is no sky. It counts as one whose end no camera has seen.
+            lost = lost || (i < 16 && d.z < 0.25);
+#endif
+            break;
+        }
         uint w = occ.Load(cell);
         lost = lost || w == OCC_UNSEEN;
         if (w == OCC_SOLID) {
@@ -487,11 +494,6 @@ void kept_air(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     float level_sky = asfloat(sky.Load(KEPT_CUBE + 12));
     if (wanted) {
         way = kept_end((c + 0.5 + 0.4 * (float3(u, frac(u.x + u.y)) * 2 - 1)) * occ_cell, d, origin, what);
-#ifdef KEPT_EDGE
-        // A way near level that meets nothing has only left what is known of the world (16 m): in a hall, or through a door
-        // into a long room, that is no sky. It takes what the other ways take, or the sky through an opening.
-        if (what == KEPT_OPEN && d.z < 0.25) what = KEPT_LOST;
-#endif
     }
     // The openings no camera has seen from here: a room whose window has been behind the camera since the start has its
     // light too.
@@ -562,7 +564,7 @@ void kept_air(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 #endif
 #ifdef KEPT_REST
         uint2 slot = sky.Load2(air_at(k, s) + 24);
-        bool held_here = (slot.x & 0xfff) == air_tag(k) && (slot.x >> 12) != 0 && kept_clock().x - (slot.x >> 12) < KEPT_LIFE && !all_of_them;
+        bool held_here = (slot.x & 0xfff) == air_tag(k) && (slot.x >> 12) != 0 && (slot.x >> 12) >= kept_clock().y && kept_clock().x - (slot.x >> 12) < KEPT_LIFE && !all_of_them;
         uint sets = held_here ? slot.y : 0, looked = 0;
         for (uint j = 0; j < REST_SETS; j++) looked += sets / REST_POWERS[j] % REST_LEVELS != 0 ? 1 : 0;
         uint was = sets / REST_POWERS[set] % REST_LEVELS, is = rest_level(dot(sum.rgb + (64 - sum.w) * air_mean.rgb, LUMA) / 64);

@@ -56,10 +56,10 @@ fn mended() -> &'static str {
     })
 }
 
-/// The simple light's picture is at rest without being asked: its light in the air stays while nothing changes, and a place
-/// that knows its own room does not take the light of the one in view, and a level way that leaves what is known of the
-/// world is no open sky (the shader's `KEPT_REST`, `KEPT_OWN`, `KEPT_EDGE`). `0` for a switch leaves it out. The normal
-/// light asks for the first two with `1` (`kept::trials`) and has no third.
+/// The simple light's picture is at rest without being asked: its light in the air stays while nothing changes, a place
+/// that knows its own room does not take the light of the one in view, and a level way that soon leaves what is known of
+/// the world is no open sky (the shader's `KEPT_REST`, `KEPT_OWN`, `KEPT_EDGE`). `0` for a switch leaves it out. The
+/// normal light asks for the first two with `1` (`kept::trials`) and has no third.
 const REST: [(&str, &str); 3] = [("LARP_KEPT_REST", "KEPT_REST"), ("LARP_KEPT_OWN", "KEPT_OWN"), ("LARP_KEPT_EDGE", "KEPT_EDGE")];
 fn rest(value: impl Fn(&str) -> Option<String>) -> String {
     let on: String = REST.iter().filter(|(name, _)| value(name).is_none_or(|v| v.trim() != "0")).map(|(_, define)| format!("#define {define} 1\r\n")).collect();

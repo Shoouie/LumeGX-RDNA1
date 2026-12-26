@@ -569,3 +569,56 @@ fn a_still_room_by_the_simple_light() {
         println!("still {what}, single probes: swing middle {:.3} EV, a tenth over {:.3}, a hundredth over {:.3}", swings[swings.len() / 2], swings[swings.len() * 9 / 10], swings[swings.len() * 99 / 100]);
     }
 }
+
+/// How soon the light is where it ends: after a cut into the room from the street, and after its lamp comes on while it is
+/// in view (by night), the last frame at which a place is over 0.1 EV from its light at frame 600.
+#[test]
+#[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored simple::street"]
+fn how_soon_the_simple_light_settles() {
+    for (what, day, on) in [("cut, day", 1.0, false), ("cut, night", NIGHT, false), ("lamp on, night", NIGHT, true)] {
+        let scene = |lit: bool| if day > 0.5 { day_house() } else { lamp_house(if lit { LAMP } else { 0.0 }) };
+        let mut b = Bench::of(Way::Simple, day, scene(!on));
+        b.openings = vec![WINDOW];
+        let facing = b.look(FACING.0, FACING.1);
+        if on {
+            b.stay_at(&facing, 200, at(LIT_ROOM));
+            b.scene = scene(true);
+        } else {
+            let street = b.look(STREET[1].0, STREET[1].1);
+            b.stay_at(&street, 60, |_, _| [0.0; 1]);
+        }
+        let seen = b.look(FACING.0, FACING.1);
+        let runs: Vec<[f32; 2]> = (0..600).map(|i| (b.go(&seen, !on && i == 1), at(LIT_ROOM)(&seen, &b.means)).1).collect();
+        let should = truth(&scene(true), LIT_ROOM, day);
+        for i in 0..2 {
+            let end = runs[540..].iter().map(|r| r[i]).sum::<f32>() / 60.0;
+            let late = |ev: f32| runs.iter().rposition(|r| (r[i].max(1e-9) / end).log2().abs() > ev).map_or(0, |f| f + 1);
+            println!("settle {what}, {}: ends {end:.4} ({:+.2} EV of the truth), within 0.3 EV from frame {}, within 0.1 EV from frame {}", PLACES[i], (end / should[i]).log2(), late(0.3), late(0.1));
+        }
+    }
+}
+
+/// A room without a window behind a wall, seen first after a cut from the street: how far its light ends from the truth.
+#[test]
+#[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored simple::street"]
+fn a_dim_room_after_a_cut_has_its_light() {
+    for (what, day) in [("night", NIGHT), ("day", 1.0)] {
+        let dim = || {
+            let mut s = lamp_house(LAMP);
+            s.lamps = vec![([8.3, 3.0, 2.2], 60.0)];
+            s
+        };
+        let mut b = Bench::of(Way::Simple, day, dim());
+        b.openings = vec![WINDOW];
+        let street = b.look(STREET[1].0, STREET[1].1);
+        b.stay_at(&street, 60, |_, _| [0.0; 1]);
+        let lit = b.look(FACING.0, FACING.1);
+        b.go(&lit, true);
+        b.stay_at(&lit, 90, |_, _| [0.0; 1]);
+        let seen = b.look(DARK.0, DARK.1);
+        b.go(&seen, true);
+        let got = b.stay_at(&seen, 300, at(DARK_ROOM));
+        let should = truth(&dim(), DARK_ROOM, day);
+        println!("dim room after a cut, {what}: {got:.4?}, should be {should:.4?}: {:+.2} / {:+.2} EV", (got[0] / should[0]).log2(), (got[1] / should[1]).log2());
+    }
+}

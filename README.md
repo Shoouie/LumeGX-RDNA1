@@ -129,8 +129,9 @@ Both the **untouched original `larp` release (`1c2a608`)** and the upstream **Co
 
 The game's renderer needs **D3D12 enhanced barriers** from the card's driver, and nothing in LumeGX can stand in for them.
 
-- **Radeon RX 400 and RX 500** (such as the RX 580 and RX 590) and **older Intel graphics** (such as UHD): their drivers do not have them.
-- **Radeon RX Vega**: some drivers have them and some do not. Where they are there, the game may still lose the card.
+- **Older AMD cards than the Radeon RX 400** and **older Intel graphics** (such as UHD): their drivers do not have them.
+- **Radeon RX 400 and RX 500** (such as the RX 580 and RX 590): we know of no driver that has them. If yours is not AMD's newest for the card, you can try that one.
+- **Radeon RX Vega and Radeon VII**: some drivers for RX Vega have them and some do not, so update the driver. Where they are there, the game may still lose the card. No log shows a Radeon VII running the game yet.
 - **Radeon RX 5000 and newer**: supported. If one is refused, update its driver, and check that `bin\D3D12\D3D12Core.dll` is there.
 
 Such a PC gets the message `LumeGX cannot use this PC's graphics` before the game starts, with what each card lacks.
@@ -265,7 +266,7 @@ build: it fetches 13 files of AMD's FidelityFX SDK. Without them the build warns
 
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (`GPL-3.0-or-later`).
 - **[gamingwithhomie/larp](https://github.com/gamingwithhomie/larp)**, **[larp-amd](https://github.com/iceboerg00/larp-amd)** and **[larpcity/larp](https://github.com/larpcity/larp)** and their contributors.
-- **[larpcity/larp](https://github.com/larpcity/larp)**, c0ldpiston, for the fixes of FSR 3.1 frame generation round the player's car ([patches](patches/README.md)), and MrHumanRebel, for the approach to compacting the textures' heaps; with changed shaders of AMD's **[FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)** (`MIT`, see [NOTICE](NOTICE)).
+- **[larpcity/larp](https://github.com/larpcity/larp)**, c0ldpiston, for the fixes of FSR 3.1 frame generation round the player's car ([patches](patches/README.md)), MrHumanRebel, for the approach to compacting the textures' heaps, and its contributors, for the prompt icons that follow the device in use; with changed shaders of AMD's **[FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)** (`MIT`, see [NOTICE](NOTICE)).
 - **[clancy-larp](https://github.com/ka1qux/clancy-larp)** by ka1qux and contributors, for the fed heap in card memory, the streaming pause loan and the automatic device-removed data.
 - **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, mouse and keyboard, Z-ROX controller hold, and the layout of the F10 menu, which follows its F1 menu (the colours are our own).
 - **[Old Wolf](https://github.com/bymsec/victory-rx580)** (VIctory for the RX 580), reviewed for its fixes to cards without mesh shaders or ray tracing ([review](docs/oldwolf-v0.3.3-review.md)).
@@ -273,6 +274,9 @@ build: it fetches 13 files of AMD's FidelityFX SDK. Without them the build warns
 - **[AURIX RX](https://github.com/1Pinex/AURIX-RX)** (`GPL-3.0`) for the rule for light hair and the launcher profiles' memory limits and density steps.
 - **[PengVIn](https://git.gtahub.st/joshdude/PengVIn)** (`GPL-3.0`), after Hufflez's Linux build, for where the game chooses its PS5 Pro preset.
 - **[VODKA](https://github.com/skuza-oss/vodka)** (`GPL-3.0`) for the far street lamps (PandaChanMan) and the reflections at the ultra quality (MarkPorohnja and others), and for where a moved texture is exchanged while the textures' heaps are compacted.
+- **[Mandy](https://git.gtahub.st/Mandy/Mandy)** (`GPL-3.0-or-later`) for keeping our frame generation off while OptiScaler generates frames (see [NOTICE](NOTICE)).
+- **icyFri** for the study of graphics cards with little memory and the order of memory that comes from it.
+- **[VIda-LARP](https://github.com/Zelbrad/VIda-LARP)** (`GPL-3.0`) by Zelbrad for the even frame pacing: a frame after a late one is not made up for by a faster one.
 - **[Whiskey](https://github.com/nerofrizzy/Whiskey)** (`GPL-3.0`) by frizzynero for the sun's shadow tiles.
 - **[ReVIctory](https://github.com/ReTerryDavis/ReVIctory)** (`GPL-3.0`) for the idea of decoding sound and computing reverb on threads of its own.
 - **[ravana](https://github.com/iamsandakelum/ravana)** (`GPL-3.0`) by Sandakelum Senevirathna for the finding that the game's heap of constants hands out memory outside itself when full, and for the idea of one set of threads for both kinds of sound work.

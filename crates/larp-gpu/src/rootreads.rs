@@ -44,6 +44,8 @@ const GOOD: &[&str] = &[
     "portals.Load3(gi * 64 + 48)",
     // The slot is held within the kinds a line before.
     "kinds.Load(at & ~3u)",
+    // A place of the air (`air_at`): its number is held within the grid's cells and the grid is one of the two, for every group there is.
+    "sky.Load(at + 24)",
 ];
 
 /// The source without its comments.

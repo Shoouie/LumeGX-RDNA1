@@ -543,6 +543,12 @@ fn guards() -> std::sync::MutexGuard<'static, Guards> {
     locked(&GUARDS, 0)
 }
 
+/// The same for a thread without thread-locals (`larp_core::tls`): its wait is not noted.
+#[cold]
+fn guards_unnoted() -> std::sync::MutexGuard<'static, Guards> {
+    GUARDS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The write-watch journal, shared read lock taken.
 fn journal_read() -> std::sync::RwLockReadGuard<'static, Journal> {
     let g = match JOURNAL.try_read() {
@@ -1353,10 +1359,6 @@ fn install_gap() {
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS || r.NumberParameters < 2 {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        // (The thread that makes a change touches none of its bytes.)
-        if CHANGING.get() != 0 {
-            return EXCEPTION_CONTINUE_SEARCH;
-        }
         use std::sync::atomic::Ordering::Relaxed;
         let (what, at) = (r.ExceptionInformation[0], r.ExceptionInformation[1]);
         const READ: usize = 0;
@@ -1364,11 +1366,23 @@ fn install_gap() {
         if (what != READ && what != WRITE) || at < CHANGED[0].load(Relaxed) || at >= CHANGED[1].load(Relaxed) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
+        // (The thread that makes a change touches none of its bytes. A thread at its very start or end has no
+        // thread-locals, and makes none.)
+        let changing = larp_core::tls::with(|| CHANGING.get());
+        if changing.is_some_and(|n| n != 0) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
         let held = |s: &Spans| s.changes.iter().any(|c| c.1 <= at && at < c.2);
         let mut s = spans();
         if held(&s) {
             while held(&s) {
-                s = spans_wait(s, crate::stall::Doing::Handler, at);
+                if changing.is_some() {
+                    s = spans_wait(s, crate::stall::Doing::Handler, at);
+                } else {
+                    drop(s);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    s = spans();
+                }
             }
             drop(s);
             VIEW_CALLS[6].fetch_add(1, Relaxed);
@@ -1559,11 +1573,11 @@ fn install() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let at = r.ExceptionInformation[1];
-        let _noted = crate::stall::doing(crate::stall::Doing::Handler, at as u64);
+        let _noted = larp_core::tls::with(|| crate::stall::doing(crate::stall::Doing::Handler, at as u64));
         // Held across both checks: another thread may have opened the block
         // since this one faulted, and a copy may have guarded it again since
         // (then it is ours again, not read-only for some other reason).
-        let mut g = guards();
+        let mut g = if _noted.is_some() { guards() } else { guards_unnoted() };
         // A block read-only only to name its writer ([`observe`]): it has
         // its protection back; a guard on it is still opened below. Under
         // the guards' lock, which `observe` holds while it makes blocks
@@ -1885,4 +1899,53 @@ mod tests {
         let noted = written.iter().find(|w| w.0 == b.0 / PAGE).map_or(0, |w| w.1);
         assert!(noted > had, "the write is noted {noted}, the reader's copy stands at {had}: it is never taken");
     }
+}
+
+/// A fault on a thread at its very end, whose thread-locals are taken away: the handlers for changes of mapping
+/// (a read) and for guarded blocks (a write) pass it on and do not fault in themselves.
+#[cfg(all(test, target_arch = "x86_64"))]
+#[test]
+fn a_fault_without_thread_locals_goes_on() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
+    static PAGE: AtomicUsize = AtomicUsize::new(0);
+    static CAME: AtomicUsize = AtomicUsize::new(0);
+    /// The next one asked: the page can be read then.
+    unsafe extern "system" fn next(info: *mut EXCEPTION_POINTERS) -> i32 {
+        let page = PAGE.load(Relaxed);
+        // SAFETY: the exception being dispatched; the test's page.
+        unsafe {
+            if page == 0 || (*(*info).ExceptionRecord).ExceptionInformation[1] != page {
+                return 0;
+            }
+            CAME.fetch_add(1, Relaxed);
+            let mut old = 0;
+            VirtualProtect(page as *const _, 0x1000, PAGE_READWRITE, &mut old);
+        }
+        -1
+    }
+    // SAFETY: a page of the test's own.
+    let page = unsafe { VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS) } as usize;
+    drop(title_memory_remapping(page, 0x1000));
+    PAGE.store(page, Relaxed);
+    install();
+    let read = std::thread::spawn(move || {
+        // SAFETY: the handler above; the array is put back before anything else runs here.
+        unsafe {
+            AddVectoredExceptionHandler(0, Some(next));
+            let array: usize;
+            let mut old = 0;
+            std::arch::asm!("mov {}, gs:[0x58]", out(reg) array);
+            std::arch::asm!("mov gs:[0x58], {}", in(reg) 0usize);
+            let mut got = (page as *const u64).read_volatile();
+            VirtualProtect(page as *const _, 0x1000, PAGE_READONLY, &mut old);
+            (page as *mut u64).write_volatile(7);
+            got += (page as *const u64).read_volatile();
+            std::arch::asm!("mov gs:[0x58], {}", in(reg) array);
+            got
+        }
+    });
+    assert_eq!(read.join().expect("read and written"), 7);
+    assert_eq!(CAME.load(Relaxed), 2);
 }

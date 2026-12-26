@@ -67,12 +67,12 @@ use crate::tablespans::{Span, Spans, Writer};
 static ON: AtomicU8 = AtomicU8::new(2);
 
 /// Whether tables' lists are published and bound by offset (`LARP_TABLE_DIRECT`, on unless `0`). Off in
-/// diagnostics builds, whose checks read the lists a bind builds.
+/// diagnostics builds unless `1`: their checks read the lists a bind builds.
 #[inline]
 pub(crate) fn on() -> bool {
     match ON.load(Relaxed) {
         2 => {
-            let on = !cfg!(feature = "diagnostics") && crate::perf_flags::speed_on("LARP_TABLE_DIRECT");
+            let on = crate::perf_flags::speed_on_listless("LARP_TABLE_DIRECT");
             ON.store(u8::from(on), Relaxed);
             if on {
                 tracing::info!("descriptor tables: lists published where the title writes them, bound by offset (LARP_TABLE_DIRECT)");

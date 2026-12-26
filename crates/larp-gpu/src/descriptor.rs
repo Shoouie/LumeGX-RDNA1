@@ -76,8 +76,7 @@ pub(crate) struct Heap {
 static PICKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const PICKED_LEAST: u32 = 4096;
 
-/// The heap a pass ahead of the draws looks at (`crate::draw::heap_ahead`).
-#[cfg(not(feature = "diagnostics"))]
+/// The heap a pass ahead of the draws looks at (`crate::draw::heap_ahead`), and one made at a submission.
 pub(crate) fn picked_heap() -> Option<&'static Heap> {
     let this = PICKED.load(std::sync::atomic::Ordering::Acquire) as This;
     (!this.is_null()).then(|| heap(this))
@@ -86,6 +85,11 @@ pub(crate) fn picked_heap() -> Option<&'static Heap> {
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
     // SAFETY: called from descriptor heap methods only.
     unsafe { &*this.cast::<Heap>() }
+}
+
+/// The host side of [`picked_heap`], if it is made.
+pub(crate) fn picked_host() -> Option<&'static host::HostHeap> {
+    picked_heap()?.host.get()?.as_ref()
 }
 
 impl Heap {
@@ -375,14 +379,14 @@ pub(crate) fn unmake_showing(stale: &std::collections::HashSet<usize>) -> u64 {
 }
 
 /// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that heap still exists.
-pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
+/// `heap`, if that heap still exists. `list`: the host list that had them, for a loss report (0: not known).
+pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32, list: u64) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
         && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
     {
-        host.release(first, n);
+        host.release(first, n, list);
     }
 }
 

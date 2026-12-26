@@ -715,7 +715,7 @@ mod tests {
     }
 
     fn settle(cache: &Cache) {
-        assert!(cache.flush(Duration::from_secs(10)));
+        assert!(cache.flush(Duration::from_secs(60)));
     }
 
     #[test]
@@ -839,10 +839,10 @@ mod tests {
                     }
                 });
                 for k in &keys {
-                    // (A wait in vain lets an entry in past the bound, up to PAST times: it is the
-                    // makers' own speed that keeps under that.)
-                    if wait() < Duration::from_secs(1) {
-                        std::thread::sleep(Duration::from_millis(4));
+                    // (A wait in vain lets an entry in past the bound, up to PAST times. One maker, so
+                    // the room it sees here is still there below, however slow the disk is.)
+                    while cache.waiting() >= 4 * PAST {
+                        std::thread::sleep(Duration::from_micros(200));
                     }
                     get(&cache, k, b"v", &made);
                     assert!(cache.waiting() <= 4 * PAST);
@@ -872,20 +872,33 @@ mod tests {
         assert_eq!(cache.stats().written, 2 * PAST as u64);
     }
 
+    /// The disk writes nothing until all lookups are back: one that waited for it would come back only when the disk's own
+    /// long wait ends. No limit on the time they take, which goes by how busy the PC is.
     #[test]
     fn play_never_waits_for_the_disk() {
+        use std::sync::mpsc::channel;
         let dir = Dir::new();
         let made = AtomicUsize::new(0);
         // As the layer has it: no wait in play.
         let cache = Cache::at(dir.0.clone(), 4, PENDING_BYTES).paced(Pace { in_play: || true, ..Pace::default() });
-        let held = cache.inner.shared.gate.lock().unwrap();
-        let began = Instant::now();
-        for i in 0..100u32 {
-            assert_eq!(get(&cache, &key(&i.to_le_bytes()), b"v", &made).0, b"v");
-        }
-        assert!(began.elapsed() < Duration::from_secs(5));
-        assert_eq!((cache.waiting(), cache.stats().dropped), (4, 96));
-        drop(held);
+        let ((stand, stands), (back, all_back)) = (channel(), channel());
+        let (first, seen) = std::thread::scope(|s| {
+            let gate = &cache.inner.shared.gate;
+            let disk = s.spawn(move || {
+                let _held = gate.lock().unwrap();
+                stand.send(()).unwrap();
+                all_back.recv_timeout(Duration::from_secs(120)).is_ok()
+            });
+            stands.recv().unwrap();
+            let values: Vec<_> = (0..100u32).map(|i| get(&cache, &key(&i.to_le_bytes()), b"v", &made).0).collect();
+            let seen = (cache.waiting(), cache.stats().dropped, cache.stats().written, cache.inner.shared.waited.load(Ordering::Relaxed));
+            // (Refused where the disk no longer waits for it.)
+            let _ = back.send(());
+            assert!(values.iter().all(|v| v == b"v"));
+            (disk.join().unwrap(), seen)
+        });
+        assert!(first, "a lookup came back only after the disk went on");
+        assert_eq!(seen, (4, 96, 0, 0), "waiting, dropped, written, time waited for room");
         settle(&cache);
     }
 

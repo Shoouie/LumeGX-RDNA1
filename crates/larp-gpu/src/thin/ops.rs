@@ -77,6 +77,8 @@ pub(super) enum Op {
         address: u64,
         size: u64,
     },
+    /// The title's render phase the calls from here on were made in (`crate::phases::begin`).
+    Phase(Option<u8>),
 }
 
 const _: () = assert!(size_of::<Op>() <= 24);

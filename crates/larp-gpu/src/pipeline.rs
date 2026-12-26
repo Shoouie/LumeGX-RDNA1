@@ -68,6 +68,13 @@ pub(crate) struct Shader {
     quad: OnceLock<Option<Translated>>,
 }
 
+impl Shader {
+    /// The title's own bytes of it, for a variant of ours (`screenprobes::title`).
+    pub(crate) fn container_bytes(&self) -> kept::Bytes {
+        self.container.bytes()
+    }
+}
+
 impl std::fmt::Debug for Shader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} {}", self.stage, self.hash)
@@ -474,7 +481,9 @@ fn from_cache(
     let misses = || crate::shader_cache::counts().1;
     let before = misses();
     let (host, facts) = crate::shader_cache::translation(form, container)?;
-    Ok((host, facts, misses() == before))
+    let kept = misses() == before;
+    crate::shaderparts::seen(container, kept);
+    Ok((host, facts, kept))
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
@@ -1211,6 +1220,12 @@ pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
 }
 
+/// The title's code is about to run: its watchdog is fed until its first picture, for a bounded
+/// time ([`make`]).
+pub fn title_begins() {
+    make::title_begins();
+}
+
 
 /// Asks for what a bind reads of the host pipeline of `this`, the pipeline a list has set
 /// (`crate::ahead`): called at the title's first root argument after it.
@@ -1247,6 +1262,7 @@ pub(crate) fn prepare_host() {
 /// (`created::save`).
 pub fn save_pipeline_cache() {
     // The translations still on their way to disk first (3 s at most).
+    crate::shaderparts::said("the process ends");
     crate::shader_cache::drain("the process ends", std::time::Duration::from_secs(3), true);
     blobs::end();
     blobs::save_created();

@@ -744,10 +744,10 @@ pub(crate) struct Read {
     /// other layout is UNDEFINED: nothing is held). Last, the host layout
     /// the entry leaves the depth texture in.
     twins: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6], u32)>,
-    /// The entries that take a depth texture with a twin into UNORDERED_ACCESS (true) or out of it,
-    /// from or to any layout: its place in `copies`, its twin and the range
-    /// (`crate::host::HostList::twin_open`).
-    opens: Vec<(bool, usize, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
+    /// The twins of the entries that take a depth texture with one into UNORDERED_ACCESS or out of
+    /// it, from or to any layout: a shader may write one from here on through a view no command
+    /// names, so the list holds them (`crate::host::HostList::holds_twin`).
+    opens: Vec<std::sync::Arc<crate::resource::Twin>>,
     /// Depth textures with twins (places in `copies`) an entry discards or
     /// takes from or to UNDEFINED: their twins are no longer known to hold
     /// what they do (`crate::host::HostList::twin_forget`).
@@ -1048,7 +1048,7 @@ impl Read {
             (depth_read(layout, depth), access, sync)
         });
         // The cascades' depth texture keeps its contents over the frame (`crate::keptatlas`).
-        if depth && crate::keptatlas::on() && r.sub == WHOLE && crate::resource::cascade_atlas(resource) {
+        if depth && crate::keptatlas::on() && r.sub == WHOLE && crate::keptatlas::is_it(resource) && crate::resource::cascade_atlas(resource) {
             let none = r.layout.map(|l| l == LAYOUT_UNDEFINED);
             let rest = (depth_read(LAYOUT_GENERIC_READ, true), ACCESS_COMMON, SYNC_ALL);
             match crate::keptatlas::KEPT.barrier(copy.texture.as_raw() as usize, none[0], none[1]) {
@@ -1077,7 +1077,7 @@ impl Read {
             // (The layouts of one kind of queue too: a shader may write there as well.)
             let open = |l| matches!(l, LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS);
             if open(from) || open(to) {
-                self.opens.push((open(to), at, twin.clone(), r.sub));
+                self.opens.push(twin.clone());
             }
             if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
                 self.twins.push((true, at, twin, r.sub, after.0));
@@ -1322,6 +1322,11 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7(), &[wait.global()], &[]);
 }
 
+/// As [`wait`], into a host list by itself: not among the title list's operations.
+pub(crate) fn wait_on(list7: &ID3D12GraphicsCommandList7, wait: Wait) {
+    record(list7, &[wait.global()], &[]);
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
@@ -1422,14 +1427,19 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             let none = [texture.sync[0] == SYNC_NONE || read.handed.contains(&i), texture.sync[1] == SYNC_NONE];
             list.stated(&read.copies[at], texture.sub, texture.layout, none, says, discard);
         }
-        for (into, at, twin, sub) in &read.opens {
-            list.twin_open(&read.copies[*at], twin, *into, *sub);
+        for twin in &read.opens {
+            list.holds_twin(twin);
         }
         for at in &read.forget {
             list.twin_forget(Some(&read.copies[*at]));
         }
+        let behind = |at: usize, twin: &crate::resource::Twin| {
+            leaves_depth_target(&read.textures, &read.says, at) && crate::host::twin_behind(&read.copies[at], twin)
+        };
         for (_, at, twin, sub, layout) in read.twins.iter().filter(|t| !t.0) {
-            list.twin_out(&read.copies[*at], twin, *sub, *layout);
+            if !behind(*at, twin) {
+                list.twin_out(&read.copies[*at], twin, *sub, *layout);
+            }
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             if !read.kept.is_empty() {
@@ -1445,6 +1455,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
+        for (_, at, twin, ..) in read.twins.iter().filter(|t| !t.0 && behind(t.1, &t.2)) {
+            list.twin_out_behind(&read.copies[*at], twin);
+        }
         for (_, at, twin, sub, _) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
         }
@@ -1456,6 +1469,21 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.forget.clear();
         read.orders_indirect
     })
+}
+
+/// Whether the texture in place `at` has one entry among `textures` (`says`: whose each is), which
+/// takes the whole of it from the common layout, with what it holds, to a depth target that depth
+/// writes behind the entry are ordered after: the layer may then draw into it there as the title does
+/// (`crate::host::HostList::twin_out_behind`).
+fn leaves_depth_target(textures: &[Texture], says: &[(usize, bool)], at: usize) -> bool {
+    let mut of = textures.iter().zip(says).filter(|(_, says)| says.0 == at).map(|(t, _)| t);
+    let (Some(t), None) = (of.next(), of.next()) else { return false };
+    t.sub == WHOLE
+        && t.flags == 0
+        && t.layout == [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE]
+        && t.sync[0] != SYNC_NONE
+        && t.sync[1] & (SYNC_ALL | SYNC_DEPTH_STENCIL) != 0
+        && t.access[1] & ACCESS_DEPTH_STENCIL_WRITE != 0
 }
 
 /// Whether a texture entry with range `sub`, host layouts `layout` and
@@ -1476,6 +1504,33 @@ fn whole_undefined_or_discard_ends_contents() {
     assert!(!ends_contents(WHOLE, [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_GENERIC_READ], 0));
     // A range ends what that range holds only.
     assert!(!ends_contents([0, 1, 0, 1, 0, 1], [LAYOUT_DEPTH_STENCIL_WRITE, u], 0));
+}
+
+/// The entry the title takes its material depth out of unordered access with, and what each part of it
+/// has to be.
+#[cfg(test)]
+#[test]
+fn a_pass_goes_behind_an_entry_to_a_depth_target_only() {
+    let entry = Texture {
+        sync: [SYNC_ALL_SHADING, SYNC_DEPTH_STENCIL],
+        access: [ACCESS_COMMON, ACCESS_DEPTH_STENCIL_WRITE],
+        layout: [LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE],
+        resource: std::ptr::null_mut(),
+        sub: WHOLE,
+        flags: 0,
+    };
+    let alone = |t: Texture| leaves_depth_target(&[t], &[(3, true)], 3);
+    assert!(alone(entry));
+    assert!(!alone(Texture { layout: [LAYOUT_COMMON, LAYOUT_GENERIC_READ], ..entry }), "read next");
+    assert!(!alone(Texture { sub: [0, 1, 0, 1, 0, 1], ..entry }), "one plane");
+    assert!(!alone(Texture { flags: 1, ..entry }), "discarded");
+    assert!(!alone(Texture { sync: [SYNC_ALL_SHADING, SYNC_NONE], ..entry }), "not used behind it");
+    assert!(!alone(Texture { sync: [SYNC_NONE, SYNC_DEPTH_STENCIL], ..entry }), "no wait");
+    assert!(!alone(Texture { access: [ACCESS_COMMON, 0x40], ..entry }), "read only");
+    // Another texture's entry beside it changes nothing, a second one of its own does.
+    assert!(leaves_depth_target(&[entry, entry], &[(3, true), (4, true)], 3));
+    assert!(!leaves_depth_target(&[entry, entry], &[(3, true), (3, true)], 3));
+    assert!(!leaves_depth_target(&[entry], &[(4, true)], 3));
 }
 
 const SYNC_RENDER_TARGET: u32 = 0x40;
@@ -2940,6 +2995,7 @@ mod tests {
     /// software device runs it: a buffer written and a target begun in one placed heap.
     #[test]
     fn the_two_calls_of_a_hand_over_close_and_run() {
+        let _one = crate::softdevice::one();
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
@@ -3074,6 +3130,7 @@ mod tests {
     /// access before with each single one and each two after, on the system's software device.
     #[test]
     fn every_pair_taken_closes() {
+        let _one = crate::softdevice::one();
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};

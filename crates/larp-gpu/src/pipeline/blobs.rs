@@ -1288,6 +1288,14 @@ mod tests {
     }
 
     #[test]
+    fn another_program_or_root_signature_of_ours_has_another_name() {
+        let of = |root: &[u8], code: &[u8]| super::name("ours compute", root, &[code], "");
+        let one = of(b"root", b"code");
+        assert_eq!(one, of(b"root", b"code"));
+        assert!([of(b"root", b"codf"), of(b"roos", b"code"), of(b"roo", b"tcode"), super::name("compute", b"root", &[b"code"], "")].iter().all(|n| *n != one));
+    }
+
+    #[test]
     fn a_name_holds_the_places_of_its_static_samplers() {
         let v = D3D_ROOT_SIGNATURE_VERSION_1_1;
         assert!(SAMPLERS.iter().enumerate().all(|(n, s)| !SAMPLERS[..n].contains(s)), "one listed twice");

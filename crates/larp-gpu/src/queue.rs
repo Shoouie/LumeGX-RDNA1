@@ -1125,6 +1125,7 @@ extern "system" fn present(
             })
             .collect();
         let reflex = crate::reflex::present_begin();
+        crate::inputage::presented();
         let shown = if crate::draw::FIRST_PICTURE.presented() {
             tracing::info!(frame, "present: the world's first picture, a white one, is left out; the loading screen stands");
             // (a copy for frame generation is not left for the next present)

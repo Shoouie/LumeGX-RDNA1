@@ -225,7 +225,7 @@ pub(crate) fn warm() {
             return;
         }
         let began = Instant::now();
-        let made = [("screen probes", crate::screenprobes::warm(&host.device)), ("ambient fill", crate::ambient::warm(&host.device))];
+        let made = [("overlay", crate::overlay::warm(host)), ("screen probes", crate::screenprobes::warm(&host.device)), ("ambient fill", crate::ambient::warm(&host.device))];
         // Last: the light not drawn, for a choice of it in the `F10` menu.
         crate::lighting::prepare();
         let made: Vec<&str> = made.iter().filter(|(_, m)| *m).map(|(w, _)| *w).collect();

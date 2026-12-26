@@ -37,7 +37,7 @@
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::s;
+use windows::core::{Interface, s};
 
 use crate::host::{HostList, host};
 
@@ -226,6 +226,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 InterlockedAdd(budget[12], 1u, before);
                 if (before == 0u) {
                     for (uint w = 0; w < 4u; w++) budget[13u + w] = src_args[src_at + w];
+                    budget[17] = per_part; // whose draw it is
                 }
             }
         }
@@ -714,7 +715,7 @@ fn validate_layout(
 }
 
 /// The words of a list's budget and of what the clamp notes beside it (`HostList::budget`).
-pub(crate) const BUDGET_WORDS: usize = 17;
+pub(crate) const BUDGET_WORDS: usize = 18;
 
 /// The most groups of one part of a dispatch [`bound_split`] splits, and the bytes between parts.
 pub(crate) const PART: u32 = 65_535;
@@ -835,33 +836,166 @@ pub(crate) fn clamp_all() -> bool {
 ///
 /// The depth of field's tiles put on the picture: one draw a frame, its count of tiles made on the
 /// card. The most the title can ask for, a tile for 8x8 pixels at 4320p, is 3.1 million indices.
-const ALONE: &[&str] = &["456f02b52910aabc"];
+///
+/// Behind it the distant windows' light at night, whose count the card makes too (`crate::barriers`
+/// `WINDOW_CULLING`): four players' RX 5000 stopped among four works of which it was one, far more often
+/// than the little those take would have it. Not shown to be the cause, and no bound of it is free, as only
+/// the card knows the count: on those cards alone ([`windows_wanted`]).
+const ALONE: &[(&str, &str)] = &[("456f02b52910aabc", "the depth of field's tiles"), (WINDOWS, "the distant windows")];
+pub(crate) const WINDOWS: &str = "81749e9de9a48b7b";
 
-/// The draw of a pipeline of these programs is bounded alone.
-pub(crate) fn alone<'a>(mut programs: impl Iterator<Item = &'a str>) -> bool {
-    programs.any(|hash| ALONE.contains(&hash)) && clamped() != Which::Nothing
+/// Whether the distant windows' draw is bounded: `LARP_WINDOWS_BOUND`, where it says 0 or 1; else on an
+/// RX 5000 (`rdna1`), or `learned` from losses there ([`crate::losslearned`]).
+fn windows_wanted(set: Option<&str>, rdna1: bool, learned: bool) -> bool {
+    match set.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => rdna1 || learned,
+    }
+}
+
+/// [`windows_wanted`] here, chosen once; not with `LARP_INDIRECT_CLAMP=0`.
+fn windows_bound() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let set = std::env::var("LARP_WINDOWS_BOUND").ok();
+        let rdna1 = crate::host::host().is_some_and(|h| h.caps.amd_generation == Some(crate::amdgen::AmdGen::Rdna1));
+        let asked = windows_wanted(set.as_deref(), rdna1, crate::losslearned::on(crate::losslearned::Place::Windows));
+        let on = asked && clamped() != Which::Nothing;
+        if asked || set.is_some() {
+            tracing::info!(
+                on,
+                rx_5000 = rdna1,
+                set = set.as_deref().unwrap_or("-"),
+                "indirect draws: the distant windows' is bounded alone (LARP_WINDOWS_BOUND; not with LARP_INDIRECT_CLAMP=0)"
+            );
+        }
+        on
+    })
+}
+
+/// The indirect dispatch whose sizes a lost card's report tells: two RX 5000 cards stopped at it, and nothing
+/// said how many groups they had been given.
+pub(crate) const SIZES_OF: &str = "ba8d7e9186d13c60";
+/// Where that program has the counters its sizes are made of, unordered: slot and entry of the table; and the
+/// byte of the one that counts its work.
+const COUNTERS_IN: (u8, u32) = (1, 15);
+const COUNTED_AT: u64 = 28;
+
+/// Whether they are kept: `LARP_LOST_SIZES`, where it says 0 or 1; else on an RX 5000.
+fn sizes_wanted(set: Option<&str>, rdna1: bool) -> bool {
+    match set.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => rdna1,
+    }
+}
+
+/// [`sizes_wanted`] here, chosen once.
+pub(crate) fn sizes_kept() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let rdna1 = crate::host::host().is_some_and(|h| h.caps.amd_generation == Some(crate::amdgen::AmdGen::Rdna1));
+        sizes_wanted(std::env::var("LARP_LOST_SIZES").ok().as_deref(), rdna1) && crate::cardmarks::on()
+    })
+}
+
+/// The buffer view of the counters among `views`, those of the dispatch.
+pub(crate) fn counters_in<'a>(views: &'a [(&'static str, u8, u32, crate::descriptor::View)]) -> Option<&'a crate::descriptor::View> {
+    views.iter().find(|v| (v.1, v.2) == COUNTERS_IN).map(|v| &v.3)
+}
+
+/// In `list`, right before the dispatch of [`SIZES_OF`] with the record at `src`: the card copies the record's
+/// three words, and the counter from the buffer `counters` begins at, to the marks' memory
+/// ([`crate::cardmarks::Marks::sizes`]), which is there after the device is gone.
+///
+/// The title's barrier before this dispatch has all earlier work done with, so that ours finds nothing to wait
+/// for (`b957ea3d24638c72`, which may run beside it, comes after). The dispatch waits for the two copies: they
+/// must have landed if it hangs.
+pub(crate) fn keep_sizes(list: &HostList, src: (&ID3D12Resource, u64), counters: Option<(&ID3D12Resource, u64)>) {
+    if let Some(to) = crate::cardzones::card_marks(list).sizes() {
+        copy_sizes(list.list(), to, src, counters);
+    }
+}
+
+/// [`keep_sizes`] into the buffer `words` at byte `at`.
+pub(crate) fn copy_sizes(l: &ID3D12GraphicsCommandList, (words, at): (&ID3D12Resource, u64), src: (&ID3D12Resource, u64), counters: Option<(&ID3D12Resource, u64)>) {
+    let Ok(list7) = l.cast::<ID3D12GraphicsCommandList7>() else { return };
+    let given = |sync: D3D12_BARRIER_SYNC, access: D3D12_BARRIER_ACCESS| {
+        [
+            D3D12_GLOBAL_BARRIER { SyncBefore: sync, AccessBefore: access, SyncAfter: D3D12_BARRIER_SYNC_COPY, AccessAfter: D3D12_BARRIER_ACCESS_COPY_SOURCE },
+            D3D12_GLOBAL_BARRIER { SyncBefore: D3D12_BARRIER_SYNC_COPY, AccessBefore: D3D12_BARRIER_ACCESS_COPY_SOURCE, SyncAfter: sync, AccessAfter: access },
+        ]
+    };
+    let record = given(D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT);
+    let counter = given(D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS);
+    // What the copies wrote is to leave the card's caches before the dispatch: if that hangs, no list's end does it.
+    let wrote = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COPY,
+        AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+    };
+    let (before, behind) = ([record[0], counter[0]], [record[1], counter[1], wrote]);
+    let group = |g: &[D3D12_GLOBAL_BARRIER]| D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: g.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g.as_ptr() },
+    };
+    // SAFETY: an open list; groups pointing at live barriers; the title's copies, which the list holds for the
+    // dispatch, and the marks' memory, which stays.
+    unsafe {
+        list7.Barrier(&[group(&before)]);
+        l.CopyBufferRegion(words, at, src.0, src.1, 12);
+        if let Some((buffer, begins)) = counters {
+            l.CopyBufferRegion(words, at + 12, buffer, begins + COUNTED_AT, 4);
+        }
+        list7.Barrier(&[group(&behind)]);
+    }
+}
+
+/// Which of [`ALONE`] the draw of a pipeline of these programs is, if it is bounded alone.
+pub(crate) fn alone<'a>(programs: impl Iterator<Item = &'a str>) -> Option<u32> {
+    alone_of(programs, windows_bound()).filter(|_| clamped() != Which::Nothing)
+}
+
+fn alone_of<'a>(mut programs: impl Iterator<Item = &'a str>, windows: bool) -> Option<u32> {
+    let of = programs.find_map(|hash| ALONE.iter().position(|a| a.0 == hash))?;
+    (ALONE[of].0 != WINDOWS || windows).then_some(of as u32)
+}
+
+/// Says once that a draw of the distant windows was bounded.
+fn windows_ran(of: u32) {
+    if ALONE[of as usize].0 == WINDOWS {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::info!("indirect draws: a draw of the distant windows is bounded (LARP_WINDOWS_BOUND)"));
+    }
 }
 
 /// [`bound`] for a draw of [`ALONE`]: the same record, or one that draws nothing if it asks for
-/// more vertices than any of the title's draws has. Those are told ([`left_out`]).
+/// more vertices than any of the title's draws has. Those are told ([`left_out`]). `of`: [`alone`]'s.
 pub(crate) fn bound_alone(
     list: &HostList,
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
+    of: u32,
 ) -> Option<(ID3D12Resource, u64)> {
+    windows_ran(of);
     let bytes = validate_layout(spec, src.1, count.map(|c| c.1)).filter(|&b| b > 0)?;
     let (c, budget) = (clamp()?, list.budget()?);
     let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, BY_ITSELF, [0; 9]).then_some((dst, at))
+    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, BY_ITSELF, [of, 0, 0, 0, 0, 0, 0, 0, 0]).then_some((dst, at))
 }
 
-/// A list's last run left out `records` draws of [`ALONE`], `first` the first one's words: said
-/// once, with the values.
-pub(crate) fn left_out(records: u32, first: [u32; 4]) {
-    if let Some(said) = said_of(records, first) {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| tracing::warn!(program = ALONE[0], "{said}"));
+/// A list's last run left out `records` draws of [`ALONE`], `first` the first one's words, `of` which
+/// of them it was: said once for each, with the values.
+pub(crate) fn left_out(records: u32, first: [u32; 4], of: u32) {
+    if let Some(said) = said_of(records, first)
+        && let Some((program, what)) = ALONE.get(of as usize)
+    {
+        static ONCE: [std::sync::Once; ALONE.len()] = [const { std::sync::Once::new() }; ALONE.len()];
+        ONCE[of as usize].call_once(|| tracing::warn!(program, "{what}: {said}"));
     }
 }
 
@@ -966,9 +1100,35 @@ const COUNTERS_AT: usize = PLACES as usize + PLACE_WORDS;
 const _: () = assert!((COUNTERS_AT + 4 * PAIR_COUNTERS as usize) * 4 <= PLACE_BYTES as usize);
 const PLACE_BYTES: u64 = 1 << 16;
 
+/// With `LARP_MESH_CLAMP_EARLY` (`crate::meshrecords::early_made`) each pair has places of its own,
+/// after all of those: no batch before still reads them, so a clamp may write them before the wait.
+/// So many pairs have them before they come round, each batch [`own_places`].
+pub(crate) const OWN_PAIRS: usize = PAIR_COUNTERS as usize / 2;
+/// The most records a batch may have then.
+pub(crate) const MOST_OWN: usize = 128;
+/// The place index of the first of them ([`mesh_place`] counts from [`PLACES`]).
+const OWN_FROM: usize = PLACE_BYTES as usize / 4 - PLACES as usize;
+
+fn own_places() -> usize {
+    if cfg!(test) { MOST_OWN } else { crate::meshrecords::batch_size().min(MOST_OWN) }
+}
+
+fn own_words() -> usize {
+    if crate::meshrecords::early_made() { OWN_PAIRS * 2 * own_places() } else { 0 }
+}
+
+fn place_bytes() -> u64 {
+    PLACE_BYTES + 4 * own_words() as u64
+}
+
+/// Place index `k`, inside the buffer.
+fn place_index(k: usize) -> usize {
+    if k >= OWN_FROM && k - OWN_FROM < own_words() { k } else { k.min(PLACE_WORDS - 1) }
+}
+
 /// Address of record `k`'s place word, or of a word that is always 0.
 pub(crate) fn mesh_place(k: Option<usize>) -> Option<u64> {
-    let word = k.map_or(PLACES - 1, |k| PLACES + k.min(PLACE_WORDS - 1) as u64);
+    let word = k.map_or(PLACES - 1, |k| PLACES + place_index(k) as u64);
     alloc_gpu().map(|a| a + 4 * word)
 }
 
@@ -980,12 +1140,12 @@ fn alloc_gpu() -> Option<u64> {
 /// by D3D12.
 pub(crate) fn place_words() -> Option<&'static (ID3D12Resource, u64)> {
     static MADE: crate::madeonce::MadeOnce<(ID3D12Resource, u64)> = crate::madeonce::MadeOnce::new();
-    MADE.get_or_try("mesh records' batch allocation", crate::shortmem::Of::Card, PLACE_BYTES, || {
+    MADE.get_or_try("mesh records' batch allocation", crate::shortmem::Of::Card, place_bytes(), || {
         let host = host().ok_or(crate::madeonce::Not::Off)?;
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: PLACE_BYTES,
+            Width: place_bytes(),
             Height: 1,
             DepthOrArraySize: 1,
             MipLevels: 1,
@@ -1001,6 +1161,7 @@ pub(crate) fn place_words() -> Option<&'static (ID3D12Resource, u64)> {
         };
         r?;
         let buffer = made.ok_or(crate::madeonce::Not::Off)?;
+        crate::bufferbook::made(&buffer, String::new);
         crate::host::name(&buffer, || "mesh records' batch allocation".to_owned());
         // SAFETY: a plain query of a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -1014,21 +1175,62 @@ pub(crate) fn place_words() -> Option<&'static (ID3D12Resource, u64)> {
 pub(crate) struct Pair {
     /// `pair` in the clamp.
     word: u32,
+    /// Its batches are clamped before they wait (`crate::meshrecords::early_now`).
+    pub early: bool,
     /// The batch is the second: it takes what the first left.
     pub second: bool,
 }
 
+/// The numbers of the first pairs of the frame before and of this one. Lists get their pairs while
+/// several threads record them, so numbers and the card's order differ within a frame. A clamp that
+/// does not wait may write places only if none of the pairs recorded with it has them.
+struct Handed {
+    frame: u64,
+    first: [u32; 2],
+}
+
+impl Handed {
+    const fn new() -> Self {
+        Self { frame: 0, first: [0; 2] }
+    }
+
+    /// Whether the places of pair `n`, taken in frame `frame`, were given out last before the frame
+    /// before: fewer than [`OWN_PAIRS`] pairs since that one began. Small batches make many pairs;
+    /// where no frame ends (a loading screen), all count as one frame's.
+    fn free(&mut self, n: u32, frame: u64) -> bool {
+        if frame > self.frame {
+            self.first = [if frame == self.frame + 1 { self.first[1] } else { n }, n];
+            self.frame = frame;
+        }
+        n.wrapping_sub(self.first[0]) < OWN_PAIRS as u32
+    }
+}
+
 impl Pair {
-    /// The next pair, on its first batch.
-    pub(crate) fn next() -> Self {
+    /// The next pair, on its first batch. With `early` its batches are clamped before they wait, if
+    /// the places of its own were given out last before the frame before this one ([`Handed`]).
+    pub(crate) fn next(early: bool) -> Self {
         static PAIRS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        Self::numbered(PAIRS.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        static HANDED: std::sync::Mutex<Handed> = std::sync::Mutex::new(Handed::new());
+        let next = || PAIRS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if !crate::meshrecords::early_made() {
+            return Self::numbered(next());
+        }
+        let mut handed = HANDED.lock().unwrap_or_else(|e| e.into_inner());
+        let n = next();
+        let free = handed.free(n, crate::frame::current());
+        Self { early: early && free, ..Self::numbered(n) }
     }
 
     /// The counters go round (some thirty frames of play), and with each round the tag changes: it
     /// comes back after 255 rounds.
     fn numbered(n: u32) -> Self {
-        Self { word: (n % PAIR_COUNTERS) | ((1 + n / PAIR_COUNTERS % 255) << 24), second: false }
+        Self { word: (n % PAIR_COUNTERS) | ((1 + n / PAIR_COUNTERS % 255) << 24), early: false, second: false }
+    }
+
+    /// The place index of the first record of this batch of the pair, in words of its own.
+    pub(crate) fn own_places(self) -> usize {
+        OWN_FROM + ((self.word & 0xffff) as usize % OWN_PAIRS * 2 + usize::from(self.second)) * own_places()
     }
 
     fn how(self) -> u32 {
@@ -1072,7 +1274,7 @@ pub(crate) fn mesh_records_batch_args(
         ring as u32,
         (ring >> 32) as u32,
         ring_bytes.min(u64::from(u32::MAX)) as u32,
-        k.min(PLACE_WORDS - 1) as u32,
+        place_index(k) as u32,
         pair.word,
     ];
     let how = RECORDS | RECORDS_BATCHED | pair.how() | if again { RECORDS_AGAIN } else { 0 };
@@ -1187,7 +1389,7 @@ pub(crate) fn mesh_batch_clamps(
                 args_off,
                 count_off,
                 u32::from(has),
-                it.k.min(PLACE_WORDS - 1) as u32,
+                place_index(it.k) as u32,
                 it.sizes.0.min(most_record_groups()),
                 it.sizes.1,
                 it.sizes.2,
@@ -1935,6 +2137,55 @@ mod tests {
 
     /// Pairs near each other have other counters, one that takes a counter over has another tag, no
     /// tag is 0 (what the words start with), and the clamp reads them where they are.
+    /// Whatever the number of pairs a frame, a pair whose clamp does not wait has places that no pair
+    /// of its frame or the one before has. In play all go so, with batches of one or two none past
+    /// the places there are.
+    #[test]
+    fn places_still_in_use_are_not_written_before_the_wait() {
+        for a_frame in [1u32, 60, 440, 512, 513, 1_000, 1_750, 3_500] {
+            let mut handed = Handed::new();
+            let mut early = 0;
+            // (the numbers go round their 32 bits on the way)
+            let start = u32::MAX - 5 * a_frame;
+            for k in 0..20 * a_frame {
+                let (n, frame) = (start.wrapping_add(k), 7 + u64::from(k / a_frame));
+                if handed.free(n, frame) {
+                    early += 1;
+                    let before = k.checked_sub(OWN_PAIRS as u32).map(|b| b / a_frame);
+                    assert!(before.is_none_or(|b| b + 1 < k / a_frame), "{a_frame} a frame: pair {k} has the places of frame {before:?}");
+                }
+            }
+            assert_eq!(early == 20 * a_frame, a_frame <= 512, "{a_frame} a frame: {early}");
+        }
+        // Frames that made none, and none that ends.
+        let mut handed = Handed::new();
+        assert!(handed.free(5_000, 3) && handed.free(5_001, 9));
+        assert!((5_002..5_001 + OWN_PAIRS as u32).all(|n| handed.free(n, 9)));
+        assert!(!handed.free(5_001 + OWN_PAIRS as u32, 9) && !handed.free(9_000, 10));
+        assert!(handed.free(9_001, 11));
+    }
+
+    /// The pairs' own places: apart from one another, from the halves' and from the counters, inside
+    /// the buffer, and the same again only after [`OWN_PAIRS`].
+    #[test]
+    fn the_places_of_pairs_are_apart() {
+        let mut taken = std::collections::HashSet::new();
+        for n in 0..OWN_PAIRS as u32 {
+            for second in [false, true] {
+                let from = Pair { second, ..Pair::numbered(n) }.own_places();
+                for k in from..from + MOST_OWN {
+                    assert!(taken.insert(k) && place_index(k) == k, "{n}");
+                    assert!(PLACES as usize + k >= COUNTERS_AT + 4 * PAIR_COUNTERS as usize, "{n}");
+                    assert!((PLACES as usize + k + 1) * 4 <= place_bytes() as usize, "{n}");
+                }
+            }
+            assert_eq!(Pair::numbered(n).own_places(), Pair::numbered(n + OWN_PAIRS as u32).own_places());
+        }
+        // One past them all is no place of another pair's.
+        assert_eq!(place_index(OWN_FROM + own_words()), PLACE_WORDS - 1);
+        assert_eq!(place_index(7), 7);
+    }
+
     #[test]
     fn a_pair_never_reads_the_words_of_the_one_before() {
         for n in [0, 1, PAIR_COUNTERS * 254 + 5, PAIR_COUNTERS * 255 + 5, u32::MAX - PAIR_COUNTERS] {
@@ -2122,9 +2373,17 @@ mod tests {
             let (got, budget) = clamped_on(&device, (1, 20), &draw, BY_ITSELF, 0);
             assert_eq!(got[..2], [0, 0], "{draw:?}");
             assert_eq!(budget[12..17], [1, x, draw[1], draw[2], draw[3]], "{draw:?}");
+            assert_eq!(budget[17], 0, "the first program's");
         }
         assert_eq!(said_of(0, [0; 4]), None);
         assert!(said_of(1, [6, NONE, 0, 1]).is_some_and(|s| s.contains("count 0x6, instances 0xffffffff, then 0x0, 0x1")));
+    }
+
+    #[test]
+    fn the_sizes_are_kept_on_an_rx_5000_unless_told() {
+        assert!(sizes_wanted(None, true) && sizes_wanted(Some("auto"), true) && sizes_wanted(Some(" 1 "), false));
+        assert!(!sizes_wanted(None, false) && !sizes_wanted(Some("0"), true));
+        assert_eq!(bounded(SIZES_OF), Some(Bound::Unread), "executed where the title's record lies");
     }
 
     #[test]
@@ -2135,8 +2394,60 @@ mod tests {
             Which::Nothing,
             Which::All
         ]);
-        assert!(!alone(["e732a8b4bea4c0dd"].into_iter()));
-        assert!(clamped() == Which::Nothing || alone(["e732a8b4bea4c0dd", "456f02b52910aabc"].into_iter()));
+        let of = |programs: &[&'static str], windows| alone_of(programs.iter().copied(), windows);
+        assert_eq!(of(&["e732a8b4bea4c0dd"], true), None);
+        assert_eq!(of(&["e732a8b4bea4c0dd", "456f02b52910aabc"], false), Some(0));
+        assert_eq!([false, true].map(|on| of(&[WINDOWS, "cd20e83400000000"], on)), [None, Some(1)]);
+    }
+
+    #[test]
+    fn the_distant_windows_are_bounded_on_an_rx_5000_unless_told() {
+        for (set, rdna1, learned, on) in [
+            (None, true, false, true),
+            (None, false, false, false),
+            (None, false, true, true),
+            (Some("0"), true, true, false),
+            (Some(" 1 "), false, false, true),
+            (Some(""), true, false, true),
+        ] {
+            assert_eq!(windows_wanted(set, rdna1, learned), on, "{set:?} {rdna1} {learned}");
+        }
+    }
+
+    /// With nothing set and nothing learned: no other card's pipeline of the windows is one to bound, so its draw is
+    /// recorded as it was; and what they learn, they learn as before.
+    #[test]
+    fn the_distant_windows_are_left_as_they_were_on_every_card_but_rx_5000() {
+        use crate::amdgen::{AmdGen, of_ids};
+        let rx_5000 = |vendor, device| of_ids(Some((vendor, device))) == Some(AmdGen::Rdna1);
+        let bounded = |rdna1, learned| alone_of([WINDOWS].into_iter(), windows_wanted(None, rdna1, learned));
+        for (device, card) in [(0x731f, "RX 5700 XT"), (0x7340, "RX 5500 XT"), (0x7360, "Navi 12")] {
+            assert!(rx_5000(0x1002, device), "{card}");
+            assert_eq!(bounded(rx_5000(0x1002, device), false), Some(1), "{card}");
+        }
+        for (vendor, device, card) in [
+            (0x1002, 0x73bf, "RX 6800 XT"),
+            (0x1002, 0x73df, "RX 6700 XT"),
+            (0x1002, 0x73ff, "RX 6600"),
+            (0x1002, 0x743f, "RX 6500 XT"),
+            (0x1002, 0x744c, "RX 7900 XTX"),
+            (0x1002, 0x747e, "RX 7800 XT"),
+            (0x1002, 0x7480, "RX 7600"),
+            (0x1002, 0x7550, "RX 9070 XT"),
+            (0x1002, 0x7551, "Radeon AI PRO R9700"),
+            (0x1002, 0x7590, "RX 9060 XT"),
+            (0x1002, 0x1638, "graphics in a Ryzen"),
+            (0x10de, 0x1b80, "GTX 1080"),
+            (0x10de, 0x2684, "RTX 4090"),
+            (0x10de, 0x731f, "another maker's with an RX 5700 XT's number"),
+            (0x8086, 0x56a0, "Arc A770"),
+            (0x8086, 0xe20b, "Arc B580"),
+        ] {
+            let rdna1 = rx_5000(vendor, device);
+            assert!(!rdna1, "{card}");
+            assert_eq!([false, true].map(|learned| bounded(rdna1, learned)), [None, Some(1)], "{card}");
+        }
+        assert!(of_ids(None).is_none(), "a card that tells no ids");
     }
 
     #[test]

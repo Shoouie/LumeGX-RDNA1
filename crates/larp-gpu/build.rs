@@ -45,6 +45,7 @@ fn main() {
     }
     passes();
     packing();
+    rays();
     let mut d3d12ma = cc::Build::new();
     d3d12ma
         .cpp(true)
@@ -88,6 +89,52 @@ fn packing() {
             Err(e) => {
                 write(&out.join(name), &[]);
                 println!("cargo:warning=dxc did not start ({e}): the texture packing programs for GTX 10 cards are left out");
+            }
+        }
+    }
+}
+
+/// Our own rays' programs (`src/swrt.hlsl`), into `OUT_DIR`: empty without a dxc.
+fn rays() {
+    for file in ["swrt.hlsl", "swrt_cache.hlsli", "swrt_figure.hlsli", "swrt_catch.hlsli", "swrt_title.hlsli", "swrt_fill.hlsli", "swrt_world.hlsli", "swrt_cloth.hlsli", "swrt_sun.hlsli", "screenprobes.hlsl", "screenprobes_sky.hlsli", "screenprobes_lamps.hlsli", "screenprobes_kept.hlsli"] {
+        println!("cargo:rerun-if-changed=src/{file}");
+    }
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    // Those that take a lamp's light a second time, with what the lamps' pictures let through (`LARP_PROBE_LAMP_PICTURES`).
+    const PICTURES: &str = "-DLAMP_PICTURES=1";
+    // For the tests on Windows' software device, whose waves are of 4.
+    const SMALL_WAVES: &str = "-DWaveSize(n)=WaveSize(4)";
+    let plain = ["swrt_room", "swrt_view", "swrt_even", "swrt_rays", "cache_pick", "cache_list", "cache_add", "cache_settle", "cache_sky", "cache_read", "figure_home", "figure_pick", "figure_args", "figure_add", "figure_settle", "figure_join", "figure_read", "catch_first", "catch_sun", "catch_rays", "catch_air", "title_walk", "fill_walk", "fill_vote", "fill_ask", "fill_sum", "world_clear", "world_walk", "world_settle", "world_end", "sun_begin", "sun_pick", "sun_walk", "sun_write", "cloth_pick", "cloth_groups", "cloth_walk", "cloth_take", "cloth_mix"];
+    // The surfaces' picks where what moves reads places in the air (`LARP_SWRT_FIGURE=places`).
+    const PLACES: &str = "-DFIGURE_PLACES=1";
+    // Those that lean on the rooms' mean light, without it (`LARP_SWRT_LIGHT=title`).
+    const TITLE: &str = "-DTITLE_LIGHT=1";
+    // The same with the near street's surfaces (`LARP_SWRT_STREET`).
+    const STREET: &str = "-DSTREET_RAYS=1";
+    // The surfaces' new light with a ray weighed as the title's filter weighs it (`LARP_SWRT_RAY_WEIGHT`).
+    const WEIGHT: &str = "-DRAY_WEIGHT=1";
+    let own = ["swrt_room", "catch_rays", "catch_air"];
+    let all = plain
+        .map(|entry| (entry, "", vec![]))
+        .into_iter()
+        .chain(own.map(|entry| (entry, "_pictures", vec![PICTURES])))
+        .chain([("swrt_room", "_small", vec![SMALL_WAVES]), ("swrt_room", "_pictures_small", vec![SMALL_WAVES, PICTURES])])
+        .chain([("cache_pick", "_places", vec![PLACES]), ("cache_list", "_places", vec![PLACES]), ("title_walk", "_small", vec![SMALL_WAVES]), ("fill_walk", "_small", vec![SMALL_WAVES]), ("world_walk", "_small", vec![SMALL_WAVES]), ("cloth_walk", "_small", vec![SMALL_WAVES]), ("sun_walk", "_small", vec![SMALL_WAVES]), ("sun_write", "_small", vec![SMALL_WAVES]), ("title_take", "", vec![TITLE]), ("title_take", "_small", vec![SMALL_WAVES, TITLE]), ("cache_add", "_title", vec![TITLE]), ("cache_add", "_title_weight", vec![TITLE, WEIGHT]), ("cache_add", "_street_weight", vec![STREET, TITLE, WEIGHT]), ("cache_settle", "_title", vec![TITLE]), ("figure_add", "_title", vec![TITLE]), ("figure_settle", "_title", vec![TITLE]), ("cache_pick", "_title", vec![TITLE]), ("cache_pick", "_places_title", vec![PLACES, TITLE]), ("cache_read", "_title", vec![TITLE]), ("figure_read", "_title", vec![TITLE]), ("figure_home", "_small", vec![SMALL_WAVES]), ("figure_join", "_small", vec![SMALL_WAVES])])
+        .chain([("title_walk", "_street", vec![STREET]), ("title_walk", "_street_small", vec![STREET, SMALL_WAVES]), ("title_take", "_street_small", vec![STREET, TITLE, SMALL_WAVES]), ("cache_pick", "_places_street", vec![STREET, TITLE, PLACES]), ("cache_list", "_places_street", vec![STREET, PLACES]), ("cache_read", "_street_own", vec![STREET]), ("fill_walk", "_street", vec![STREET]), ("fill_walk", "_street_small", vec![STREET, SMALL_WAVES]), ("fill_ask", "_street", vec![STREET]), ("world_walk", "_street", vec![STREET]), ("world_walk", "_street_small", vec![STREET, SMALL_WAVES]), ("world_settle", "_street", vec![STREET]), ("world_end", "_street", vec![STREET])])
+        .chain(["title_take", "cache_pick", "cache_list", "cache_add", "cache_settle", "cache_read"].map(|entry| (entry, "_street", vec![STREET, TITLE])));
+    for (entry, kind, defines) in all {
+        let to = out.join(format!("{entry}{kind}.dxil"));
+        let run = Command::new(dxc())
+            .args(["-nologo", "-T", "cs_6_6", "-E", entry, "-HV", "2018", "-O3", "-Qstrip_reflect", "-I", "src"])
+            .args(defines)
+            .args(["src/swrt.hlsl", "-Fo"])
+            .arg(&to)
+            .output();
+        match run {
+            Ok(run) => assert!(run.status.success(), "src/swrt.hlsl:\n{}", String::from_utf8_lossy(&run.stderr)),
+            Err(e) => {
+                write(&to, &[]);
+                println!("cargo:warning=dxc did not start ({e}): our own rays' programs (LARP_SWRT) are left out");
             }
         }
     }

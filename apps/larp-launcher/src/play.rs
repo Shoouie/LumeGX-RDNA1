@@ -1527,6 +1527,10 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     if s.on("discord") {
         set(&mut e, "LARP_DISCORD", "1".into());
     }
+    // Last: what it needs stands over the player's own.
+    if crate::rdnative::on(s, Some(layer)) {
+        crate::rdnative::add_to(&mut e);
+    }
     e
 }
 
@@ -1654,13 +1658,39 @@ pub fn share(layer: &Layer, game_dir: &str, file: &Path, export: bool, lang: &st
 /// (`larp_core::runlog`). The game's process: `larp.exe` is the game itself (it starts no other), so it ends when the
 /// game does. What the files hold is noted in `s` (`game_seen`), for the caller to save.
 pub fn start(s: &mut Settings, layer: &Layer) -> anyhow::Result<std::process::Child> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let game = prepared(s, layer);
+    match &game {
+        // It runs from the files beside it now.
+        Ok(_) => crate::rdnative::release(&layer.bin),
+        Err(_) if !crate::paths::game_running() => {
+            crate::rdnative::put_away(&layer.bin);
+        }
+        Err(_) => {}
+    }
+    game
+}
+
+fn prepared(s: &mut Settings, layer: &Layer) -> anyhow::Result<std::process::Child> {
     // Not from files an update is moving.
     let _files = crate::recovery::hold(&layer.home, std::time::Duration::from_secs(20))?;
     for d in ["data", "cache", "logs"] {
         std::fs::create_dir_all(layer.home.join(d))?;
     }
+    // The experimental driver extension's DLLs beside `larp.exe`, or none left of an earlier run.
+    let extension = crate::rdnative::on(s, Some(layer));
+    if extension {
+        crate::rdnative::place(&layer.bin).map_err(|stop| anyhow::anyhow!("RDNative: {stop:?}"))?;
+    } else if !crate::paths::game_running() {
+        anyhow::ensure!(crate::rdnative::put_away(&layer.bin), "RDNative: d3d12.dll");
+    }
+    start_from(s, layer, extension)
+}
+
+/// [`start`], once the files beside `larp.exe` are as they are to be: `extension` says whether the experimental driver
+/// extension's are there.
+fn start_from(s: &mut Settings, layer: &Layer, extension: bool) -> anyhow::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     apply_keyboard(s, layer)?;
     let id = crate::paths::title_id(s.get("game_dir"));
     if let Some(id) = &id {
@@ -1670,12 +1700,17 @@ pub fn start(s: &mut Settings, layer: &Layer) -> anyhow::Result<std::process::Ch
     let logs = layer.home.join("logs");
     // The last run's log stays if that run ended badly: its crash record names it.
     larp_core::runlog::keep_if_bad(&logs);
+    crate::rdnative::drop_logs(&logs, extension);
     let mut err = std::fs::File::create(logs.join("play.log"))?;
     // What was chosen, at the head of the log; the game writes on behind it.
     let _ = std::io::Write::write_fmt(&mut err, format_args!("{}\n", disclosure(s, layer)));
     if let Some(note) = crate::recovery::build_note(&layer.exe) {
         let _ = std::io::Write::write_fmt(&mut err, format_args!("{note}\n"));
     }
+    if let Some(note) = crate::rdnative::head_note(s, layer, extension) {
+        let _ = std::io::Write::write_fmt(&mut err, format_args!("{note}\n"));
+    }
+    s.set("rdnative_ran", if extension { crate::paths::unix_now().to_string() } else { "0".to_owned() });
     if let Some(note) = texture_note(s) {
         let _ = std::io::Write::write_fmt(&mut err, format_args!("{note}\n"));
     }
@@ -2847,7 +2882,7 @@ mod tests {
         ("cpu_reuse", "off"), ("mesh_defer", "off"), ("simple_light", "on"), ("recording_threads", "5"), ("async_compute", "on"),
         ("world_lod", "keep"), ("draw_scale", "60%"), ("crowd_density", "50%"), ("traffic_density", "25%"),
         ("title_options", "rt_local_shadows=low;local_shadow_quality=high"), ("check_seen", "x"), ("mfg_seen", "on"), ("files_seen", "x"),
-        ("extra", "LARP_X=1"), ("hide_on_play", "off"), ("skip_intro", "off"), ("achievement_popup", "off"), ("achievement_place", "top"), ("achievement_size", "large"),
+        ("extra", "LARP_X=1"), ("hide_on_play", "off"), ("skip_intro", "off"), ("achievement_popup", "off"), ("achievement_place", "top"), ("achievement_size", "large"), ("rdnative", "on"),
     ];
 
     /// The game's files as F10 leaves them with nothing at its default: every option of the
@@ -2875,6 +2910,28 @@ mod tests {
             let want = own.iter().find(|(k, _)| k == o.key).map_or("default", |(_, v)| v);
             assert_eq!(now.get(o.key).map_or("default", String::as_str), want, "{}", o.key);
         }
+    }
+
+    /// The experimental driver extension has the last word on its variables while it is on, and none while it is not.
+    #[test]
+    fn the_driver_extension_sets_what_it_needs_only_while_it_is_on() {
+        let d = scratch("rdnative-env");
+        let layer = layer_in(&d, true, false);
+        crate::rdnative::tests::installed_with(&layer.bin, "cmd");
+        let mut s = Settings::default();
+        s.set("extra", "LARP_BARYCENTRICS=1;LARP_XESS_FG=2;LARP_X=1");
+        s.set("rdnative_agreed", "on");
+        let of = |s: &Settings, name: &str| environment(s, &layer, true, "").into_iter().find(|(n, _)| n == name).map(|(_, v)| v);
+        for (chosen, used) in [("off", false), ("on", true)] {
+            s.set("rdnative", chosen);
+            let want = |on: &str, off: Option<&str>| if used { Some(on.to_owned()) } else { off.map(str::to_owned) };
+            assert_eq!(of(&s, "LARP_BARYCENTRICS"), want("0", Some("1")));
+            assert_eq!(of(&s, "LARP_MESH_RECORDS"), want("1", None));
+            assert_eq!(of(&s, "LARP_OWN_DLLS"), want("trust", None));
+            assert_eq!(of(&s, "LARP_XESS_FG"), (!used).then(|| "2".to_owned()));
+            assert_eq!(of(&s, "LARP_X").as_deref(), Some("1"));
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Every key a Reset puts back.

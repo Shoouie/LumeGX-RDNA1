@@ -199,6 +199,9 @@ pub struct About {
     pub game: String,
     pub card: String,
     pub system: String,
+    /// What the session's log says of the experimental driver extension (`rdnative::said_in_log`), if it says anything.
+    /// In the zip only.
+    pub extension: Option<String>,
     /// In the zip only.
     pub ended: Ended,
 }
@@ -218,8 +221,10 @@ fn about_text(reason: Reason, about: &About) -> String {
         ("Card", about.card.as_str()),
         ("System", about.system.as_str()),
     ]
+    .into_iter()
+    .chain(about.extension.as_deref().map(|e| ("RDNative", e)))
     .map(|(name, value)| format!("{name}: {}\r\n", header_safe(value)))
-    .concat()
+    .collect()
 }
 
 /// The zip `zip` with one more file, `name`, stored as it is, after those it has, which are not
@@ -276,7 +281,7 @@ fn with_file(zip: &[u8], name: &str, data: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The CRC-32 a zip keeps of each file.
-fn crc32(data: &[u8]) -> u32 {
+pub(crate) fn crc32(data: &[u8]) -> u32 {
     !data.iter().fold(!0u32, |crc, &b| (0..8).fold(crc ^ u32::from(b), |c, _| if c & 1 == 1 { c >> 1 ^ 0xEDB8_8320 } else { c >> 1 }))
 }
 
@@ -371,6 +376,7 @@ mod tests {
             game: "1.0.11".into(),
             card: "AMD Radeon RX 5700 XT, 8 GB".into(),
             system: "AMD Ryzen 7 5800X, 32 GB,\r\nWindows 10 Pro 21H2 (19044)".into(),
+            extension: None,
             ended: Ended::Stopped,
         }
     }
@@ -408,6 +414,8 @@ mod tests {
             "LumeGX: 1.0.11\r\nLauncher: 3.1.2\r\nReason: crash\r\nEnded: stopped\r\nCard: AMD Radeon RX 5700 XT, 8 GB\r\n\
              System: AMD Ryzen 7 5800X, 32 GB,Windows 10 Pro 21H2 (19044)\r\n"
         );
+        let with = About { extension: Some("on, 0.9.11".into()), ..an_about() };
+        assert!(about_text(Reason::Session, &with).ends_with("(19044)\r\nRDNative: on, 0.9.11\r\n"));
     }
 
     /// An empty zip, then one file, then a second beside it: Windows' own `tar` reads each back.

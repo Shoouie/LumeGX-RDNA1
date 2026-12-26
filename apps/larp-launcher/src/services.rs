@@ -91,7 +91,7 @@ fn went_down_after(log: i64, boot: i64, shutdown: i64) -> bool {
 }
 
 /// When Windows last started, in unix seconds.
-fn boot_time() -> Option<i64> {
+pub fn boot_time() -> Option<i64> {
     // SAFETY: no arguments.
     let up = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() } / 1000;
     Some(crate::paths::unix_now() - up as i64)

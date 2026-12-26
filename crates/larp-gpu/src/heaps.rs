@@ -44,11 +44,17 @@
 //! buffer, and a [`Tiles`] only once no tile is mapped to it and no
 //! submission may use it.
 //!
+//! **Made ahead** (`LARP_UPLOAD_HEAPS_AHEAD=1`, [`ahead`]): [`FLOOR`] empty upload heaps stand ready
+//! however long nothing asks for them, and a thread of ours makes the next as soon as a take leaves
+//! fewer, so that whoever wants a buffer at a cut finds room.
+//!
 //! **The lock.** `POOLS` protects the table of heaps and their free pieces.
 //! The driver call that makes a heap is made with no lock held; the heap is
 //! installed under the lock afterwards, its number looked for again there.
 //! Threads short of room at once share the heap one of them makes
 //! ([`Table::take`]). A heap is released after the lock is let go ([`put_back`]).
+
+mod ahead;
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -226,14 +232,16 @@ struct Empty {
 /// beside the spares. The heap of each kind emptied last is its spare and
 /// stays. Of the others the card's go at once; the PC's once they were empty
 /// for [`KEEP_MS`], and before that, longest empty first, while together they
-/// are over `most`.
-fn goes(mut empty: Vec<Empty>, now: u64, most: u64) -> Vec<Empty> {
+/// are over `most`. The `floor` upload heaps emptied last stay as spares do ([`ahead`]).
+fn goes(mut empty: Vec<Empty>, now: u64, most: u64, floor: usize) -> Vec<Empty> {
     // Latest first.
     empty.sort_by_key(|e| std::cmp::Reverse(e.since));
-    let mut spare = [false; 4];
+    let mut spares = [1; 4];
+    spares[Kind::Upload as usize] = floor.max(1);
     let mut kept = 0;
     empty.retain(|e| {
-        if !std::mem::replace(&mut spare[e.kind], true) {
+        if spares[e.kind] > 0 {
+            spares[e.kind] -= 1;
             return false;
         }
         let stays = e.kind != Kind::Card as usize
@@ -264,7 +272,7 @@ fn take_going(pools: &mut [Pool; 4]) -> Vec<(usize, Heap)> {
         return Vec::new();
     }
     let most = if crate::commitmem::tight() { 0 } else { KEPT_MOST };
-    goes(empty, now_ms(), most)
+    goes(empty, now_ms(), most, ahead::floor())
         .into_iter()
         .filter_map(|e| Some((e.kind, pools[e.kind].heaps[e.number].take()?)))
         .collect()
@@ -276,6 +284,7 @@ pub(crate) fn second() {
     for (kind, h) in gone {
         release(kind, h);
     }
+    ahead::second();
 }
 
 /// A heap a thread is making ([`Table::take`]).
@@ -314,11 +323,13 @@ impl<H> Pool<H> {
 struct Table<H = ID3D12Heap> {
     pools: Mutex<[Pool<H>; 4]>,
     changed: [Condvar; 4],
+    /// [`MAKER_WAIT`] and [`WAITS_MOST`], but in a test that counts who waits.
+    waits: [Duration; 2],
 }
 
 impl<H> Table<H> {
     const fn new() -> Self {
-        Table { pools: Mutex::new([const { Pool::new() }; 4]), changed: [const { Condvar::new() }; 4] }
+        Table { pools: Mutex::new([const { Pool::new() }; 4]), changed: [const { Condvar::new() }; 4], waits: [MAKER_WAIT, WAITS_MOST] }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, [Pool<H>; 4]> {
@@ -368,6 +379,11 @@ impl<H: Clone> Pool<H> {
         Some((h.heap.clone(), i, at))
     }
 
+    /// The heaps of `size` bytes or more with nothing in them, and those in the making that nobody has asked a part of.
+    fn ready(&self, size: u64) -> usize {
+        self.heaps.iter().flatten().filter(|h| h.empty() && h.size >= size).count() + self.making.iter().filter(|m| m.left >= size).count()
+    }
+
     fn has_room(&self, len: u64) -> bool {
         self.heaps.iter().flatten().any(|h| h.free.values().any(|&n| n >= len))
     }
@@ -379,6 +395,7 @@ impl<H: Clone> Pool<H> {
         if size > len {
             free.insert(len, size - len);
         }
+        // (All of it free where nothing is cut: a heap made ahead.)
         let made = Heap { heap, size, free, free_bytes: size - len, emptied: 0 };
         match self.heaps.iter().position(Option::is_none) {
             Some(i) => {
@@ -440,7 +457,7 @@ impl<H: Clone> Table<H> {
             if pool.refused || pool.failed != failed {
                 return None;
             }
-            let most = MAKER_WAIT.min(WAITS_MOST.saturating_sub(waited));
+            let most = self.waits[0].min(self.waits[1].saturating_sub(waited));
             let Some(m) = pool.making.iter_mut().find(|m| !most.is_zero() && m.id != slow && m.left >= len) else {
                 break;
             };
@@ -468,6 +485,7 @@ impl<H: Clone> Table<H> {
             let took = began.elapsed();
             waited += took;
             let us = took.as_micros() as u64;
+            crate::slowframes::waited_for_a_heap(took);
             WAITED[0].fetch_add(1, Ordering::Relaxed);
             WAITED[1].fetch_add(us, Ordering::Relaxed);
             WAITED[2].fetch_max(us, Ordering::Relaxed);
@@ -487,6 +505,38 @@ impl<H: Clone> Table<H> {
         drop(maker);
         Some((heap, number, 0))
     }
+
+    /// Makes one heap of `kind` for those to come, if fewer than `floor` stand empty or are in the
+    /// making for nobody; whether one came. It is in the making for every take meanwhile
+    /// ([`Self::take`]), told `make` as whether somebody waits for it. Where none comes of it,
+    /// those who waited look again and make their own: it says nothing about theirs.
+    fn put_ahead(&self, kind: usize, size: u64, floor: usize, make: impl FnOnce(&dyn Fn() -> bool) -> Option<H>) -> bool {
+        let id = {
+            let mut pools = self.lock();
+            let pool = &mut pools[kind];
+            if pool.refused || pool.ready(size) >= floor {
+                return false;
+            }
+            pool.made += 1;
+            let id = pool.made;
+            pool.making.push(Making { id, left: size });
+            id
+        };
+        let heap = make(&|| self.lock()[kind].waiting != 0);
+        let came = heap.is_some();
+        let mut pools = self.lock();
+        let pool = &mut pools[kind];
+        pool.making.retain(|m| m.id != id);
+        if let Some(heap) = heap {
+            let number = pool.install(heap, size, 0);
+            if let Some(h) = &mut pool.heaps[number] {
+                h.emptied = now_ms();
+            }
+        }
+        drop(pools);
+        self.changed[kind].notify_all();
+        came
+    }
 }
 
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
@@ -500,7 +550,16 @@ impl<H: Clone> Table<H> {
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     let size = heap_for(kind, len, CARD_HEAP.load(Ordering::Relaxed), PC_HEAP.load(Ordering::Relaxed));
     let at = std::panic::Location::caller();
-    POOLS.take(kind as usize, len, size, || make_heap(device, kind, size, at))
+    let piece = POOLS.take(kind as usize, len, size, || {
+        if kind == Kind::Upload {
+            ahead::missed();
+        }
+        make_heap(device, kind, size, at)
+    });
+    if kind == Kind::Upload {
+        ahead::taken(device);
+    }
+    piece
 }
 
 /// A heap of `size` bytes of `kind`, asked for by `at`; `None` where memory is
@@ -511,10 +570,49 @@ fn make_heap(
     size: u64,
     at: &'static std::panic::Location<'static>,
 ) -> Option<ID3D12Heap> {
+    let _made = crate::slowframes::making();
     let of = if kind == Kind::Card { crate::shortmem::Of::Card } else { crate::shortmem::Of::Pc };
     if !crate::shortmem::may_ask(of, size) {
         return None;
     }
+    let started = std::time::Instant::now();
+    let made = create_heap(device, kind, size);
+    say_slow(kind, size, started.elapsed());
+    let heap = match made {
+        Ok(heap) => heap,
+        Err(e) if crate::shortmem::for_want_of_memory(&e) => {
+            crate::shortmem::refused(of, size, &e);
+            return None;
+        }
+        Err(e) => {
+            let mut pools = pools();
+            let pool = &mut pools[kind as usize];
+            if !pool.refused {
+                pool.refused = true;
+                tracing::warn!(
+                    kind = kind as usize,
+                    error = ?e,
+                    "no heap for placed buffers: buffers of this kind are committed from now on"
+                );
+            }
+            return None;
+        }
+    };
+    crate::shortmem::granted(of, size);
+    count_heap(&heap, kind, size, at);
+    Some(heap)
+}
+
+/// A heap made is in the books, whoever made it.
+fn count_heap(heap: &ID3D12Heap, kind: Kind, size: u64, at: &'static std::panic::Location<'static>) {
+    crate::made::at_place("heap of placed buffers", at, size);
+    crate::hostmem::heap_of_pieces(kind.place(), size);
+    COUNT[4].fetch_add(1, Ordering::Relaxed);
+    crate::host::name(heap, || "a heap of placed buffers".into());
+}
+
+/// The driver's call.
+fn create_heap(device: &ID3D12Device, kind: Kind, size: u64) -> windows::core::Result<ID3D12Heap> {
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
         Properties: match kind {
@@ -532,33 +630,9 @@ fn make_heap(
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
     let mut heap: Option<ID3D12Heap> = None;
-    let started = std::time::Instant::now();
     // SAFETY: plain creation.
-    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
-    say_slow(kind, size, started.elapsed());
-    let Some(heap) = made.as_ref().ok().and(heap) else {
-        if let Some(e) = made.as_ref().err().filter(|e| crate::shortmem::for_want_of_memory(e)) {
-            crate::shortmem::refused(of, size, e);
-            return None;
-        }
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(
-                kind = kind as usize,
-                error = ?made.err(),
-                "no heap for placed buffers: buffers of this kind are committed from now on"
-            );
-        }
-        return None;
-    };
-    crate::shortmem::granted(of, size);
-    crate::made::at_place("heap of placed buffers", at, size);
-    crate::hostmem::heap_of_pieces(kind.place(), size);
-    COUNT[4].fetch_add(1, Ordering::Relaxed);
-    crate::host::name(&heap, || "a heap of placed buffers".into());
-    Some(heap)
+    unsafe { device.CreateHeap(&desc, &mut heap) }?;
+    heap.ok_or_else(windows::core::Error::empty)
 }
 
 /// Says a heap that took the system long to make: whoever wanted a buffer waited for it.
@@ -933,8 +1007,8 @@ mod size_tests {
     #[test]
     fn the_cards_empty_heaps_go_at_once_but_for_the_spare() {
         let of = |number, since| empty(Kind::Card, number, SMALL_HEAP, since);
-        assert_eq!(numbers(goes(vec![of(0, 5)], 1_000_000, KEPT_MOST)), Vec::<usize>::new());
-        assert_eq!(numbers(goes(vec![of(0, 5), of(1, 6), of(2, 4)], 6, KEPT_MOST)), [0, 2]);
+        assert_eq!(numbers(goes(vec![of(0, 5)], 1_000_000, KEPT_MOST, 0)), Vec::<usize>::new());
+        assert_eq!(numbers(goes(vec![of(0, 5), of(1, 6), of(2, 4)], 6, KEPT_MOST, 0)), [0, 2]);
     }
 
     #[test]
@@ -942,11 +1016,11 @@ mod size_tests {
         let of = |number, since| empty(Kind::Upload, number, SMALL_HEAP, since);
         let all: Vec<Empty> = (0..8).map(|i| of(i, i as u64)).collect();
         // The spare (7) and five more; the longest empty go.
-        assert_eq!(numbers(goes(all.clone(), 10, KEPT_MOST)), [0, 1]);
+        assert_eq!(numbers(goes(all.clone(), 10, KEPT_MOST, 0)), [0, 1]);
         // After ten seconds all but the spare.
-        assert_eq!(numbers(goes(all.clone(), 10 + KEEP_MS, KEPT_MOST)), [0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(numbers(goes(all.clone(), 10 + KEEP_MS, KEPT_MOST, 0)), [0, 1, 2, 3, 4, 5, 6]);
         // With the commit left low none waits.
-        assert_eq!(numbers(goes(all, 10, 0)), [0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(numbers(goes(all, 10, 0, 0)), [0, 1, 2, 3, 4, 5, 6]);
     }
 
     #[test]
@@ -956,7 +1030,7 @@ mod size_tests {
             all.extend((0..20).map(|i| empty(kind, i, SMALL_HEAP, i as u64)));
         }
         let held = all.iter().map(|e| e.size).sum::<u64>();
-        let gone = goes(all, 20, KEPT_MOST).iter().map(|e| e.size).sum::<u64>();
+        let gone = goes(all, 20, KEPT_MOST, 0).iter().map(|e| e.size).sum::<u64>();
         assert_eq!(held - gone, 256 * MB);
     }
 
@@ -971,7 +1045,7 @@ mod size_tests {
         let made = |most: u64| {
             let (mut idle, mut made) = (Vec::<Empty>::new(), 0);
             for (at, wanted) in BURSTS {
-                let gone = goes(idle.clone(), at, most);
+                let gone = goes(idle.clone(), at, most, 0);
                 idle.retain(|e| !gone.contains(e));
                 let mut used = Vec::new();
                 for _ in 0..wanted {
@@ -983,7 +1057,7 @@ mod size_tests {
                 for mut e in used {
                     e.since = at + 200;
                     idle.push(e);
-                    let gone = goes(idle.clone(), at + 200, most);
+                    let gone = goes(idle.clone(), at + 200, most, 0);
                     idle.retain(|e| !gone.contains(e));
                 }
             }
@@ -1021,30 +1095,33 @@ mod size_tests {
 #[cfg(test)]
 mod maker_tests {
     use super::*;
-    use std::sync::Barrier;
+    use std::sync::atomic::AtomicBool;
     use std::sync::mpsc::channel;
 
     const MB: u64 = 1 << 20;
     const KIND: usize = Kind::Upload as usize;
 
-    /// `n` threads take `len` bytes each at one moment, a making taking 60 ms:
-    /// the pieces, and how many heaps were made.
+    /// `n` threads take `len` bytes each, and no heap comes before each of them waits for one or makes one: the pieces, and
+    /// how many heaps were made. By the count of those who wait, not by the clock: here nobody gives up waiting.
     fn at_once(n: usize, len: u64, comes: bool) -> (Vec<Option<(usize, u64)>>, u64) {
-        let (table, start, made) = (Table::<u32>::new(), Barrier::new(n), AtomicU64::new(0));
+        let (mut table, made, all_in) = (Table::<u32>::new(), AtomicU64::new(0), AtomicBool::new(false));
+        table.waits = [Duration::from_secs(3600); 2];
+        let make = || {
+            made.fetch_add(1, Ordering::Relaxed);
+            let began = Instant::now();
+            while !all_in.load(Ordering::Relaxed) {
+                let pools = table.lock();
+                if pools[KIND].making.len() + pools[KIND].waiting as usize == n {
+                    all_in.store(true, Ordering::Relaxed);
+                }
+                drop(pools);
+                assert!(began.elapsed() < Duration::from_secs(120), "one of them neither waits nor makes one");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            comes.then_some(7)
+        };
         let pieces = std::thread::scope(|s| {
-            let threads: Vec<_> = (0..n)
-                .map(|_| {
-                    s.spawn(|| {
-                        start.wait();
-                        let make = || {
-                            made.fetch_add(1, Ordering::Relaxed);
-                            std::thread::sleep(Duration::from_millis(60));
-                            comes.then_some(7)
-                        };
-                        table.take(KIND, len, SMALL_HEAP, make).map(|(_, number, at)| (number, at))
-                    })
-                })
-                .collect();
+            let threads: Vec<_> = (0..n).map(|_| s.spawn(|| table.take(KIND, len, SMALL_HEAP, make).map(|(_, number, at)| (number, at)))).collect();
             threads.into_iter().map(|t| t.join().unwrap()).collect()
         });
         let pools = table.lock();
@@ -1079,10 +1156,9 @@ mod maker_tests {
 
     #[test]
     fn a_heap_that_cannot_be_made_is_asked_for_once() {
-        // (A thread that comes only after the failure asks again.)
         let (pieces, made) = at_once(8, MB, false);
         assert!(pieces.iter().all(Option::is_none));
-        assert!(made < 8, "{made} asks");
+        assert_eq!(made, 1);
     }
 
     #[test]
@@ -1130,5 +1206,79 @@ mod maker_tests {
         assert!(ended.is_err());
         assert!(table.lock()[KIND].making.is_empty());
         assert_eq!(table.take(KIND, MB, SMALL_HEAP, || Some(4)), Some((4, 0, 0)));
+    }
+}
+
+#[cfg(test)]
+mod ahead_tests {
+    use super::*;
+
+    const UP: usize = Kind::Upload as usize;
+
+    fn ahead(table: &Table<u32>, floor: usize) -> bool {
+        table.put_ahead(UP, SMALL_HEAP, floor, |_| Some(9))
+    }
+
+    #[test]
+    fn as_many_stand_ready_as_the_floor_and_a_take_makes_none() {
+        let table = Table::<u32>::new();
+        assert_eq!([(); 4].map(|()| ahead(&table, 3)), [true, true, true, false]);
+        let none = || -> Option<u32> { panic!("a heap made by the one who wants a buffer") };
+        // A burst of three heaps' worth, and the next is made as soon as one is begun.
+        assert!(table.take(UP, STEP, SMALL_HEAP, none).is_some());
+        assert!(ahead(&table, 3) && !ahead(&table, 3));
+        for _ in 0..3 {
+            assert!(table.take(UP, MOST, SMALL_HEAP, none).is_some());
+        }
+        assert_eq!(table.lock()[UP].ready(SMALL_HEAP), 0);
+        assert_eq!(table.lock()[UP].heaps.iter().flatten().map(|h| h.free_bytes).sum::<u64>(), SMALL_HEAP - STEP);
+    }
+
+    #[test]
+    fn a_take_waits_for_the_one_in_the_making_and_makes_its_own_where_none_came() {
+        for comes in [true, false] {
+            let (table, own) = (Table::<u32>::new(), AtomicU32::new(0));
+            let (begun, begins) = std::sync::mpsc::channel();
+            std::thread::scope(|s| {
+                let table = &table;
+                s.spawn(move || {
+                    table.put_ahead(UP, SMALL_HEAP, 1, |waited_for| {
+                        begun.send(()).unwrap();
+                        // (Until the take waits: then it hurries.)
+                        let began = Instant::now();
+                        while !waited_for() && began.elapsed() < Duration::from_secs(5) {
+                            std::thread::yield_now();
+                        }
+                        assert!(waited_for());
+                        comes.then_some(9)
+                    })
+                });
+                begins.recv().unwrap();
+                let piece = table.take(UP, STEP, SMALL_HEAP, || {
+                    own.fetch_add(1, Ordering::Relaxed);
+                    Some(5)
+                });
+                // A refusal ahead is no refusal of the buffer's.
+                assert_eq!(piece.map(|p| p.0), Some(if comes { 9 } else { 5 }));
+            });
+            assert_eq!(own.load(Ordering::Relaxed), u32::from(!comes));
+            let pools = table.lock();
+            assert!(!pools[UP].refused && pools[UP].failed == 0 && pools[UP].making.is_empty());
+        }
+    }
+
+    #[test]
+    fn the_floor_stays_however_long_and_goes_with_no_room() {
+        let all: Vec<Empty> = (0..6).map(|i| Empty { kind: UP, number: i, size: SMALL_HEAP, since: i as u64 }).collect();
+        let gone = |now, most, floor| {
+            let mut n: Vec<usize> = goes(all.clone(), now, most, floor).iter().map(|e| e.number).collect();
+            n.sort_unstable();
+            n
+        };
+        assert_eq!(gone(1_000_000, KEPT_MOST, 3), [0, 1, 2]);
+        assert_eq!(gone(1_000_000, KEPT_MOST, 0), [0, 1, 2, 3, 4]);
+        // The other kinds have the one spare they had.
+        let back: Vec<Empty> = all.iter().map(|e| Empty { kind: Kind::ReadBack as usize, ..*e }).collect();
+        assert_eq!(goes(back, 1_000_000, KEPT_MOST, 3).len(), 5);
     }
 }

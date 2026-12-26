@@ -134,7 +134,7 @@ pub(crate) fn card_size() -> CardSize {
     }
     let Some(host) = crate::host::host() else { return CardSize::Larger };
     *SIZE.get_or_init(|| {
-        size_of(host.caps.dedicated_memory, HELD_BYTES.load(Relaxed), ASKED.load(Relaxed), host.caps.uma)
+        size_of(host.caps.dedicated_memory, HELD_AT_START.load(Relaxed), ASKED.load(Relaxed), host.caps.uma)
     })
 }
 
@@ -161,6 +161,8 @@ pub(crate) fn layer_budget(system: u64) -> u64 {
 
 /// Bytes of the card held for a test ([`hold_for_test`]).
 static HELD_BYTES: AtomicU64 = AtomicU64::new(0);
+/// As [`HELD_BYTES`] at the start: what the card's size goes by for the run, also once they are given back.
+static HELD_AT_START: AtomicU64 = AtomicU64::new(0);
 
 /// The system's budget and use without what a test holds of the card.
 pub(crate) fn without_held([budget, used]: [u64; 2]) -> [u64; 2] {
@@ -172,11 +174,12 @@ pub(crate) fn without_held([budget, used]: [u64; 2]) -> [u64; 2] {
 /// programs use: that much of the card's memory held for the run at the
 /// highest residency priority, and taken off the budget and the use the
 /// layer goes by. Once, with the host's device made. What it holds counts
-/// against the PC's commit limit too.
+/// against the PC's commit limit too. `<MB>,<seconds>` gives it back so long
+/// after the device was made; the card's size stays the smaller one.
 pub(crate) fn hold_for_test(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::core::Interface;
-    let Some(mb) = std::env::var("LARP_TEST_CARD_HELD").ok().and_then(|v| v.trim().parse::<u64>().ok()) else {
+    let Some((mb, seconds)) = std::env::var("LARP_TEST_CARD_HELD").ok().and_then(|v| held_for(&v)) else {
         return;
     };
     const PART: u64 = 256;
@@ -186,7 +189,7 @@ pub(crate) fn hold_for_test(device: &windows::Win32::Graphics::Direct3D12::ID3D1
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
-    let mut parts = 0;
+    let mut heaps = Vec::new();
     for _ in 0..mb.div_ceil(PART) {
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation on a live device; one live pageable and one
@@ -199,13 +202,39 @@ pub(crate) fn hold_for_test(device: &windows::Win32::Graphics::Direct3D12::ID3D1
             if let (Ok(device), Ok(pageable)) = (device.cast::<ID3D12Device1>(), heap.cast::<ID3D12Pageable>()) {
                 let _ = device.SetResidencyPriority(1, [Some(pageable)].as_ptr(), [D3D12_RESIDENCY_PRIORITY_MAXIMUM].as_ptr());
             }
-            // For the run.
-            std::mem::forget(heap);
+            heaps.push(heap);
         }
-        parts += 1;
     }
-    HELD_BYTES.store((parts * PART) << 20, Relaxed);
-    tracing::warn!("test: {} MB of the card's memory held", parts * PART);
+    let held = heaps.len() as u64 * PART;
+    HELD_BYTES.store(held << 20, Relaxed);
+    HELD_AT_START.store(held << 20, Relaxed);
+    tracing::warn!(seconds, "test: {held} MB of the card's memory held");
+    let Some(seconds) = seconds else {
+        // For the run.
+        std::mem::forget(heaps);
+        return;
+    };
+    let give_back = move || {
+        std::thread::sleep(Duration::from_secs(seconds));
+        // (Nothing was ever placed in them, so no list of the card's names them.
+        // First out of the count: the other way round, the card would seem emptier than it is for a moment.)
+        HELD_BYTES.store(0, Relaxed);
+        drop(heaps);
+        tracing::warn!("test: the {held} MB of the card's memory given back");
+    };
+    if let Err(e) = std::thread::Builder::new().name("test: card held".into()).spawn(give_back) {
+        // (The closure went, and the heaps with it.)
+        HELD_BYTES.store(0, Relaxed);
+        tracing::warn!("test: no thread to give the card's memory back ({e}): not held");
+    }
+}
+
+/// `LARP_TEST_CARD_HELD`: the MB, and after a comma the seconds until they are given back (none: held for the run).
+fn held_for(v: &str) -> Option<(u64, Option<u64>)> {
+    match v.split_once(',') {
+        Some((mb, s)) => Some((mb.trim().parse().ok()?, Some(s.trim().parse().ok()?))),
+        None => Some((v.trim().parse().ok()?, None)),
+    }
 }
 
 /// The lower of the system's budget `system` and the launch's `asked`, 0 being neither.
@@ -264,12 +293,6 @@ fn under_7_gb(size: CardSize) -> bool {
     matches!(size, CardSize::Gb4 | CardSize::Gb6)
 }
 
-/// [`under_7_gb`] of this host's card.
-pub(crate) fn small_card(host: &crate::host::Host) -> bool {
-    // (As at `card_size`, from the host given.)
-    under_7_gb(size_of(host.caps.dedicated_memory, HELD_BYTES.load(Relaxed), ASKED.load(Relaxed), host.caps.uma))
-}
-
 /// Whether the streamed textures' heaps are kept less full of free space (`crate::texheap::lean`) with
 /// `LARP_TEXHEAP_LEAN` `switch` on a card of `size`: `auto` on one under 7 GiB of its own memory, `1` on
 /// any, `0` never. Only where the heaps are compacted at all (`compacts`, `LARP_TEXHEAP_COMPACT`).
@@ -289,7 +312,7 @@ pub(crate) fn lean(host: &crate::host::Host) -> bool {
     let compact = Switch::from_env_or("LARP_TEXHEAP_COMPACT", Switch::Auto);
     let compacts = compact_for(compact, host.caps.uma, layer_budget(host.caps.local_budget));
     // (As at `card_size`, from the host given.)
-    let size = size_of(host.caps.dedicated_memory, HELD_BYTES.load(Relaxed), ASKED.load(Relaxed), host.caps.uma);
+    let size = size_of(host.caps.dedicated_memory, HELD_AT_START.load(Relaxed), ASKED.load(Relaxed), host.caps.uma);
     let on = lean_for(Switch::from_env_or("LARP_TEXHEAP_LEAN", Switch::Off), compacts, size);
     crate::caps::said(
         "less free space kept in the streamed textures' heaps past the card's budget (LARP_TEXHEAP_LEAN)",
@@ -1189,6 +1212,12 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn what_a_test_holds_may_be_given_back() {
+        assert_eq!(["2048", " 2048 ", "2048,60", "2048 , 60"].map(held_for), [Some((2048, None)), Some((2048, None)), Some((2048, Some(60))), Some((2048, Some(60)))]);
+        assert!(["", "x", "2048,", "2048,x", ",60"].into_iter().all(|v| held_for(v).is_none()));
+    }
 
     #[test]
     fn a_look_is_read_with_its_own_room() {

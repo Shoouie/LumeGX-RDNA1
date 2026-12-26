@@ -554,6 +554,8 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
 
 mod held;
 pub(crate) use held::take;
+mod limit;
+pub(crate) use limit::took;
 mod owed;
 pub(crate) use owed::owed;
 

@@ -41,7 +41,8 @@ impl Watch {
             ..Default::default()
         };
         let there = windows::core::Error::empty;
-        let kind = D3D12_COMMAND_LIST_TYPE_COPY;
+        // (Off the card's copy engine as well where the copies are: `LARP_COPY_ON_GRAPHICS`.)
+        let kind = crate::allocators::copy_type();
         let (mut over, mut back) = (None::<ID3D12Resource>, None::<ID3D12Resource>);
         // SAFETY: plain creations.
         unsafe {

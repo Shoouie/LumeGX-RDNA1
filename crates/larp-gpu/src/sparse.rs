@@ -351,6 +351,7 @@ fn make_zero_heap(device: &ID3D12Device) -> windows::core::Result<ID3D12Heap> {
     let mut made: Option<ID3D12Heap> = None;
     // SAFETY: plain creation of a heap.
     unsafe { device.CreateHeap(&desc, &mut made)? };
+    crate::lastchanges::note(crate::lastchanges::Kind::OtherHeapMade, desc.SizeInBytes >> 10);
     made.ok_or_else(windows::core::Error::empty)
 }
 

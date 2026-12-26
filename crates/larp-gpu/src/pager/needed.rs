@@ -32,10 +32,6 @@
 //! - with no room on the card at most [`GIVE_WAY`] past the lowered budget, and
 //!   only while the textures hold more than half their share ([`Bound`]).
 //!
-//! What only the processor reads is in the title's count of the pool too, though it takes nothing
-//! of the card, by which the budget was lowered: a load of nothing else is lent for on top of all
-//! this ([`processors`]).
-//!
 //! The budget raised is the use itself, so no texture gains detail from a loan,
 //! and it comes down with the use at every release (`Locked::settle`). The title
 //! is told that the pool is full, which is what starts its thinning of textures,
@@ -213,13 +209,9 @@ fn by_room(used: u64) -> ([u64; 2], u64) {
     ([to(room), to(if of == look { textures } else { room })], look)
 }
 
-/// The lowered budget as loads and the title go by it: with what is lent for the processor's part
-/// ([`processors`]), so that what the card reads has the room it had without that; 0: none lowered.
+/// The lowered budget as loads and the title go by it; 0: none lowered.
 pub(super) fn lowered() -> u64 {
-    match LOWERED.load(Relaxed) {
-        0 => 0,
-        l => l + processors::lent().min(OWN.load(Relaxed).saturating_sub(l)),
-    }
+    LOWERED.load(Relaxed)
 }
 
 /// By the card's own room alone.
@@ -476,10 +468,7 @@ pub unsafe fn load(id: u32, source: u16, map: *mut u8, run: impl FnOnce() -> u8)
         LOADING.set(who);
         IN_HEAPS.set(heaps);
         WAITED_FOR.set(waited_for);
-        // SAFETY: by the contract.
-        processors::load_begins(mode == Lent::All, unsafe { map.add(1).read() } == 0);
         let done = run();
-        processors::load_ends();
         WAITED_FOR.set(false);
         LOADING.set(None);
         IN_HEAPS.set(false);
@@ -753,23 +742,14 @@ pub(super) fn only_late(used: u64, to: u64) -> bool {
 
 /// Whether a hand-out of `asked` bytes on this thread is for a load that may be
 /// lent for and fits under its bound (module comment): the budget to raise the
-/// pool's to, the use with it and nothing more; and how much of that is lent for the
-/// processor's part ([`processors`]).
-pub(super) fn lends(used: u64, asked: u64) -> Option<(u64, u64)> {
+/// pool's to, the use with it and nothing more.
+pub(super) fn lends(used: u64, asked: u64) -> Option<u64> {
     let most = cap(used)?;
     if LOWERED.load(Relaxed) == 0 {
         return None;
     }
     let to = used.checked_add(asked)?.checked_add(0xFFFF)? & !0xFFFF;
-    // What waited long asks for this before its own bound, past which the title is told to make room.
-    let plain = if LOADING.get() == Some(Who::Late) { ceiling(used) } else { most };
-    if to > plain && to <= OWN.load(Relaxed) {
-        let more = (to - plain).min(asked.checked_add(0xFFFF)? & !0xFFFF);
-        if processors::may_lend(more) {
-            return Some((to, more));
-        }
-    }
-    (to <= most).then_some((to, 0))
+    (to <= most).then_some(to)
 }
 
 impl Locked {
@@ -781,13 +761,9 @@ impl Locked {
     pub(super) fn lend_needed(&self, asked: u64) -> bool {
         let used = self.used();
         hold_look(used);
-        let Some((to, processors)) = lends(used, asked) else { return false };
+        let Some(to) = lends(used, asked) else { return false };
         self.set_budget(to.max(self.budget()));
-        processors::lend(processors);
-        // (For what takes nothing of the card no texture and no object is to go.)
-        if processors == 0
-            && (bound(used).takes_back(to, detail(), SHARE.load(Relaxed)) || only_late(used, to))
-        {
+        if bound(used).takes_back(to, detail(), SHARE.load(Relaxed)) || only_late(used, to) {
             self.starve();
         }
         LOANS.fetch_add(1, Relaxed);
@@ -803,7 +779,6 @@ impl Locked {
             OPEN.fetch_or(SAID, Relaxed);
             tracing::info!(
                 loans,
-                processors_lent_mb = processors::lent() >> 20,
                 let_past = LET_PAST.swap(0, Relaxed),
                 detail_mb = detail() >> 20,
                 share_mb = SHARE.load(Relaxed) >> 20,

@@ -594,12 +594,28 @@ fn ours(target: Target, value: Option<f64>) {
     }
 }
 
-/// Whether the menus offer a choice: HelixSR's frame generation only where its DLL is, a rate that is
-/// no whole number of pictures only with the generator that makes it.
+/// The most frames the chosen generator makes to each of the title's.
+#[cfg(not(test))]
+fn most_generated() -> u32 {
+    larp_gpu::dlssfg::most()
+}
+
+/// In a test by its own thread: the generator chosen is the process's, and tests run side by side.
+#[cfg(test)]
+thread_local!(static MOST_GENERATED: std::cell::Cell<u32> = const { std::cell::Cell::new(3) });
+#[cfg(test)]
+fn most_generated() -> u32 {
+    MOST_GENERATED.get()
+}
+
+/// Whether the menus offer a choice: HelixSR's frame generation only where its DLL is, no more
+/// generated frames than the chosen generator makes on this card, and a rate that is no whole number of
+/// pictures only with the generator that makes it.
 fn offered(def: &Setting, i: usize) -> bool {
     match (def.target, &def.choices[i]) {
         (Target::FrameGenerator, c) if c.text == "helixsr" => larp_gpu::dlssfg::helix_found(),
         (Target::FrameGeneration, c) if c.value.fract() != 0.0 || c.value >= 10.0 => larp_gpu::dlssfg::makes_any_rate(),
+        (Target::FrameGeneration, c) => c.value <= f64::from(most_generated()),
         _ => true,
     }
 }
@@ -659,10 +675,11 @@ fn ours_status(target: Target) -> String {
         },
         Target::CrowdDensity | Target::TrafficDensity => crate::population::status(),
         Target::Lighting => larp_gpu::lighting::status(),
+        Target::DarnerMouse if crate::nativekeys::chosen() => "stays off: LARP_CONTROLS=native has the keys and the mouse".to_owned(),
+        Target::DarnerMouse => String::new(),
         Target::Language
         | Target::FirstPerson
         | Target::FieldOfView
-        | Target::DarnerMouse
         | Target::DrawScale
         | Target::Vignette
         | Target::FilmGrain
@@ -1126,6 +1143,7 @@ pub fn import_from(settings: PathBuf, file: &Path) -> Result<String, String> {
 /// while Darner's mouse and keyboard is on.
 fn presenter_message(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
     use crate::modules::gameinput::{mnk, mouse};
+    crate::nativekeys::feed(message, wparam, lparam);
     if crate::modules::lifecycle::own_window_closed(message, wparam) {
         return true;
     }

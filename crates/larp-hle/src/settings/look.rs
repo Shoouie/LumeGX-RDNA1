@@ -386,6 +386,11 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         Item::Opt(o) => {
             let picks = picks(&s.opts[o]);
             if picked_of(&s.opts[o], &picks) != to {
+                let def = s.opts[o].def;
+                if def.target == Target::FrameGeneration && picks[to].is_some_and(|i| def.choices[i].value != 0.0) {
+                    // The player's own word, before what OptiScaler's file says.
+                    larp_gpu::frame_generation_picked();
+                }
                 menu::change(s, o, picks[to]);
             }
         }
@@ -398,8 +403,8 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         Item::Heap => {
             let mb = super::extra::HEAPS[to];
             let now = super::extra::asked().or(super::extra::heap().flatten());
-            if Some(mb) != now && !super::extra::set_heap(mb) {
-                s.menu.note = Some(t("look.heap.refused").to_owned());
+            if Some(mb) != now {
+                s.menu.note = Some(t(super::extra::ask_heap(s, mb)).to_owned());
             }
         }
         Item::Start(i) => {
@@ -419,6 +424,17 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         Item::Profile => set_profile(s, mouse::Profile::ALL[to.min(mouse::Profile::ALL.len() - 1)]),
         Item::Restart | Item::Bind(_) | Item::ResetBinds | Item::Export | Item::Import | Item::RestoreLaunch | Item::RestoreBuiltin => {}
     }
+}
+
+/// The answer to Windows' question for the shader heap, if it has come: its note. True if so.
+pub(super) fn heap_answered(s: &mut State) -> bool {
+    let Some((mb, given)) = super::extra::take_heap_answer(s) else { return false };
+    s.menu.note = Some(if given {
+        larp_core::i18n::format("look.heap.asked", &[&heap_name(Some(mb))])
+    } else {
+        t("look.heap.refused").to_owned()
+    });
+    true
 }
 
 /// A start option set by its row; what can crash the game says so as it is turned on.
@@ -775,8 +791,8 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                         Some(mb @ (1024 | 2048)) => mb,
                         _ => if back { 2048 } else { 1024 },
                     };
-                    if Some(to) != now && !super::extra::set_heap(to) {
-                        s.menu.note = Some(t("look.heap.refused").to_owned());
+                    if Some(to) != now {
+                        s.menu.note = Some(t(super::extra::ask_heap(s, to)).to_owned());
                     }
                 }
             }
@@ -1095,7 +1111,11 @@ fn view(s: &State) -> View {
                     let shown = super::extra::asked().map(Some).or(read);
                     Line::Row {
                         label: t("look.heap.label").to_owned(),
-                        value: shown.map_or_else(|| t("look.heap.unknown").to_owned(), heap_name),
+                        value: if super::extra::heap_waits(s) {
+                            t("look.heap.waiting").to_owned()
+                        } else {
+                            shown.map_or_else(|| t("look.heap.unknown").to_owned(), heap_name)
+                        },
                         values: super::extra::HEAPS.iter().map(|&mb| heap_name(Some(mb))).collect(),
                         control: Control::Choice,
                         dim: read.is_none(),
@@ -1480,7 +1500,8 @@ pub(super) fn default_choice(opt: &super::Opt) -> Option<usize> {
 /// that is the default; a switch of the title's has off and on once the title's own value is known;
 /// for the others the first value is the default.
 fn picks(opt: &super::Opt) -> Vec<super::Pick> {
-    // (A rate kept from another generator stays on the slider, for the knob to be at.)
+    // (A saved 3x or 4x stays in the row until another is chosen: the row says what was asked for, the
+    // note under it what runs and why, and it counts again with a generator that makes as many.)
     let kept = |i| opt.def.target == Target::FrameGeneration && opt.wanted == Some(i);
     let all = (0..opt.def.choices.len()).filter(|&i| super::offered(opt.def, i) || kept(i));
     match default_choice(opt) {
@@ -2815,6 +2836,57 @@ mod tests {
         assert!(shown(&s, "motion_blur_scale"));
     }
 
+    /// The shader heap's row, by a key or pad and by the list, with the settings' lock held as
+    /// its callers hold it: Windows' question stands on another thread, where the window's
+    /// procedure finds the lock free once the press is done, and the answer is told of after.
+    #[test]
+    fn the_shader_heap_is_asked_for_with_no_lock_held() {
+        use super::super::extra;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::time::Duration;
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        fn question() -> bool {
+            // What a message handled inside ShellExecuteW comes to.
+            menu::pointer_taken();
+            // Refused, then given.
+            CALLS.fetch_add(1, Ordering::SeqCst) == 1
+        }
+        *extra::STAND_IN.lock().unwrap() = Some(question);
+        // On a thread, so that the old fault fails here and does not stand for good.
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            extra::HEAP_READ.set(Some(None));
+            let mut s = crate::settings::test_state();
+            s.menu.look.row.resize(tabs(&s).len(), 0);
+            let (tab, row) = tabs(&s).iter().enumerate().find_map(|(n, t)| Some((n, rows(t).iter().position(|r| *r == Item::Heap)?))).expect("its row");
+            (s.menu.look.tab, s.menu.look.row[tab]) = (tab, row);
+            for (round, refused) in [(0, true), (1, false)] {
+                let held = crate::settings::state();
+                if round == 0 {
+                    act_on(&mut s, RIGHT);
+                } else {
+                    set_to(&mut s, Item::Heap, 1);
+                }
+                // The question is open for as long as the lock is held: no other beside it.
+                assert!(s.menu.note.take().is_some());
+                assert!(extra::heap_waits(&s) && !heap_answered(&mut s));
+                set_to(&mut s, Item::Heap, 1);
+                assert!(s.menu.note.take().is_some());
+                drop(held);
+                while !heap_answered(&mut s) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(CALLS.load(Ordering::SeqCst), round + 1);
+                // (In whatever language: another test changes it.) Given, it names the size.
+                assert_eq!(s.menu.note.as_deref().map(|n| n.contains("2048")), Some(!refused));
+                assert_eq!(extra::asked(), (!refused).then_some(2048));
+                assert!(!extra::heap_waits(&s));
+            }
+            let _ = done.send(());
+        });
+        wait.recv_timeout(Duration::from_secs(20)).expect("the menu stood in Windows' question");
+    }
+
     #[test]
     fn smoother_frame_generation_is_offered_with_frame_generation_only_and_warns() {
         let dir = std::env::temp_dir().join(format!("larp-fg-queue-{}", std::process::id()));
@@ -2864,6 +2936,23 @@ mod tests {
         let picks = picks(&s.opts[o]);
         assert!(!picks.contains(&Some(helix)) && picks.len() == def.choices.len());
         assert_eq!(picks[picked_of(&s.opts[o], &picks)], None);
+    }
+
+    /// FSR makes one frame to each of the game's: no 3x or 4x to choose, but a saved one is not shown as another.
+    #[test]
+    fn the_factors_are_those_the_generator_makes() {
+        let _one = RATES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = crate::settings::test_state();
+        let o = at(&s, "frame_generation");
+        let texts = |s: &State| picks(&s.opts[o]).iter().map(|&p| pick_text(&s.opts[o], p)).collect::<Vec<_>>()[1..].to_vec();
+        assert_eq!(texts(&s), ["2x", "3x", "4x"]);
+        crate::settings::MOST_GENERATED.set(1);
+        assert_eq!(texts(&s), ["2x"]);
+        let four = s.opts[o].def.choices.iter().position(|c| c.text == "4x");
+        s.opts[o].wanted = four;
+        assert_eq!(texts(&s), ["2x", "4x"]);
+        let picks = picks(&s.opts[o]);
+        assert_eq!(picks[picked_of(&s.opts[o], &picks)], four);
     }
 
     /// Each value of each option once, by a name of its own, and the one it has found again.

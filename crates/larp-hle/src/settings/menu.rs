@@ -203,6 +203,8 @@ pub(super) struct Menu {
     swallow: Option<Swallow>,
     /// A line for the next panel (a confirmation or refused change).
     pub(super) note: Option<String>,
+    /// Windows' question for the shader heap (`extra::ask_heap`), shared with its thread.
+    pub(super) heap_request: std::sync::Arc<std::sync::Mutex<super::extra::Request>>,
     /// The upscaler there was before it was turned off here, for frame generation to bring back.
     upscaler_before: Pick,
     /// The menu's own file (style, console, see-through and the start
@@ -430,6 +432,15 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     }
     if share::picking() {
         s.menu.held = held;
+        return true;
+    }
+    // Windows' question for the shader heap was answered, on a thread of its own too. The menu
+    // stays in use meanwhile: the question can stand unseen behind other windows. The key that
+    // answered it is no press here.
+    if super::look::heap_answered(s) && s.menu.open {
+        s.menu.held = held;
+        s.menu.dialog_release = Some((now, now + DIALOG_RELEASE));
+        show(s);
         return true;
     }
     if let Some((started, until)) = s.menu.dialog_release {
@@ -960,6 +971,11 @@ fn step(s: &State, o: usize, e: usize, by: usize) -> usize {
 /// once, and given to the title at once or at the next start.
 pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     if s.opts[o].wanted == to {
+        // Confirmed: a lighting there was no card memory for is tried again.
+        let opt = &s.opts[o];
+        if opt.def.target == Target::Lighting && opt.when(s.live) == When::Now {
+            super::ours(opt.def.target, to.map(|i| opt.def.choices[i].value));
+        }
         return;
     }
     let when = s.opts[o].when(s.live);

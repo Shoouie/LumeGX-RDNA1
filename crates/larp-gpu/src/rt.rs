@@ -1348,6 +1348,7 @@ fn ended(at: u64, gone: Option<Structure>) {
 /// [`SLABS`] and the positions' pool as the structures drop), and no lock of this module is held
 /// where the pager's are taken.
 pub(crate) fn released(at: usize, len: usize) {
+    crate::swrt::gone(at as u64, len as u64);
     if made().is_none() || len == 0 {
         return;
     }
@@ -1758,6 +1759,7 @@ pub(crate) fn block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
 ///
 /// Without host ray tracing nothing here was made, and the title's function runs.
 pub(crate) fn freed(at: u64) -> bool {
+    crate::swrt::ended_by_title(at);
     if at == 0 || made().is_none() {
         return true;
     }
@@ -3681,6 +3683,7 @@ fn give_sizes(
         }
         l.keep(&post.resource);
     }
+    let mut copied = false;
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -3721,7 +3724,12 @@ fn give_sizes(
             // kept by its refresh).
             unsafe { l.list().CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
+            copied = true;
         }
+    }
+    // (The barrier below waits for unordered access alone, not for a copy.)
+    if copied {
+        crate::barriers::wait(l, crate::barriers::Wait::CopyAfter);
     }
     // SAFETY: an open list.
     unsafe { l.list().ResourceBarrier(&[uav_barrier()]) };
@@ -5346,6 +5354,7 @@ mod written_over_tests {
     /// none to hold. On the system's software device.
     #[test]
     fn the_next_build_keeps_the_bottom_levels_of_the_one_before() {
+        let _one = crate::softdevice::one();
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12CreateDevice, ID3D12Device,

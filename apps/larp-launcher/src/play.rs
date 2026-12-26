@@ -1530,7 +1530,7 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
     e
 }
 
-/// Whether smoother frame generation has something to do with the frame generation that `choice`
+/// Whether the separate queue for frame generation has something to do with the frame generation that `choice`
 /// runs as here ([`fg_actual`]): all that show their pictures through the layer (DLSS, FSR, MVFG, HelixSR), not Intel's.
 pub fn fg_queue_applies(actual: &str) -> bool {
     ["dlss ", "fsr ", "mvfg ", "helixsr "].iter().any(|g| actual.starts_with(g))
@@ -2967,7 +2967,7 @@ mod tests {
         }
     }
 
-    /// Smoother frame generation: off unless chosen, one choice with F10's, the player's variable first.
+    /// The separate queue for frame generation: off unless chosen, one choice with F10's, the player's variable first.
     #[test]
     fn smoother_frame_generation_is_the_players_choice_only() {
         assert_eq!((Settings::default().get("fg_queue"), fresh(None).get("fg_queue")), ("off", "off"));

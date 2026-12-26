@@ -17,6 +17,7 @@ mod community;
 mod lab;
 mod notes;
 mod deps;
+mod drivers;
 mod gamefiles;
 mod paths;
 mod play;

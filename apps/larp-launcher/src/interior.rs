@@ -795,6 +795,20 @@ impl App {
         ) {
             self.recommend(false);
         }
+        if let Some(found) = self.hw.as_ref().and_then(|hw| hw.driver.clone()) {
+            ui.add_space(8.);
+            let word = match found.level {
+                drivers::Level::TooOld => self.t("drv_too_old"),
+                drivers::Level::Old => self.t("drv_old"),
+                drivers::Level::Recent => self.t("drv_recent"),
+                drivers::Level::Unknown => "",
+            };
+            let line = [found.driver.maker.name(), &found.version(), word].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("   ·   ");
+            let row = slot(ui, 65.);
+            if self.action(ui, row, "driver", (self.t("drv_name"), &line), "\u{e7f4}", true) {
+                paths::open(found.driver.maker.page());
+            }
+        }
         self.pad(ui);
         self.group(ui, self.t("game_folder"));
         let mut dir = self.s.get("game_dir").to_owned();

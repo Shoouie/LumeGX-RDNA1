@@ -487,11 +487,16 @@ pub fn end_processes(pids: &[u32]) -> Vec<u32> {
 
 /// Opens `target` (a page's address, a folder) the way Explorer would.
 pub fn open(target: &str) {
+    opens(target);
+}
+
+/// [`open`]; whether Windows took it (`ShellExecuteW` answers more than 32).
+pub fn opens(target: &str) -> bool {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     let (verb, what) = (wide("open"), wide(target));
     // SAFETY: terminated strings.
-    unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), what.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+    unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), what.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) as usize > 32 }
 }
 
 /// An Explorer window with `file` selected.
@@ -695,6 +700,17 @@ pub fn stamp_now() -> String {
     format!("{:04}{:02}{:02}-{:02}{:02}{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
 }
 
+/// A console program for a test, without a window. The launcher and its tests have no console, so
+/// Windows opens one for each such child, and Windows Terminal keeps it on the desktop.
+#[cfg(test)]
+pub fn quiet(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut command = std::process::Command::new(program);
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -863,7 +879,7 @@ mod tests {
         assert_eq!(first("larp.exe --lang pt settings export").as_deref(), Some("settings"));
         assert_eq!(first("larp.exe --lang pt run D:\\x").as_deref(), Some("run"));
         // Read from a process that runs: under another name, so that no other test takes it for a game.
-        let mut wait = std::process::Command::new("cmd").args(["/c", "ping -n 3 127.0.0.1 >nul"]).spawn().unwrap();
+        let mut wait = quiet("cmd").args(["/c", "ping -n 3 127.0.0.1 >nul"]).spawn().unwrap();
         let line = command_line(wait.id());
         let _ = wait.kill();
         let _ = wait.wait();

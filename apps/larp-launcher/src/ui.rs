@@ -12,6 +12,7 @@ use eframe::egui::{self, Align, Align2, Color32, CornerRadius, FontFamily, FontI
 
 use crate::paths::{self, Ask, GameExe, Kind, Root};
 use crate::settings::Settings;
+use crate::drivers;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::update::{self, Progress, Release};
@@ -244,6 +245,10 @@ enum Then {
     Report(services::Crash, String),
     /// The suggestion's changes, applied.
     Reco(Vec<(&'static str, String)>),
+    /// A page opened in the browser.
+    Page(&'static str),
+    /// Never told of this version of the graphics driver again.
+    DriverNever(String),
     /// PLAY again from its check number `n` (see [`App::play`]).
     Play(u8),
     /// The start with files of two releases in the folder all the same.
@@ -255,7 +260,7 @@ enum Then {
     Update(Release),
     ClearCache,
     Reset,
-    /// Smoother frame generation on, its warning read.
+    /// The separate queue for frame generation on, its warning read.
     FgQueue,
     /// The settings files cleaned (or reset), and the unknown variables out of the launcher's list.
     CheckFix(bool, Vec<String>),
@@ -269,6 +274,17 @@ enum Then {
     Steam(SteamWork),
     /// The window closed though DLLs are being installed.
     CloseAnyway,
+}
+
+/// The damaged files a crash message names, a line each: five at most, then how many more (`more`).
+fn named_files(files: &[String], more: &str) -> String {
+    const NAMED: usize = 5;
+    let mut said = files.iter().take(NAMED).cloned().collect::<Vec<_>>().join("\n");
+    if files.len() > NAMED {
+        said.push('\n');
+        said.push_str(&fmt(more, &[&(files.len() - NAMED).to_string()]));
+    }
+    said
 }
 
 /// Whether a log of `when` that says the card was full is told of with the upscaler at `now`, after
@@ -343,6 +359,8 @@ pub struct App {
     has_rtx: bool,
     hw: Option<Hardware>,
     hw_rx: Option<Receiver<Hardware>>,
+    /// The graphics driver is to be looked at once the player has nothing else before them.
+    driver_waits: bool,
     page: usize,
     frames: u32,
     check: Check,
@@ -398,7 +416,7 @@ pub struct App {
     /// The window closes whatever is under way: the player said so.
     leaving: bool,
     /// A report's zip (none: no logs) and its address, while they are made.
-    report_rx: Option<Receiver<(Option<PathBuf>, String)>>,
+    report_rx: Option<Receiver<(Option<PathBuf>, services::Report)>>,
     /// NVIDIA's shader heap being set: its size after, in MiB.
     nv_rx: Option<Receiver<Option<u32>>>,
     /// Another folder's saves being copied: robocopy's code, and that folder.
@@ -448,6 +466,7 @@ impl App {
             news: News::default(),
             trophies: Trophies::default(),
             play_first: false,
+            driver_waits: true,
             gallery: None,
             console_icons: None,
             hero: None,
@@ -663,7 +682,9 @@ impl App {
         }
         if answer.is_none() {
             // What cannot be taken back is answered by its button only.
-            let by_button = matches!(d.yes, Then::Update(_) | Then::LabProgress(_) | Then::EndGame(_) | Then::Reset | Then::FgQueue | Then::ClearCache | Then::CloseAnyway);
+            let by_button = matches!(d.yes, Then::Update(_) | Then::LabProgress(_) | Then::EndGame(_) | Then::Reset | Then::FgQueue | Then::ClearCache | Then::CloseAnyway)
+                // (It comes up some time after the window: that Enter was meant for PLAY.)
+                || matches!(d.three, Some((_, Then::DriverNever(_))));
             let enter = ctx.input_mut(take_enter) && !by_button;
             if enter {
                 answer = Some(1);
@@ -710,6 +731,8 @@ impl App {
                 let gone: Vec<String> = profiles::decode(&before).into_iter().map(|(k, _)| k).filter(|k| !now.iter().any(|(n, _)| n == k)).collect();
                 self.write_title_options(&gone);
             }
+            Then::Page(url) => paths::open(url),
+            Then::DriverNever(version) => self.s.set("driver_told", format!("{version}|never")),
             Then::Play(n) => self.play(ctx, n),
             Then::EndGame(pids) => {
                 let left = paths::end_processes(&pids);
@@ -981,6 +1004,60 @@ impl App {
         done
     }
 
+    /// The card was refused, `cards` being those the layer named, before a start (a question) or
+    /// after one: where a newer driver is the cure, the one found and the one needed, with its
+    /// maker's page a click away; that none is, where the card is `too_old`.
+    fn tell_refused(&mut self, cards: &[String], too_old: Option<String>, after: bool) {
+        self.driver_waits = false;
+        // Without the packaged D3D12 any driver is refused.
+        let packaged = play::has_agility(self.root.layer.as_ref());
+        let driver = packaged.then(|| system::old_driver(cards)).flatten();
+        self.say_refused(driver, too_old.filter(|_| packaged), after);
+    }
+
+    fn say_refused(&mut self, driver: Option<system::Driver>, too_old: Option<String>, after: bool) {
+        let kind = if after { Kind::Error } else { Kind::Warning };
+        match driver {
+            Some(d) => {
+                let labels = [fmt(self.t("b_card_page"), &[d.maker.name()]), self.t("b_card_anyway").to_owned(), self.t("b_card_close").to_owned()];
+                self.ask_three(system::driver_words(&d, self.lang), kind, labels, Then::Page(d.maker.page()), Then::Play(3), Then::Nothing);
+            }
+            None => {
+                let words = too_old.map_or_else(|| self.t("m_card").to_owned(), |card| system::too_old_words(&card, self.lang));
+                if after { self.say(words, kind) } else { self.ask(format!("{words}\n\n{}", self.t("m_card_anyway")), kind, Then::Play(3)) }
+            }
+        }
+    }
+
+    /// An old graphics driver, told of before anything fails: once, then not for a week, and never in the way of a
+    /// start or over a running game.
+    fn offer_driver(&mut self) {
+        if !self.driver_waits || self.frames <= 3 || self.play_first || self.game_rx.is_some() || !self.dialogs.is_empty() {
+            return;
+        }
+        let Some(hw) = &self.hw else { return };
+        self.driver_waits = false;
+        let Some(found) = hw.driver.clone().filter(drivers::Found::tells) else { return };
+        // (Without the packaged D3D12 any driver is refused.)
+        if paths::game_running() || (found.refused && !play::has_agility(self.root.layer.as_ref())) {
+            return;
+        }
+        let now = crate::community::now() as i64;
+        if !drivers::is_due(self.s.get("driver_told"), &found.driver.version, now) {
+            return;
+        }
+        self.s.set("driver_told", format!("{}|{now}", found.driver.version));
+        let _ = self.keep();
+        self.say_old_driver(&found);
+    }
+
+    fn say_old_driver(&mut self, found: &drivers::Found) {
+        let (d, lang) = (&found.driver, self.lang);
+        let words = if found.refused { system::driver_words(d, lang) } else { system::old_words(found, lang) };
+        let labels = [fmt(self.t("b_card_page"), &[d.maker.name()]), self.t("b_driver_never").to_owned(), self.t("b_not_now").to_owned()];
+        self.ask_three(words, Kind::Warning, labels, Then::Page(d.maker.page()), Then::DriverNever(d.version.clone()), Then::Nothing);
+    }
+
     fn offer_crash(&mut self) {
         let Some(crash) = services::last_crash(self.root.layer.as_ref()) else { return };
         if self.s.get("crash_seen").parse::<i64>().unwrap_or(0) >= crash.when {
@@ -994,7 +1071,8 @@ impl App {
             && support::play_log_start(layer).is_some_and(|start| crash.when >= start)
             && services::card_refused(layer)
         {
-            self.say(self.t("m_card"), Kind::Error);
+            let (cards, too_old) = (services::cards_refused(layer), services::card_too_old(layer));
+            self.tell_refused(&cards, too_old, true);
             return;
         }
         let mut what = crash.what.clone();
@@ -1002,8 +1080,16 @@ impl App {
             what = what.chars().take(300).collect::<String>() + "...";
         }
         let when = paths::local_time(crash.when);
-        let ask = match &crash.file {
-            Some(file) => fmt(
+        let ask = match crash.files.as_slice() {
+            [_, _, ..] => fmt(
+                self.tr(
+                    "El juego se cerró con un error el {0}, y se encontraron dañados varios archivos del juego:\n\n{1}\n\nEs la causa más probable. Copia de nuevo estos archivos desde una copia completa del juego; LumeGX no puede repararlos. Cuando son varios, la causa puede ser una copia defectuosa, la unidad o la memoria (RAM) del PC: si vuelve a ocurrir, conviene copiar el juego entero de nuevo y comprobar la unidad y la memoria.\n\n¿Informar igualmente?",
+                    "O jogo fechou com um erro em {0}, e vários arquivos do jogo foram encontrados danificados:\n\n{1}\n\nEssa é a causa mais provável. Copie esses arquivos de novo de uma cópia completa do jogo; o LumeGX não pode consertá-los. Quando são vários, a origem pode ser uma cópia ruim, o disco ou a memória (RAM) do PC: se acontecer de novo, vale copiar o jogo inteiro outra vez e testar o disco e a memória.\n\nRelatar mesmo assim?",
+                    "The game closed with an error on {0}, and several files of the game were found damaged:\n\n{1}\n\nThat is most likely the cause. Copy these files again from a complete copy of the game; LumeGX cannot repair them. With several, a bad copy, the drive or the PC's memory (RAM) can be behind it: if it happens again, it is worth copying the whole game again and testing the drive and the memory.\n\nReport it all the same?",
+                ),
+                &[&when, &named_files(&crash.files, self.tr("y {0} más", "e mais {0}", "and {0} more"))],
+            ),
+            [file] => fmt(
                 self.tr(
                     "El juego se cerró con un error el {0}, y se encontró dañado un archivo del juego:\n\n{1}\n\nEs la causa más probable. Copia de nuevo este archivo desde una copia completa del juego; LumeGX no puede repararlo.\n\n¿Informar igualmente?",
                     "O jogo fechou com um erro em {0}, e um arquivo do jogo foi encontrado danificado:\n\n{1}\n\nEssa é a causa mais provável. Copie esse arquivo de novo de uma cópia completa do jogo; o LumeGX não pode consertá-lo.\n\nRelatar mesmo assim?",
@@ -1011,7 +1097,15 @@ impl App {
                 ),
                 &[&when, file],
             ),
-            None => match &crash.foreign {
+            [] if crash.memory.is_some() => fmt(
+                self.tr(
+                    "El juego se cerró con un error el {0}. Poco antes, Windows se quedó sin memoria: en este PC puede repartir {1} GB en total (RAM y archivo de paginación).\n\nEs la causa más probable. Antes de jugar, cierra otros programas, primero los navegadores. Te recomendamos también {2} y reiniciar Windows.\n\n¿Informar igualmente?",
+                    "O jogo fechou com um erro em {0}. Pouco antes, o Windows ficou sem memória: neste PC ele pode dar {1} GB no total (RAM e arquivo de paginação).\n\nEssa é a causa mais provável. Antes de jogar, feche outros programas, primeiro os navegadores.\n\nComo resolver: {2}, depois reinicie o Windows.\n\nRelatar mesmo assim?",
+                    "The game closed with an error on {0}. Shortly before, Windows had run out of memory: on this PC it can give {1} GB in all (RAM and page file).\n\nThat is most likely the cause. Before you play, close other programs, browsers first.\n\nFix: {2}, then restart Windows.\n\nReport it all the same?",
+                ),
+                &[&when, &system::n0(crash.memory.unwrap_or(0) as f64 / 1024.0, self.lang), &system::page_file_step(self.lang)],
+            ),
+            [] => match &crash.foreign {
                 Some(file) => fmt(
                     self.tr(
                         "El juego se cerró con un error el {0}, en un archivo que no es de LumeGX ni del juego:\n\n{1}\n\nEs de un mod o de otro programa (un overlay, por ejemplo). Quítalo o cierra ese programa y prueba de nuevo.\n\n¿Informar igualmente?",
@@ -1020,9 +1114,45 @@ impl App {
                     ),
                     &[&when, file],
                 ),
+                None if services::is_freeze(&what) => fmt(
+                    self.tr(
+                        "El juego se congeló el {0}: su ventana dejó de responder y Windows lo cerró. El juego no pudo escribir ningún error.\n\n¿Crear un ZIP de los registros e informar? Se abrirá en el navegador un informe de GitHub ya rellenado: arrastra el ZIP a él y envíalo.",
+                        "O jogo travou em {0}: a janela parou de responder e o Windows o fechou. O jogo não conseguiu registrar nenhum erro.\n\nGerar o zip dos logs e relatar? Um relato no GitHub abre no navegador já preenchido: arraste o zip para ele e envie.",
+                        "The game froze on {0}: its window no longer answered, and Windows closed it. The game could write no error of its own.\n\nMake a zip of the logs and report it? A report on GitHub opens in your browser, filled in: drag the zip into it and send.",
+                    ),
+                    &[&when],
+                ),
                 None => fmt(self.t("m_crash_found"), &[&when, &what]),
             },
         };
+        let next = match crash.next.as_deref() {
+            Some("copies") => Some(self.tr(
+                "La tarjeta gráfica se perdió mientras se copiaban datos a ella. Desde el próximo inicio, LumeGX los copia de otra manera, sin que tengas que hacer nada. Si el juego vuelve a cerrarse así, prueba a reiniciar Windows; puede ayudar.",
+                "A placa de vídeo foi perdida enquanto dados eram copiados para ela. A partir do próximo início, o LumeGX copia de outra maneira, sozinho. Se o jogo fechar assim de novo, tente reiniciar o Windows; pode ajudar.",
+                "The graphics card was lost while data was being copied to it. From the next start on LumeGX copies in another way, by itself. If the game closes like this again, try restarting Windows; it may help.",
+            ).to_owned()),
+            Some("restart") => Some(self.tr(
+                "La tarjeta gráfica se perdió otra vez en el mismo punto, también con la otra manera de copiar. Prueba a reiniciar Windows; puede ayudar.",
+                "A placa de vídeo foi perdida de novo no mesmo ponto, também com a outra maneira de copiar. Tente reiniciar o Windows; pode ajudar.",
+                "The graphics card was lost at the same place again, with the other way of copying too. Try restarting Windows; it may help.",
+            ).to_owned()),
+            Some(place @ ("windows" | "light")) => {
+                let draws = self.tr(
+                    "La tarjeta gráfica se perdió más de una vez en el mismo punto. Desde el próximo inicio, LumeGX dibuja ese punto de otra manera, sin que tengas que hacer nada.",
+                    "A placa de vídeo foi perdida mais de uma vez no mesmo ponto. A partir do próximo início, o LumeGX desenha esse ponto de outra maneira, sozinho.",
+                    "The graphics card was lost at the same place more than once. From the next start on LumeGX draws that place in another way, by itself.",
+                );
+                // (The light's programs are made again for it.)
+                let longer = self.tr(
+                    "El próximo inicio tardará más, solo una vez.",
+                    "O próximo início demora mais, só uma vez.",
+                    "The next start takes longer, once.",
+                );
+                Some(if place == "light" { format!("{draws} {longer}") } else { draws.to_owned() })
+            }
+            _ => None,
+        };
+        let ask = next.map_or(ask.clone(), |next| format!("{next}\n\n{ask}"));
         self.ask(ask, Kind::Warning, Then::Report(crash, when));
     }
 
@@ -1067,7 +1197,7 @@ impl App {
             let (card, pc) = system::report_lines(&hw);
             let swaps = swaps.unwrap_or_else(|| deps::all_swapped(&layer.bin));
             let crash = crash.as_ref().map(|(crash, when)| (crash, when.as_str()));
-            let _ = tx.send((zip, services::report_url(crash, &version, &card, &pc, &deps::report_line(&swaps))));
+            let _ = tx.send((zip, services::report(crash, &version, &card, &pc, &deps::report_line(&swaps))));
         });
         self.report_rx = Some(rx);
     }
@@ -1085,7 +1215,7 @@ impl App {
             }
         };
         self.report_rx = None;
-        let (zip, url) = made;
+        let (zip, report) = made;
         if let Some(zip) = &zip {
             paths::show_in_folder(zip);
         }
@@ -1094,7 +1224,18 @@ impl App {
             Some(zip) if paths::copy_file(&zip) => self.say(self.t("m_zip_copied"), Kind::Info),
             Some(_) => {}
         }
-        paths::open(&url);
+        if !services::open_report(&report, paths::opens) {
+            // (A dialog's text can be selected and copied.)
+            let text = fmt(
+                self.tr(
+                    "La página del informe no se abrió. Abre esta dirección en tu navegador, y selecciona y copia el texto de abajo (Ctrl+C) en el informe:\n\n{0}\n\n{1}",
+                    "A página do relato não abriu. Abra este endereço no navegador, e selecione e copie o texto abaixo (Ctrl+C) para o relato:\n\n{0}\n\n{1}",
+                    "The report's page did not open. Open this address in your browser, and select and copy the text below (Ctrl+C) into the report:\n\n{0}\n\n{1}",
+                ),
+                &[&format!("{}/issues/new?template=bug_report.yml", paths::REPO_URL), &report.text],
+            );
+            self.say(text, Kind::Warning);
+        }
     }
 
     /// What [`crate::recovery::recover`] did at the start.
@@ -1559,8 +1700,8 @@ impl App {
         }
         // Said before the start, and the start still the player's: the driver may have changed since
         // the launcher looked.
-        if from <= 2 && self.hw.as_ref().is_some_and(|h| h.card_refused) {
-            self.ask(format!("{}\n\n{}", self.t("m_card"), self.t("m_card_anyway")), Kind::Warning, Then::Play(3));
+        if from <= 2 && let Some(cards) = self.hw.as_ref().filter(|h| h.card_refused).map(|h| (h.refused.clone(), h.too_old.clone())) {
+            self.tell_refused(&cards.0, cards.1, false);
             return;
         }
         if from <= 3 {
@@ -1849,8 +1990,8 @@ impl App {
             return;
         }
         // Without a crash written down, it is the log that says so.
-        if self.root.layer.as_ref().is_some_and(services::card_refused) {
-            self.say(self.t("m_card"), Kind::Error);
+        if let Some(cards) = self.root.layer.as_ref().filter(|l| services::card_refused(l)).map(|l| (services::cards_refused(l), services::card_too_old(l))) {
+            self.tell_refused(&cards.0, cards.1, true);
         } else if short {
             let said = self.root.layer.as_ref().and_then(services::last_words).unwrap_or_default();
             let code = code.map_or_else(|| "?".to_owned(), |c| format!("{:#x}", c as u32));
@@ -1983,6 +2124,7 @@ impl App {
                 self.recommend(true);
             }
         }
+        self.offer_driver();
         if let Some(rx) = &self.swaps_rx
             && let Ok(swaps) = rx.try_recv()
         {
@@ -2326,6 +2468,72 @@ mod enter_key {
         assert!(app.s.on("fg_queue"));
     }
 
+    /// Told when nothing else is before the player, once; "do not ask again" holds for that version only.
+    #[test]
+    fn an_old_driver_is_told_of_once_and_not_in_the_way() {
+        let (mut app, ctx) = app("old-driver");
+        let found = |version: &str| {
+            let driver = system::Driver { card: "AMD Radeon RX 5700 XT".into(), version: version.into(), maker: system::Maker::Amd, date: None };
+            Some(drivers::Found::of(driver, false))
+        };
+        let hw = |version: &str| Hardware { gpu: "AMD Radeon RX 5700 XT".into(), vram_gb: 8., screen_w: 1920, screen_h: 1080, hz: 60, ram_gb: 16., cpu_cores: 8, cpu_threads: 16, card_refused: false, refused: Vec::new(), too_old: None, driver: found(version) };
+        (app.hw, app.frames, app.driver_waits) = (Some(hw("24.3.1")), 4, true);
+        app.dialogs.clear();
+        app.play_first = true;
+        app.offer_driver();
+        assert!(app.dialogs.is_empty(), "a start from Steam goes first");
+        app.play_first = false;
+        app.say("another", Kind::Info);
+        app.offer_driver();
+        assert!(app.dialogs.len() == 1 && app.driver_waits, "one thing at a time");
+        app.dialogs.clear();
+        // (Not over the game, should it run beside this test.)
+        if paths::game_running() {
+            return;
+        }
+        app.offer_driver();
+        let labels = &app.dialogs[0].three.as_ref().unwrap().0;
+        assert_eq!(labels[..], ["AMD driver page", "Don't tell me again", "Not now"]);
+        assert!(app.dialogs[0].text.contains("26.12.1 or newer"));
+        let _ = frame(&ctx, 0., Some(false), || app.show_dialog(&ctx));
+        assert_eq!(app.dialogs.len(), 1, "an Enter meant for PLAY does not answer it");
+        app.dialogs.clear();
+        app.driver_waits = true;
+        app.offer_driver();
+        assert!(app.dialogs.is_empty(), "told already");
+        app.run(Then::DriverNever("24.3.1".into()), &ctx);
+        assert_eq!(app.s.get("driver_told"), "24.3.1|never");
+        for (version, asks) in [("24.3.1", 0), ("26.12.1", 0), ("24.8.1", 1)] {
+            (app.hw, app.driver_waits) = (Some(hw(version)), true);
+            app.offer_driver();
+            assert_eq!(app.dialogs.len(), asks, "{version}");
+        }
+    }
+
+    #[test]
+    fn a_refused_card_is_led_to_its_makers_drivers() {
+        let (mut app, ctx) = app("refused");
+        let driver = system::Driver { card: "AMD Radeon RX 5700 XT".into(), version: "21.5.2".into(), maker: system::Maker::Amd, date: None };
+        app.say_refused(Some(driver), None, true);
+        let (labels, mid) = app.dialogs[0].three.as_ref().unwrap();
+        assert_eq!(labels[..], ["AMD driver page", "Start anyway", "Close"]);
+        assert!(matches!(mid, Then::Play(3)) && matches!(app.dialogs[0].no, Then::Nothing));
+        assert!(matches!(frame(&ctx, 0., Some(false), || app.show_dialog(&ctx)), Some(Then::Page(url)) if url.starts_with("https://www.amd.com/")));
+        // No driver to blame: the neutral text, with the question before a start only.
+        app.say_refused(None, None, false);
+        app.say_refused(None, None, true);
+        let (before, after) = (&app.dialogs[0], &app.dialogs[1]);
+        assert!(before.three.is_none() && before.text.ends_with("Start anyway?") && matches!(before.yes, Then::Play(3)));
+        assert!(after.three.is_none() && after.text == app.t("m_card") && matches!(after.yes, Then::Nothing));
+        // One that no driver helps: no word of installing one, and the start still the player's.
+        app.dialogs.clear();
+        app.say_refused(None, Some("AMD FirePro W5100".into()), false);
+        app.say_refused(None, Some("AMD FirePro W5100".into()), true);
+        let (before, after) = (&app.dialogs[0], &app.dialogs[1]);
+        assert!(after.text.contains("too old for the game: AMD FirePro W5100") && !after.text.contains("Install"));
+        assert!(before.text == format!("{}\n\nStart anyway?", after.text) && matches!(before.yes, Then::Play(3)) && matches!(after.yes, Then::Nothing));
+    }
+
     #[test]
     fn a_held_enter_answers_nothing_and_none_ends_the_running_game() {
         let (mut app, ctx) = app("held");
@@ -2364,6 +2572,14 @@ mod enter_key {
 #[cfg(test)]
 mod picker_texts {
     use super::*;
+
+    #[test]
+    fn a_crash_message_names_five_damaged_files_and_counts_the_rest() {
+        let files: Vec<String> = (1..=16).map(|i| format!("f{i}")).collect();
+        assert_eq!(named_files(&files[..2], "and {0} more"), "f1\nf2");
+        assert_eq!(named_files(&files[..5], "and {0} more"), "f1\nf2\nf3\nf4\nf5");
+        assert_eq!(named_files(&files, "and {0} more"), "f1\nf2\nf3\nf4\nf5\nand 11 more");
+    }
 
     /// Some keys are put together as the list is made (`v_fsr_` and the mode), so a search for them
     /// finds nothing: their texts were once taken out as unused, and the names of the keys showed.
@@ -2465,7 +2681,7 @@ mod game_watch {
         let mut app = App::new(Root::at(&dir), Some("en".into()), None);
         let ctx = egui::Context::default();
         // A process standing in for larp.exe, ending at once.
-        let game = std::process::Command::new("cmd").args(["/c", "exit"]).stdin(std::process::Stdio::null()).spawn().unwrap();
+        let game = paths::quiet("cmd").args(["/c", "exit"]).stdin(std::process::Stdio::null()).spawn().unwrap();
         app.watch_game(game, &ctx);
         assert!(app.game_was_running && app.game_rx.is_some());
         let start = std::time::Instant::now();

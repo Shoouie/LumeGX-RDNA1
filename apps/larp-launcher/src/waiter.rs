@@ -94,7 +94,7 @@ mod tests {
 
     #[test]
     fn a_processs_code_is_read_as_it_ends() {
-        let start = |line: &str| Command::new("cmd").args(["/d", "/c", line]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let start = |line: &str| crate::paths::quiet("cmd").args(["/d", "/c", line]).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
         // It ends once its input does.
         let mut child = start("set /p x= & exit 7");
         let id = child.id();

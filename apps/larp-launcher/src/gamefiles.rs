@@ -94,6 +94,11 @@ const FILES: [(&str, u64); 79] = [
     (r"textures.rpf", 192_585_024),
 ];
 
+/// The DLLs the game's executable is linked with. Without one it ends within seconds, at the first
+/// function it calls there (`unimplemented import`) or at `+0x2237178`. Any size will do: a mod may
+/// put its own in place.
+const DLLS: [&str; 4] = ["amd_fidelityfx_loader_xbox.dll", "Bink2Scarlett.dll", "libHttpClient.GDK.dll", "XboxBvhBuilder.dll"];
+
 /// An archive that is missing (`None`) or shorter than it should be (its size).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bad {
@@ -109,9 +114,10 @@ pub fn bad(dir: &str) -> Vec<Bad> {
     if size(crate::paths::GAME_EXE) != Some(EXE_SIZE) {
         return Vec::new();
     }
-    FILES
-        .iter()
-        .map(|&(name, should)| Bad { name, is: size(name), should })
+    DLLS.iter()
+        .map(|&name| (name, 1))
+        .chain(FILES)
+        .map(|(name, should)| Bad { name, is: size(name), should })
         .filter(|b| b.is.is_none_or(|n| n < b.should))
         .collect()
 }
@@ -160,7 +166,7 @@ mod tests {
     fn whole(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("larp-gamefiles-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        for (file, size) in FILES.iter().copied().chain([(crate::paths::GAME_EXE, EXE_SIZE)]) {
+        for (file, size) in FILES.iter().copied().chain(DLLS.map(|dll| (dll, 13_312))).chain([(crate::paths::GAME_EXE, EXE_SIZE)]) {
             let at = dir.join(file);
             std::fs::create_dir_all(at.parent().unwrap()).unwrap();
             set(&at, size);
@@ -199,6 +205,11 @@ mod tests {
         assert!(!asks(&found, &mark(&found)), "the player chose to start all the same");
         set(&dir.join(cut), 400_000);
         assert!(asks(&bad(at), &mark(&found)), "another finding");
+        set(&dir.join(cut), 2_674_379_008);
+        std::fs::File::create(dir.join("anim.rpf")).unwrap();
+        set(&dir.join("anim.rpf"), 4_407_626_384);
+        std::fs::remove_file(dir.join("libHttpClient.GDK.dll")).unwrap();
+        assert_eq!(list(&bad(at), "missing"), "libHttpClient.GDK.dll (missing)");
         // Another version of the game: its sizes are not known here.
         set(&dir.join(crate::paths::GAME_EXE), EXE_SIZE + 1);
         assert_eq!(bad(at), []);

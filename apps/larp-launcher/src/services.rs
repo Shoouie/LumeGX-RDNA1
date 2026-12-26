@@ -13,10 +13,16 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub struct Crash {
     pub when: i64,
     pub what: String,
-    /// A file of the game that was found damaged in that run, as the record names it.
-    pub file: Option<String>,
+    /// The files of the game that were found damaged in that run, as the record names them: the one met last first.
+    pub files: Vec<String>,
+    /// The most memory Windows could give (RAM and page file, MB), where it refused some shortly before
+    /// the end (`larp_core::refused`).
+    pub memory: Option<u64>,
     /// A file of another program (a mod, an overlay) that it crashed in, as the record names it.
     pub foreign: Option<String>,
+    /// What the next start does otherwise after a lost card, the first word of it in the record
+    /// (`larp_gpu::losslearned`): `copies`, `restart`, `windows` or `light`.
+    pub next: Option<String>,
 }
 
 pub fn last_crash(layer: Option<&Layer>) -> Option<Crash> {
@@ -52,16 +58,19 @@ pub fn full_crash(layer: &Layer) -> Option<Crash> {
     if !went_down_after(log, boot_time()?, last_clean_shutdown()?) {
         return None;
     }
-    let tail = log_tail(&layer.home.join("logs").join("play.log"), 32 << 10)?;
-    (!ended(&tail)).then(|| Crash { when: log, what: FULL_CRASH.to_owned(), file: None, foreign: None })
+    let tail = log_tail(&layer.home.join("logs").join("play.log"), larp_core::runlog::SESSION_TAIL as u64)?;
+    (!ended(&tail)).then(|| Crash { when: log, what: FULL_CRASH.to_owned(), files: Vec::new(), memory: None, foreign: None, next: None })
 }
 
 /// Whether the end of a `play.log` shows the game closing by itself: the line larp writes when
 /// the title is told to end (`title: ending (...)`, or the run's end mark, after the window is closed or the game is
-/// quit), or a failure of its own that ended it (`larp: ...`, which `crashes.log` has too).
+/// quit), Windows ending the session it runs in, or a failure of its own that ended it (`larp: ...`, which `crashes.log` has too).
 /// A log that just stops has neither.
-fn ended(tail: &str) -> bool {
-    tail.contains("title: ending (") || tail.lines().any(larp_core::runlog::is_end) || tail.lines().rev().take(3).any(|l| l.starts_with("larp: "))
+/// `long` is as much of the end as [`larp_core::runlog::session_ended`] needs; the rest is looked for in its last 32 KB.
+fn ended(long: &str) -> bool {
+    let from = (long.len().saturating_sub(32 << 10)..=long.len()).find(|&at| long.is_char_boundary(at)).unwrap_or(0);
+    let tail = &long[from..];
+    tail.contains("title: ending (") || larp_core::runlog::session_ended(long) || tail.lines().any(larp_core::runlog::is_end) || tail.lines().rev().take(3).any(|l| l.starts_with("larp: "))
 }
 
 /// The last `most` bytes of the file at `path`, as text (bytes that are not UTF-8 replaced).
@@ -113,6 +122,18 @@ fn by_exception(code: Option<i32>) -> bool {
     code.is_some_and(|c| c as u32 >> 28 == 0xC || c as u32 == 0x8000_0003)
 }
 
+/// The code of a program whose window no longer answered and that was ended for it: "Application hang",
+/// `STATUS_APPLICATION_HANG` in Microsoft's list of exceptions ("Specific Exceptions", Windows debugger).
+const HANG: u32 = 0xCFFF_FFFF;
+/// What is written of such an end; it begins as Windows' own words do ([`larp_core::runlog::said_by_windows`]).
+const FROZE: &str = "larp: ended by Windows: the game froze, its window no longer answered (0xcfffffff, application hang)";
+
+/// Whether a crash's line tells of a game that froze and was closed by Windows. The second is how the
+/// launchers up to 1.0.14 wrote it.
+pub fn is_freeze(what: &str) -> bool {
+    [FROZE, "larp: ended by exception 0xcfffffff"].iter().any(|said| what.starts_with(said))
+}
+
 /// The game's process `id` ended by an exception with no record in `crashes.log`: what Windows wrote
 /// of it in its event log is kept there and in `play.log`. Such an end (`__fastfail`, an abort in a
 /// driver's or a mod's module, a stack with no room left) never reaches the game's own handlers.
@@ -123,7 +144,10 @@ pub fn record_from_windows(logs: &Path, title: Option<&str>, id: u32, code: Opti
     if !by_exception(code) || larp_core::runlog::recorded(logs) {
         return;
     }
-    let words = (0..5).find_map(|n| {
+    let froze = code.is_some_and(|c| c as u32 == HANG);
+    // (An event of a program that froze is of another kind and names no place in it.)
+    let words = if froze { Some(FROZE.to_owned()) } else { None };
+    let words = words.or_else(|| (0..5).find_map(|n| {
         std::thread::sleep(std::time::Duration::from_secs(u64::from(n > 0) * 2));
         let query = "*[System[Provider[@Name='Application Error'] and (EventID=1000) and TimeCreated[timediff(@SystemTime) <= 600000]]]";
         let out = std::process::Command::new("wevtutil")
@@ -132,7 +156,7 @@ pub fn record_from_windows(logs: &Path, title: Option<&str>, id: u32, code: Opti
             .output()
             .ok()?;
         windows_words(&String::from_utf8_lossy(&out.stdout), id)
-    });
+    }));
     let words = words.unwrap_or_else(|| format!("larp: ended by exception {:#010x}; Windows wrote nothing of it", code.unwrap_or(0) as u32));
     larp_core::runlog::said_by_windows(logs, &words);
     let Some(file) = title.and_then(|t| Some(logs.parent()?.join("data").join(t).join("crashes.log"))) else { return };
@@ -165,10 +189,18 @@ fn newest_in(text: &str) -> Option<Crash> {
         {
             // (`larp_loader`'s words for it, up to the place in the file.)
             let said = |start: &str| lines[i + 1..].iter().find_map(|l| l.strip_prefix(start));
-            let file = said("  damaged game file: ");
+            let mut files: Vec<String> = Vec::new();
+            for file in lines[i + 1..].iter().filter_map(|l| l.strip_prefix("  damaged game file: ")) {
+                let name = file.rsplit_once(" (at ").map_or(file, |(name, _)| name);
+                if !files.iter().any(|f| f == name) {
+                    files.push(name.to_owned());
+                }
+            }
+            let limit = |l: &str| l.split_once(larp_core::refused::MEMORY_LIMIT)?.1.split(' ').next()?.parse().ok();
+            let memory = said(larp_core::refused::MEMORY_LINE).and_then(limit);
             let foreign = said("  another program's file: ").map(str::to_owned);
-            let file = file.map(|f| f.rsplit_once(" (at ").map_or(f, |(name, _)| name).to_owned());
-            return Some(Crash { when, what: lines.get(i + 1).map_or(String::new(), |l| l.trim().to_owned()), file, foreign });
+            let next = said("  next start: ").and_then(|n| n.split_once(':')).map(|(word, _)| word.to_owned());
+            return Some(Crash { when, what: lines.get(i + 1).map_or(String::new(), |l| l.trim().to_owned()), files, memory, foreign, next });
         }
     }
     None
@@ -195,21 +227,81 @@ const REPORT_FORM: &str = "bug_report.yml";
 /// crash (`crash`, with its time as shown), and the fetched DLLs found replaced (`dlls`, see
 /// [`crate::deps::report_line`]; left out when empty). The rest stays for the player: what
 /// happens (the form's list), what they were doing, and the zip, which a link cannot carry.
-pub fn report_url(crash: Option<(&Crash, &str)>, version: &str, card: &str, system: &str, dlls: &str) -> String {
+///
+/// A lost card's line can have over 10,000 characters, and GitHub takes no link much over 8,000: the
+/// crash is cut to [`WHAT_MOST`], and further until the whole link fits [`LINK_MOST`]; `short`, the
+/// second try, fits [`SHORT_MOST`].
+pub fn report(crash: Option<(&Crash, &str)>, version: &str, card: &str, system: &str, dlls: &str) -> Report {
+    let link = |limit: usize| {
+        let (mut most, mut fields) = (WHAT_MOST, FIELD_MOST);
+        loop {
+            let url = report_link(crash, most, fields, version, card, system, dlls);
+            if url.len() <= limit || fields < 5 {
+                return url;
+            }
+            if most >= 50 { most = most * 3 / 4 } else { fields = fields * 3 / 4 }
+        }
+    };
+    let crash = crash.map_or(String::new(), |(c, when)| format!("The game closed with an error ({when}):\n{}\n\n", cut_at_word(&c.what, SAID_MOST).0));
+    let mut text = crash;
+    for (name, value) in [("LumeGX", version), ("Card", card), ("System", system), ("DLLs", dlls)] {
+        if !value.trim().is_empty() {
+            text.push_str(&format!("{name}: {}\n", cut_at_word(value, FIELD_MOST).0));
+        }
+    }
+    Report { url: link(LINK_MOST), short: link(SHORT_MOST), text }
+}
+
+/// A bug report as links to the project's form, and as text for a player whose browser opens neither.
+pub struct Report {
+    pub url: String,
+    pub short: String,
+    pub text: String,
+}
+
+/// Opens the report's link by `open`, which says whether Windows took it, and the short one if it did
+/// not. False: neither opened, and the player is shown the text.
+pub fn open_report(report: &Report, mut open: impl FnMut(&str) -> bool) -> bool {
+    open(&report.url) || (report.short != report.url && open(&report.short))
+}
+
+/// The most characters of a crash's line in the report's link, and of each of its other fields.
+const WHAT_MOST: usize = 1_500;
+const FIELD_MOST: usize = 200;
+/// The most characters of the whole link, encoded.
+const LINK_MOST: usize = 6_000;
+/// The same of the short one: what `ShellExecuteW` takes of an address on any Windows is about 2,083.
+const SHORT_MOST: usize = 2_000;
+/// The most characters of a crash's line in the text shown.
+const SAID_MOST: usize = 600;
+
+/// `text` up to `most` characters, cut behind a word; whether it was cut.
+fn cut_at_word(text: &str, most: usize) -> (&str, bool) {
+    let Some((end, _)) = text.char_indices().nth(most) else { return (text, false) };
+    let head = &text[..end];
+    // (A word that fills half of it is cut itself.)
+    let at = head.rfind(char::is_whitespace).filter(|&at| at >= end / 2).unwrap_or(end);
+    (head[..at].trim_end(), true)
+}
+
+fn report_link(crash: Option<(&Crash, &str)>, most: usize, fields: usize, version: &str, card: &str, system: &str, dlls: &str) -> String {
     let mut url = format!("{}/issues/new?template={REPORT_FORM}", crate::paths::REPO_URL);
     let mut field = |id: &str, value: &str| {
         if !value.trim().is_empty() {
             url.push_str(&format!("&{id}={}", escape(value)));
         }
     };
+    let [version, card, system, dlls] = [version, card, system, dlls].map(|f| cut_at_word(f, fields).0);
     if let Some((crash, when)) = crash {
         let mut what = crash.what.trim_start();
-        if what.len() >= 5 && what[..5].eq_ignore_ascii_case("larp:") {
+        if what.get(..5).is_some_and(|w| w.eq_ignore_ascii_case("larp:")) {
             what = what[5..].trim_start();
         }
-        let title: String = format!("[Bug] Crash: {what}").chars().take(120).collect();
+        let title: String = format!("[Bug] Crash: {what}").chars().take(fields.min(120)).collect();
         field("title", &title);
-        field("what", &format!("The game closed with an error ({when}):\n\n```\n{}\n```\n\nWhat I was doing: ", crash.what));
+        let (said, cut) = cut_at_word(&crash.what, most);
+        let more = if cut { "\n(Cut here for the link. The full text is in `crashes.log`, in the logs' zip.)\n" } else { "" };
+        field("what", &format!("The game closed with an error ({when}):\n\n```\n{said}\n```\n{more}\nWhat I was doing: "));
     }
     field("version", version);
     field("card", card);
@@ -265,10 +357,26 @@ fn full_in(log: &str) -> Option<(u64, u64)> {
 /// D3D12 enhanced barriers: larp says so when it first looks for one, early in the log, and the
 /// game crashes some way on, on whatever it could not make.
 pub fn card_refused(layer: &Layer) -> bool {
+    log_head(layer).is_some_and(|log| no_device(&log))
+}
+
+/// The cards that session's log names as refused for that; none where it says that the packaged
+/// D3D12 was not the one in use, as any driver may be refused then.
+pub fn cards_refused(layer: &Layer) -> Vec<String> {
+    log_head(layer).filter(|log| !log.contains("is there but not used")).map_or_else(Vec::new, |log| crate::system::cards_refused(&log))
+}
+
+/// Of those cards the one that no driver helps ([`crate::system::too_old`]).
+pub fn card_too_old(layer: &Layer) -> Option<String> {
+    log_head(layer).filter(|log| !log.contains("is there but not used")).and_then(|log| crate::system::too_old(&log, larp_core::displays::present().as_deref()))
+}
+
+fn log_head(layer: &Layer) -> Option<String> {
     use std::io::Read;
     let mut head = Vec::new();
-    let Ok(log) = std::fs::File::open(layer.home.join("logs").join("play.log")) else { return false };
-    log.take(4 << 20).read_to_end(&mut head).is_ok() && no_device(&String::from_utf8_lossy(&head))
+    let log = std::fs::File::open(layer.home.join("logs").join("play.log")).ok()?;
+    log.take(4 << 20).read_to_end(&mut head).ok()?;
+    Some(String::from_utf8_lossy(&head).into_owned())
 }
 
 fn no_device(log: &str) -> bool {
@@ -482,6 +590,8 @@ mod tests {
         let failed = format!("{running}larp: host GPU failure: host GPU device removed after 2 submissions\n");
         assert!(ended(&failed), "the game's own failure, which crashes.log tells");
         assert!(!ended(""), "an empty log shows nothing");
+        let session = "2026-12-24T19:50:59.187053Z  INFO larp_hle::modules::lifecycle: window: Windows ends the session (shut down, restarted or signed out)\n";
+        assert!(ended(&format!("{running}{session}")), "Windows was shut down with the game running");
         assert!(!ended(&format!("run: started 20261222-084348, LumeGX 1.0.12\n{running}")), "a start is no end");
         assert!(ended(&format!("{running}run: ended\n")) && ended(&format!("{running}run: a crash record was written\n{running}")));
     }
@@ -542,11 +652,22 @@ mod tests {
     #[test]
     fn the_newest_crash_of_a_log() {
         let text = "unix time 100, process 1\nlarp: old\nunix time 200, process 2\nlarp: host GPU failure: device removed\n";
-        assert_eq!(newest_in(text), Some(Crash { when: 200, what: "larp: host GPU failure: device removed".into(), file: None, foreign: None }));
+        assert_eq!(newest_in(text), Some(Crash { when: 200, what: "larp: host GPU failure: device removed".into(), files: Vec::new(), memory: None, foreign: None, next: None }));
+        let text = "unix time 200, process 2\nlarp: host GPU failure: device removed\n  next start: copies: LumeGX copies another way\n  card marks: x\n";
+        assert_eq!(newest_in(text).unwrap().next.as_deref(), Some("copies"));
         let text = "unix time 100, process 1\nlarp: unhandled exception 0x80000003 at x\n  #0  x\n  damaged game file: data\\ttdb\\x (1).ttpf (at 5)\n  damaged game file: b (at 9)\n";
-        assert_eq!(newest_in(text).unwrap().file.as_deref(), Some("data\\ttdb\\x (1).ttpf"));
+        assert_eq!(newest_in(text).unwrap().files, ["data\\ttdb\\x (1).ttpf", "b"]);
+        // An older record's files are not the newest one's.
+        let text = "unix time 100, process 1\nlarp: x\n  damaged game file: a (at 5)\nunix time 200, process 1\nlarp: y\n  damaged game file: b (at 9)\n";
+        assert_eq!(newest_in(text).unwrap().files, ["b"]);
+        let text = "unix time 100, process 1\nlarp: unhandled exception 0xc0000005 at x (write 0x0)\n  #0  x\n  Windows was out of memory: it refused some 41.4 s before, with 7 MB of commit left; now 89 MB of a limit of 16306 MB (RAM and page file)\n";
+        assert_eq!(newest_in(text).unwrap().memory, Some(16_306));
         let text = "unix time 100, process 1\nlarp: unhandled exception 0xc0000005 at x\n  #0  x\n  another program's file: a mod.dll\n";
         assert_eq!(newest_in(text).unwrap().foreign.as_deref(), Some("a mod.dll"));
+        // The short form, of a report that failed itself (`larp_loader`'s `crash::first`).
+        let text = "unix time 400, process 9, LumeGX 1.0.15 (commit 0123456789ab), run r\nlarp: unhandled exception 0xc0000005 at larp.exe+0x1f (read 0x18: thread 77)\n  the report of it failed itself: 0xc0000005 at larp.exe+0x2 (read 0x28: thread 77)\n";
+        let what = "larp: unhandled exception 0xc0000005 at larp.exe+0x1f (read 0x18: thread 77)".to_owned();
+        assert_eq!(newest_in(text), Some(Crash { when: 400, what, files: Vec::new(), memory: None, foreign: None, next: None }));
         assert!(is_gpu_crash("larp: host GPU failure: device removed after 1 submissions"));
         assert!(is_gpu_crash("A instância (0x887A0005)"));
         assert!(!is_gpu_crash("larp: unhandled exception 0xc0000005"));
@@ -577,6 +698,24 @@ mod tests {
     }
 
     #[test]
+    fn a_game_that_froze_is_told_in_plain_words() {
+        let home = std::env::temp_dir().join(format!("vista-froze-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let (logs, data) = (home.join("logs"), home.join("data").join("T"));
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(logs.join("play.log"), "run: started 20261222-084348, LumeGX\nline\n").unwrap();
+        record_from_windows(&logs, Some("T"), 7, Some(HANG as i32));
+        let crash = newest_in(&std::fs::read_to_string(data.join("crashes.log")).unwrap()).unwrap();
+        assert!(crash.what == FROZE && is_freeze(&crash.what) && !is_gpu_crash(&crash.what), "{crash:?}");
+        assert!(std::fs::read_to_string(logs.join("play.log")).unwrap().ends_with(&format!("\nrun: {FROZE}\n")));
+        assert!(is_freeze("larp: ended by exception 0xcfffffff; Windows wrote nothing of it"));
+        assert!(!is_freeze("larp: ended by exception 0xc0000409; Windows wrote nothing of it"));
+        assert!(!is_freeze("larp: host GPU failure: page fault at 0xcfffffff"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn a_session_with_no_device_for_want_of_a_feature_is_known_by_its_log() {
         let line = |said: &str| format!("\u{1b}[2m2026-12-22T13:46:45.186767Z\u{1b}[0m \u{1b}[31mERROR\u{1b}[0m \u{1b}[2mlarp_gpu::host\u{1b}[0m\u{1b}[2m:\u{1b}[0m {said}\n");
         let barriers = "the host device has no D3D12 enhanced barriers (D3D12_OPTIONS12.EnhancedBarriersSupported), which the layer requires (0x887A0004)";
@@ -590,17 +729,71 @@ mod tests {
 
     #[test]
     fn a_crash_report_fills_the_form() {
-        let c = Crash { when: 0, what: "larp: unhandled exception 0x80000003".into(), file: None, foreign: None };
-        let url = report_url(Some((&c, "08/12/2026 12:00")), "1.5.6", "AMD Radeon RX 7800 XT, 16 GB", "32 GB, Windows 11 24H2 (26100)", "");
+        let c = Crash { when: 0, what: "larp: unhandled exception 0x80000003".into(), files: Vec::new(), memory: None, foreign: None, next: None };
+        let url = report(Some((&c, "08/12/2026 12:00")), "1.5.6", "AMD Radeon RX 7800 XT, 16 GB", "32 GB, Windows 11 24H2 (26100)", "").url;
         assert!(url.starts_with("https://github.com/gabztoo/LumeGX-RDNA1/issues/new?template=bug_report.yml&title=%5BBug%5D%20Crash%3A%20unhandled%20exception%200x80000003&what="));
         assert!(url.contains("%60%60%60%0Alarp%3A%20unhandled%20exception%200x80000003%0A%60%60%60"));
         assert!(url.contains("&version=1.5.6&card=AMD%20Radeon%20RX%207800%20XT%2C%2016%20GB&system=32%20GB%2C%20Windows%2011"));
         assert_eq!(escape("a b~é"), "a%20b~%C3%A9");
     }
 
+    /// A lost card's line lists every command list the card had: over 8,000 characters.
+    #[test]
+    fn a_long_crash_line_still_makes_a_link_that_opens() {
+        let lists: Vec<String> = (0..560).map(|i| format!("\"0/{} 5567{:02}:{}\"", i % 40 + 2, i / 34, i % 34)).collect();
+        let line = |reason: &str| {
+            format!(
+                "larp: host GPU failure: host GPU device removed, first met by thread 20268 \"larp-card-asked\", where no frame had begun for 13.7 s; \
+                 page fault at 0x10f000; device removed: {reason} (0x887A0006); breadcrumbs (done/count, submission:list) [{}]; a list stopped at command 66 of 365",
+                lists.join(", ")
+            )
+        };
+        let long = "a very long name ".repeat(60);
+        for what in [line("The GPU will not respond to more commands"), line(&"ГПУ не отвечает 応答しません ".repeat(80)), "x".repeat(20_000)] {
+            assert!(what.len() > 8_000);
+            let c = Crash { when: 0, what, files: Vec::new(), memory: None, foreign: None, next: None };
+            let url = report(Some((&c, "24/12/2026 19:46")), "1.0.15", "AMD Radeon RX 5600 XT, 6 GB", &long, &long).url;
+            assert!(url.len() <= LINK_MOST, "{}", url.len());
+            assert!(url.contains("Cut%20here%20for%20the%20link") && url.contains("What%20I%20was%20doing") && url.contains("&version=1.0.15&card="), "{url}");
+        }
+        assert_eq!(cut_at_word("one two three", 9), ("one two", true));
+        assert_eq!(cut_at_word("one two", 7), ("one two", false));
+        // A short one is whole, with no word about a cut.
+        let c = Crash { when: 0, what: "larp: unhandled exception 0xc0000005 at x (read 0x0: nothing mapped there)".into(), files: Vec::new(), memory: None, foreign: None, next: None };
+        assert!(!report(Some((&c, "now")), "1.0.15", "", "", "").url.contains("Cut%20here"));
+    }
+
+    /// What Windows refuses is tried once more by a short link, then told by text. Nothing is opened here.
+    #[test]
+    fn a_link_windows_refuses_is_tried_short_and_then_shown() {
+        for what in ["larp: host GPU failure: a list stopped at command 66 ".repeat(200), "応答しません ГПУ ".repeat(2_000)] {
+            let c = Crash { when: 0, what, files: Vec::new(), memory: None, foreign: None, next: None };
+            let wide = "名前".repeat(400);
+            let r = report(Some((&c, "24/12/2026 19:46")), "1.0.15", &wide, &wide, &wide);
+            assert!(r.short.len() <= SHORT_MOST && r.url.len() <= LINK_MOST && r.short.len() < r.url.len(), "{} {}", r.short.len(), r.url.len());
+            assert!(r.short.contains("template=bug_report.yml&title=") && r.short.contains("&version=1.0.15"));
+            assert!(r.text.chars().count() < 1_500 && r.text.contains("LumeGX: 1.0.15\n"));
+            // (Whether each try is taken: how many are made, and the answer.)
+            for (taken, tries, opened) in [([true, true], 1, true), ([false, true], 2, true), ([false, false], 2, false)] {
+                let mut asked = Vec::new();
+                let done = open_report(&r, |url| {
+                    asked.push(url.to_owned());
+                    taken[asked.len() - 1]
+                });
+                assert_eq!((asked.len(), done), (tries, opened));
+                assert_eq!(asked, [r.url.clone(), r.short.clone()][..tries]);
+            }
+        }
+        // A link that is short already is not tried twice.
+        let r = report(None, "1.0.15", "AMD Radeon RX 5700 XT, 8 GB", "", "");
+        let mut tries = 0;
+        assert!(!open_report(&r, |_| { tries += 1; false }) && tries == 1);
+        assert_eq!(r.text, "LumeGX: 1.0.15\nCard: AMD Radeon RX 5700 XT, 8 GB\n");
+    }
+
     #[test]
     fn a_report_without_a_crash_leaves_the_story_to_the_player() {
-        let url = report_url(None, "1.0.9", "AMD Radeon RX 5700 XT, 8 GB", "", "");
+        let url = report(None, "1.0.9", "AMD Radeon RX 5700 XT, 8 GB", "", "").url;
         assert_eq!(url, "https://github.com/gabztoo/LumeGX-RDNA1/issues/new?template=bug_report.yml&version=1.0.9&card=AMD%20Radeon%20RX%205700%20XT%2C%208%20GB");
     }
 
@@ -626,7 +819,7 @@ mod tests {
 
     #[test]
     fn replaced_dlls_go_into_their_own_field() {
-        let url = report_url(None, "1.0.9", "", "", "FSR: amd_fidelityfx_upscaler_dx12.dll (another build)");
+        let url = report(None, "1.0.9", "", "", "FSR: amd_fidelityfx_upscaler_dx12.dll (another build)").url;
         assert!(url.ends_with("&version=1.0.9&dlls=FSR%3A%20amd_fidelityfx_upscaler_dx12.dll%20%28another%20build%29"), "{url}");
     }
 }

@@ -180,8 +180,49 @@ fn text_header(request: &Handle, which: u32) -> Option<String> {
 
 /// Where `url` redirects to, without following it (a release page's latest version).
 pub fn location(url: &str) -> Result<String> {
+    let (status, to) = redirect(url)?;
+    to.with_context(|| format!("{url} answered {status} without a redirect"))
+}
+
+/// The status `url` answers with and where it redirects to, if it does, without following it: an error is
+/// no answer at all.
+pub fn redirect(url: &str) -> Result<(u32, Option<String>)> {
     let answer = ask(url, "GET", false, CHECK)?;
-    text_header(&answer.request, WINHTTP_QUERY_LOCATION).with_context(|| format!("{url} answered {} without a redirect", answer.status))
+    Ok((answer.status, text_header(&answer.request, WINHTTP_QUERY_LOCATION)))
+}
+
+/// Whether `url` is an `https` address, at the usual port, of one of `hosts`: a name, or with a dot before it
+/// (`.example.org`) any name under it.
+fn of_hosts(url: &str, hosts: &[&str]) -> bool {
+    split(url).is_ok_and(|(host, port, _)| {
+        let host = host.to_ascii_lowercase();
+        port == INTERNET_DEFAULT_HTTPS_PORT && hosts.iter().any(|h| if h.starts_with('.') { host.ends_with(h) } else { host == *h })
+    })
+}
+
+/// `url` asked for, redirects followed one by one and only to `hosts` ([`of_hosts`]).
+fn ask_of(url: &str, hosts: &[&str], limits: Limits) -> Result<Answer> {
+    let mut at = url.to_owned();
+    for _ in 0..6 {
+        ensure!(of_hosts(&at, hosts), "{url} leads to an address that is not taken: {}", at.split('?').next().unwrap_or_default());
+        let answer = ask(&at, "GET", false, limits)?;
+        if !matches!(answer.status, 301 | 302 | 303 | 307 | 308) {
+            return Ok(answer);
+        }
+        at = text_header(&answer.request, WINHTTP_QUERY_LOCATION).with_context(|| format!("{url} redirects nowhere"))?;
+    }
+    bail!("{url} redirects without end")
+}
+
+/// The status and the small text at `url`, from `hosts` only: an error is no answer at all.
+pub fn text_from(url: &str, hosts: &[&str]) -> Result<(u32, String)> {
+    let answer = ask_of(url, hosts, CHECK)?;
+    Ok((answer.status, body_text(&answer, url)?))
+}
+
+/// [`download`] from `hosts` only and of at most `most` bytes.
+pub fn download_from(url: &str, out: &Path, hosts: &[&str], most: u64, progress: impl FnMut(u64, Option<u64>)) -> Result<()> {
+    save_body(&ask_of(url, hosts, DOWNLOAD)?, url, out, most, progress, &|| false)
 }
 
 /// The length a `HEAD` of `url` gives.
@@ -202,12 +243,17 @@ pub fn download(url: &str, out: &Path, progress: impl FnMut(u64, Option<u64>)) -
 
 /// [`download`], given up as soon as `stop` says so (asked before each piece): an error that says
 /// `stopped`, and nothing left on disk.
-pub fn download_until(url: &str, out: &Path, mut progress: impl FnMut(u64, Option<u64>), stop: &dyn Fn() -> bool) -> Result<()> {
-    let answer = ask(url, "GET", true, DOWNLOAD)?;
+pub fn download_until(url: &str, out: &Path, progress: impl FnMut(u64, Option<u64>), stop: &dyn Fn() -> bool) -> Result<()> {
+    save_body(&ask(url, "GET", true, DOWNLOAD)?, url, out, u64::MAX, progress, stop)
+}
+
+/// `answer`'s body into `out`; more than `most` bytes are refused, and nothing of them is left.
+fn save_body(answer: &Answer, url: &str, out: &Path, most: u64, mut progress: impl FnMut(u64, Option<u64>), stop: &dyn Fn() -> bool) -> Result<()> {
     if answer.status != 200 {
         bail!("{url} answered {}", answer.status);
     }
     let total = text_header(&answer.request, WINHTTP_QUERY_CONTENT_LENGTH).and_then(|t| t.trim().parse::<u64>().ok());
+    ensure!(total.is_none_or(|t| t <= most), "{url} is larger than expected");
     let part = part_of(out);
     let mut file = std::io::BufWriter::new(std::fs::File::create(&part).with_context(|| format!("creating {}", part.display()))?);
     let mut buf = vec![0u8; 1 << 16];
@@ -228,8 +274,13 @@ pub fn download_until(url: &str, out: &Path, mut progress: impl FnMut(u64, Optio
         if read == 0 {
             break;
         }
-        file.write_all(&buf[..read as usize])?;
         done += u64::from(read);
+        if done > most {
+            drop(file);
+            let _ = std::fs::remove_file(&part);
+            bail!("{url} is larger than expected");
+        }
+        file.write_all(&buf[..read as usize])?;
         progress(done, total);
     }
     file.flush()?;
@@ -244,6 +295,10 @@ pub fn text(url: &str) -> Result<String> {
     if answer.status != 200 {
         bail!("{url} answered {}", answer.status);
     }
+    body_text(&answer, url)
+}
+
+fn body_text(answer: &Answer, url: &str) -> Result<String> {
     let mut out = Vec::new();
     let mut buf = vec![0u8; 1 << 14];
     loop {
@@ -436,6 +491,24 @@ mod tests {
         assert!(split("http://github.com/a").is_err());
         assert!(split("https:///a").is_err());
         assert!(split("https://user@host/a").is_err());
+    }
+
+    #[test]
+    fn only_the_hosts_named_are_asked() {
+        let hosts = ["github.com", ".githubusercontent.com"];
+        for good in ["https://github.com/a", "https://GitHub.com/a", "https://release-assets.githubusercontent.com/x?y=1"] {
+            assert!(of_hosts(good, &hosts), "{good}");
+        }
+        for bad in [
+            "http://github.com/a", "https://github.com.example.org/a", "https://notgithub.com/a", "https://api.github.com/a",
+            "https://githubusercontent.com.example.org/a", "https://evilgithubusercontent.com/a", "https://github.com:8443/a", "/a", "https://github.com@example.org/a",
+        ] {
+            assert!(!of_hosts(bad, &hosts), "{bad}");
+        }
+        // Refused before any connection.
+        let out = std::env::temp_dir().join("larp-net-never-made");
+        assert!(download_from("https://127.0.0.1/x", &out, &hosts, 10, |_, _| {}).unwrap_err().to_string().contains("not taken"));
+        assert!(!out.exists());
     }
 
     #[test]

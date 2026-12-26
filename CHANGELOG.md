@@ -41,6 +41,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **The launcher says how old an AMD graphics driver is.** The Game page shows the driver, its date and whether it is recent. With one that is more than a year old the launcher recommends an update at the start, once a week at most, with the version found and the one recommended; `Don't tell me again` ends it, and you can play all the same. It says nothing for laptop cards, whose drivers come from the PC's maker. An update may not solve everything: players' logs do not show that newer drivers lose the graphics card less often.
 
 #### Changed
+- **The old start scripts are gone from the repository** (`play-rx5700xt.cmd`, with its variable `LARP_STREAM_BUDGET`, and `teste-cpu-i3.ps1`). The launcher starts the game, also from a build of your own; the README says how.
 - **The option *Smoother frame generation* is now called *Separate queue for frame generation*,** in the launcher and in the `F10` menu, and its text no longer promises smoother pictures at 60 Hz (`LARP_FG_PRESENT_QUEUE`). When the screen limits the frame rate (60 Hz with 2x, say), the game's frames can come unevenly with it, and it adds input delay. Since 1.0.14 the game's own queue shows even pictures too, so the option is seldom needed. It stays off by default, and your choice is kept.
 
 #### Fixed

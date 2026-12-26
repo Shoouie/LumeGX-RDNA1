@@ -108,7 +108,8 @@ The Agility SDK and FSR runtime DLLs are **not** downloaded by the build.
 As in the README's "Running on an RX 5700 XT" section, put
 `D3D12Core.dll` + `d3d12SDKLayers.dll` in `target\release\D3D12\` and
 AMD's `amd_fidelityfx_*_dx12.dll` in `target\release\fsr\`, then start
-with `.\play-rx5700xt.cmd "<path to game_scarlett_master.exe>"`.
+`target\release\larp-launcher.exe`; that section also has the command
+without the launcher.
 
 ## Troubleshooting
 

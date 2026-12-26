@@ -108,7 +108,7 @@ Then:
 2000 the game's loads were refused for up to 36 seconds, and models and menus were missing. The list offers 2000 MB only
 on a card under 5 GB, and so does the `F10` menu's. On the others a lower saved budget is shown as automatic, and PLAY sends `auto`; the same number
 saved by the `F10` menu, which would go before `auto`, is taken out of `menu_style.ini` at PLAY. `play.log` says so
-once. `larp.exe` has no such floor: `--stream-budget` and `LARP_STREAM_BUDGET` take any number.
+once. `larp.exe` has no such floor: `--stream-budget` takes any number.
 
 ## Credits
 

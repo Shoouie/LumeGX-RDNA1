@@ -69,13 +69,23 @@ refuse such cards at startup): **build this branch.**
    DWORD `KMD_EnableReBarSupport` = 1 under the display adapter's class key, then a reboot. The
    title's graphics heap is then written straight into card memory instead of some 3,600 copies a
    frame (`LARP_FED_MAPPED`); the log's `the title's graphics heap` line says which.
-5. **Start** with the game's executable:
+5. **Start** with the launcher, built into the same folder:
    ```powershell
-   .\play-rx5700xt.cmd "C:\path\to\game_scarlett_master.exe"
+   .\build-windows.cmd -Package larp-launcher
+   .\target\release\larp-launcher.exe
    ```
-   It runs as a Series S with a stream budget sized to the card (`LARP_STREAM_BUDGET=auto`, 3000 MB on 8 GB;
-   leave it there: with less, models and characters load late or not at all, and VRAM falls by only part of it), `LARP_PIPELINE_HOLD=drawn` and two background pipeline workers
-   (more took the four cores the game needs).
+   Choose the game's folder in it and start the game. It finds `larp.exe` beside it, `target\shader-replace` and
+   `target\release\fsr` by itself, and runs as a Series S with a stream budget sized to the card (*automatic*, 3000 MB on 8 GB;
+   leave it there: with less, models and characters load late or not at all, and VRAM falls by only part of it) and
+   `LARP_PIPELINE_HOLD=drawn`.
+
+   Without the launcher, the same from PowerShell in the repository's folder:
+   ```powershell
+   $env:LARP_SHADER_REPLACE = "$PWD\target\shader-replace"
+   $env:LARP_FSR_PATH = "$PWD\target\release\fsr"
+   $env:LARP_PIPELINE_HOLD = "drawn"
+   .\target\release\larp.exe run "C:\path\to\game_scarlett_master.exe" --console series-s --stream-budget auto --execute
+   ```
 
 The first start of a new build compiles the game's pipelines: some 60,000 at the title and about
 23,000 on the first loading screen, a long while on a 4-core CPU. The title waits at its menu
@@ -171,7 +181,7 @@ Such a PC gets the message `LumeGX cannot use this PC's graphics` before the gam
 | **`exit -2147483645`** (`+0x3e42541` in `crashes.log` after title screen) | **Missing texture DB file.** Verify `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes) exists — some repacks omit the `graphics\` subfolder. |
 | **`exit -2147483645`** (`+0x247af2d` at `System Init`, Frame 0) | **Custom output resolution assert.** **Fixed in [v4+](https://github.com/gamingwithhomie/larp/releases/latest)** (`2560x1440`, `1920x1080`, `1664x936`, `1280x720` now launch cleanly via legacy UI layout + 2 MiB-aligned UI pool sizing). On older builds, delete `resolution = ...` from `settings.ini`. |
 | **`exit -2147483645`** (`+0x2279daa` while loading a save on an 8 GB card) | **The title's deadlock check during a streaming pause.** Fixed here: the lowered stream budget is lent back while the title waits (`LARP_STREAM_LOAN`). |
-| **`Error: no replacement shaders: none of these folders exists`** | You ran `larp.exe` outside the full Larp package. Place `larp.exe` inside **`Larp\bin\`** next to `shader-replace\`, `dlss\`, and `fsr\`, and launch via `series-s.cmd` / `series-x.cmd` (a build of this branch: `play-rx5700xt.cmd` points `LARP_SHADER_REPLACE` at `target\shader-replace`). |
+| **`Error: no replacement shaders: none of these folders exists`** | You ran `larp.exe` outside the full Larp package. Place `larp.exe` inside **`Larp\bin\`** next to `shader-replace\`, `dlss\`, and `fsr\`, and launch via `series-s.cmd` / `series-x.cmd` (a build of this branch: start it with `target\release\larp-launcher.exe`, or point `LARP_SHADER_REPLACE` at `target\shader-replace`). |
 | **Keyboard / Mouse / Controller doesn't respond at startup** | Wait for the pipeline compilation bar at the top of the screen to finish! For DualSense/controllers, also **close Steam and DS4Windows** so they don't hijack the controller. |
 | **Where is `controls.ini`? / How to transfer Darner saves?** | `controls.ini` is optional — copy [`docs/controls.example.ini`](docs/controls.example.ini) to `Larp\controls.ini` to customize keys. For saves, copy **both** `saves\` and `storage\` into `Larp\data\7952987A\` ([guide](docs/setup-and-quickstart.md#4-migrating-game-saves-darner--victory--foxhound--larp)). |
 | **Missing voice audio on phone calls** | **Fixed in [v5+](https://github.com/gamingwithhomie/larp/releases/latest)** — ported `DECODE_CONVERT_OPUS` + `CONVERT_PCM` sample-rate conversion (`xapu.dll`) and XMA2 overlap carry/resume (`acphal.dll`). Update `Larp\bin\larp.exe` to the latest release. |
@@ -188,7 +198,7 @@ If you hit an issue not covered above, generate a sanitized log archive (your **
 
 [Sending logs that can actually be used](docs/log-submission.md) says what else a report needs.
 
-Attach the generated `Larp\logs\larp-logs-*.zip` to your report, along with your GPU, driver version, CPU, RAM, and launcher (`series-s` / `series-x` / `play-rx5700xt.cmd`).
+Attach the generated `Larp\logs\larp-logs-*.zip` to your report, along with your GPU, driver version, CPU, RAM, and launcher (`series-s` / `series-x` / LumeGX Launcher).
 
 ---
 
@@ -202,7 +212,7 @@ Attach the generated `Larp\logs\larp-logs-*.zip` to your report, along with your
 - **CPU time on a 4-core CPU:** table lists built from the best of a root slot's recent lists (`LARP_TABLE_SHELF`), descriptor stage tables swept outside the submit lock, DirectStorage archives read about 4x faster (a file handle per worker).
 - **Card memory:** the alias pool's heap let go after an F10 change that rebuilds the frame (some 620 MB were held; `LARP_POOL_LET_GO_STALE`).
 - **Black world on a Series S without DLSS or FSR** fixed: the title's FidelityFX pick is detoured to its own upscaler.
-- `play-rx5700xt.cmd`, `LARP_PIPELINE_HOLD=none|drawn`, and `larp translate` switches that translate as the runtime does on such a host (`LARP_HOST_AMD`, `LARP_HOST_VIEW_LIMITS`, `LARP_TRANSLATE_ONLY`).
+- `LARP_PIPELINE_HOLD=none|drawn`, and `larp translate` switches that translate as the runtime does on such a host (`LARP_HOST_AMD`, `LARP_HOST_VIEW_LIMITS`, `LARP_TRANSLATE_ONLY`).
 
 ### Ported from [clancy-larp](https://github.com/ka1qux/clancy-larp) 1.5.1 and [larpcity/larp](https://github.com/larpcity/larp)
 

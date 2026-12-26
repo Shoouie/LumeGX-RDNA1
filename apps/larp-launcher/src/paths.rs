@@ -61,8 +61,8 @@ impl Root {
             // A build tree: the launcher beside larp.exe in target\release.
             let target = dir.parent().unwrap_or(dir);
             let replace = target.join("shader-replace");
-            // Its data, cache and logs: the layer's own default folder (`%LOCALAPPDATA%\larp`), the
-            // one `play-rx5700xt.cmd` runs with, so the settings and the made pipelines are kept.
+            // Its data, cache and logs: the layer's own default folder (`%LOCALAPPDATA%\larp`), so
+            // the settings and the made pipelines are those of a start without the launcher.
             let home = std::env::var_os("LOCALAPPDATA").map_or_else(|| target.join("play"), |l| PathBuf::from(l).join("larp"));
             (
                 Some(Layer {

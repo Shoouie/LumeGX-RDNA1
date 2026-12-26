@@ -191,10 +191,15 @@ mod switches_tests {
         "LARP_RAW_UNCLAMPED", "LARP_RAY_QUERIES", "LARP_ROOT_END", "LARP_SAME_LOADS", "LARP_SHIFT_SIGN_TEST",
         "LARP_STRUCTURED_EXITS", "LARP_TRIM_GUARDS",
     ];
+    /// Switches keyed by program (`emit::parts` and `emit::quad_gone_own`, through `emit::rules_for`).
+    const KEYED_BY_PROGRAM: &[&str] = &[
+        "LARP_ALIKE_READS", "LARP_BOX_DWORDS", "LARP_CAR_EXITS", "LARP_KILL_SPLITS", "LARP_LIGHT_WALK", "LARP_LIGHT_WALKS", "LARP_LOOP_EXITS",
+        "LARP_QUAD_GONE",
+    ];
     /// Names that do not change a translation's output: test/host
     /// selection and diagnostics, and the build-time source digest.
     const NOT_TRANSLATION_OUTPUT: &[&str] = &[
-        "LARP_D3D12_DEBUG", "LARP_DXIL", "LARP_HOST_ADAPTER", "LARP_SHADER_SOURCES",
+        "LARP_D3D12_DEBUG", "LARP_DXIL", "LARP_HOST_ADAPTER", "LARP_OWN_HITS", "LARP_SHADER_CORPUS", "LARP_SHADER_SOURCES",
         "LARP_SHADER_SOURCE_FILES", "LARP_TEST_GBV", "LARP_WARP",
     ];
     fn larp_names(dir: &std::path::Path, out: &mut std::collections::BTreeSet<String>) {
@@ -230,6 +235,7 @@ mod switches_tests {
             assert!(
                 super::SWITCHES.contains(&name.as_str())
                     || RESOLVED_IN_HOST_VALUES.contains(&name.as_str())
+                    || KEYED_BY_PROGRAM.contains(&name.as_str())
                     || NOT_TRANSLATION_OUTPUT.contains(&name.as_str()),
                 "{name} is read by the translator but not in the shader-cache key"
             );

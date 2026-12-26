@@ -104,10 +104,11 @@ mod bitcode;
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{cascade_point, code_identity, code_key, rules_for, rules_for_code};
+pub use by_hash::{cascade_point, code_identity, code_key, rules_for, rules_for_code, set_title_light};
 pub mod sites;
 mod container;
 mod counted;
+mod lightwalk;
 pub mod half_check;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
@@ -116,6 +117,7 @@ mod lower;
 mod made;
 mod mesh_records;
 mod own_bits;
+pub mod parts;
 #[cfg(test)]
 mod path_tests;
 mod rect;
@@ -367,7 +369,7 @@ fn parse_structured_exits(value: &str) -> Vec<u64> {
 /// Whether the program being translated on this thread takes [`structured_exits`].
 pub(crate) fn structured_exits_here() -> bool {
     let programs = structured_exits_programs();
-    programs == [0] || programs.contains(&by_hash::current_hash())
+    programs == [0] || programs.contains(&by_hash::current_hash()) || parts::here() == Some(parts::Part::CarExits)
 }
 
 /// [`structured_exits`] for the shader cache's key: `None` when off.
@@ -386,6 +388,25 @@ thread_local! {
     pub(crate) static TEST_STRUCTURED_EXITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether the program being translated is a big pixel program that kills pixels itself and gets
+/// structured regions too (`bitcode::joins`, as [`structured_exits`]; `LARP_KILL_SPLITS=1`,
+/// [`parts`]). Their kills lie at different depths of their branches and share exits and tails,
+/// and AMD's compiler then keeps some 45 registers more all the way (gfx1010: 229 to 185, a
+/// fifth wave, in each of the eleven lit forward programs two scenes draw). Exact either way.
+/// Other pixel programs are left alone: those of people came out longer.
+pub(crate) fn kill_splits() -> bool {
+    parts::here() == Some(parts::Part::KillSplits)
+}
+
+/// In a dword of [`HostShader::half_views`]: the program reads the typed view there, of elements
+/// of three dwords, a dword at a time (`LARP_BOX_DWORDS`, [`parts`]): element `i` as the
+/// elements `3 * i` on of a view of single dwords, which the host shows it there.
+pub const BY_DWORDS: u32 = 1 << 31;
+
+/// The instructions from which a program is one of [`kill_splits`]': below, none came near a
+/// wave more by it.
+pub(crate) const KILL_SPLITS_FROM: usize = 7000;
+
 /// Whether a lane's condition is lowered without what its way there has settled
 /// (`lower`'s `boolean_there`): in pixel programs, unless `LARP_PATH_CONDITIONS=0`. Exact
 /// either way: the switch is for telling a fault of it from another, and for measuring it.
@@ -398,6 +419,20 @@ pub fn path_conditions(pixel: bool) -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     pixel && *ON.get_or_init(|| !std::env::var("LARP_PATH_CONDITIONS").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Whether a pixel stopped by the loop limit leaves the loop by the loop's own exit and goes on
+/// from there, as loops that end in a test do, in place of a discard (`lower`'s `loop_ends`), in
+/// the program being translated (`LARP_LOOP_EXITS=1`, [`parts`]). A program that kills nothing
+/// itself then has no discard, and AMD's compiler no killed lanes to keep.
+pub(crate) fn loop_exits() -> bool {
+    parts::here() == Some(parts::Part::LoopExits)
+}
+
+/// Whether first-lane reads of values alike in every lane are left out of the program being
+/// translated (`bitcode::lanes`; `LARP_ALIKE_READS=1`, or the programs of [`loop_exits`]).
+pub(crate) fn alike_reads_left_out() -> bool {
+    matches!(parts::here(), Some(parts::Part::AlikeReads | parts::Part::LoopExits))
 }
 
 #[cfg(test)]
@@ -498,6 +533,7 @@ pub struct HostShader {
     /// float one alike; an unsigned view carries them unchanged, and the
     /// host shows a 16-bit float or signed buffer view at these places as
     /// the unsigned format of the same layout.
+    /// A dword with [`BY_DWORDS`] in it is no place of halves.
     pub half_views: Vec<(u8, u32)>,
     /// The accesses lowered so, for the log.
     pub half_accesses: u32,
@@ -596,6 +632,55 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
 pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_quad_mask(|| translate(container))
 }
+
+/// [`translate`] of the title's program that lights the hits of its irradiance cache (`CS_IrradianceCache_Shade`), as the
+/// variant that lights any ray's hit: its bindings are the same, but the buffer of hit records (table entry 7 of root
+/// parameter 5) holds [`OWN_HIT_DWORDS`] dwords a ray, and neither the cache's grid nor its distances are read. Refused for
+/// every other program.
+pub fn translate_own_hits(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let c = Container::parse(container)?;
+    if !by_hash::takes_own_hits(&translated_program(&c)?.code) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "hits of our own for a program that is not the irradiance cache's" });
+    }
+    by_hash::with_own_hits(|| translate(container))
+}
+
+/// Whether what the host binds for `title` holds everything `own`, a variant of the same program, takes; `ours`: the table entries
+/// (root parameter, entry) the host names views of its own at when it runs the variant. What the variant no longer reads may be
+/// left out. Otherwise what differs.
+pub fn binds_within(own: &HostShader, title: &HostShader, ours: &[(u8, u32)]) -> Result<(), String> {
+    fn more<T: PartialEq + std::fmt::Debug>(what: &str, own: &[T], title: &[T]) -> Option<String> {
+        let more: Vec<_> = own.iter().filter(|v| !title.contains(v)).collect();
+        (!more.is_empty()).then(|| format!("{what} only the variant has: {more:?} (the title's: {title:?})"))
+    }
+    // (An entry of ours is a view's slot, which every handle takes.)
+    let others = |views: &[(u8, u32)], dwords: u32| -> Vec<(u8, u32)> { views.iter().copied().filter(|&(slot, at)| !ours.contains(&(slot, (at & !BY_DWORDS) / dwords))).collect() };
+    let halves = [own, title].map(|h| others(&h.half_views, 8));
+    let slots = [own, title].map(|h| others(&h.slot_views, 1));
+    let samplers = (own.samplers != title.samplers).then(|| format!("samplers: {} and the title's {}", own.samplers.len(), title.samplers.len()));
+    let found: Vec<String> = [
+        more("user data", &own.user_data, &title.user_data),
+        more("root constant views", &own.root_cbvs, &title.root_cbvs),
+        more("root buffers", &own.root_srvs, &title.root_srvs),
+        more("written root buffers", &own.root_uavs, &title.root_uavs),
+        more("views by a root constant", &own.root_indexed_views, &title.root_indexed_views),
+        more("views of halves", &halves[0], &halves[1]),
+        more("views taken as slots", &slots[0], &slots[1]),
+        samplers,
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if found.is_empty() { Ok(()) } else { Err(found.join("; ")) }
+}
+
+/// A ray's record for [`translate_own_hits`], as a typed buffer of 32-bit words: the ray's start (3 floats, in the title's axes from the camera),
+/// its way (3, of unit length), how far its hit is (10,000: none), the hit's first four bytes as the title packs them (bits 3 to
+/// 5 what goes through in sevenths, 6 to 10 and 11 to 15 the normal's octahedral y and x, 16 to 30 red, green and blue in five
+/// bits each, 31 set: a surface), its other two (the room's low six bits; its others from bit 8 on), one word not read, how far the light
+/// goes in all, from the hit over the ray's start to the eye (a lamp's light grows no more nearer to a hit than this tells),
+/// and the root of the share the cache's own light has at the hit.
+pub const OWN_HIT_DWORDS: u32 = 12;
 
 /// Runs `f` with mesh programs emitted as [`translate_mesh_records`] has them (for callers of
 /// [`emit`] that check the corpus as a host without mesh shaders would run it).
@@ -752,6 +837,49 @@ pub fn set_learned_no_live_quads(mut programs: Vec<u64>) {
     let _ = LEARNED_NO_LIVE_QUADS.set(programs);
 }
 
+/// Whether the pixel program `hash` is made with its killed lanes leaving at the kill, by the
+/// list or by what was learned.
+fn leaves_at_kills(hash: u64) -> bool {
+    no_live_quads().takes(lower::host_is_amd(), hash)
+        || (*no_live_quads() == NoLiveQuads::ByHost && lower::host_is_amd() && learned(hash))
+}
+
+/// Whether the host's D3D12 is vkd3d-proton ([`set_host_vkd3d_proton`]).
+static HOST_VKD3D_PROTON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says whether the host's D3D12 is vkd3d-proton, when the host device is made.
+pub fn set_host_vkd3d_proton(on: bool) {
+    HOST_VKD3D_PROTON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What `LARP_QUAD_GONE=own` does on this host: nothing where it is not asked for, else whether it
+/// acts. Not on AMD's own Windows driver: it keeps helper lanes past the kills of the programs
+/// that lost the card there, and that driver reads 0 for a lane that left, which does no harm.
+pub fn quad_gone_acts() -> Option<bool> {
+    lower::quad_gone::asked().then(|| HOST_VKD3D_PROTON.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Whether the program `hash` is one whose quad reads take no value from a lane that left at a
+/// kill (`LARP_QUAD_GONE=own`; off by default). Part of the key of such a program alone
+/// ([`rules_for`]).
+fn quad_gone_own(hash: u64) -> bool {
+    quad_gone_acts() == Some(true) && quad_gone_takes(no_live_quads(), lower::host_is_amd(), hash)
+}
+
+/// The programs `LARP_QUAD_GONE` is for: those of [`DEFAULT_NO_LIVE_QUADS`], which make averages
+/// and spreads of their quad reads, while the list is the host's default. No others that
+/// leave at a kill (learned, or named by `LARP_NO_LIVE_QUADS`): where a normal is made of quad
+/// reads, two equal values make it zero, and its length a NaN.
+fn quad_gone_takes(asked: &NoLiveQuads, host_amd: bool, hash: u64) -> bool {
+    *asked == NoLiveQuads::ByHost && asked.takes(host_amd, hash)
+}
+
+/// [`translate_leaving_at_kills`] with `LARP_QUAD_GONE=own`, whatever the switch says: for tools
+/// and tests.
+pub fn translate_leaving_with_own(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::quad_gone::with(true, || translate_leaving_at_kills(container))
+}
+
 fn learned(hash: u64) -> bool {
     LEARNED_NO_LIVE_QUADS.get().is_some_and(|l| l.binary_search(&hash).is_ok())
 }
@@ -874,10 +1002,10 @@ fn translate_built(c: &Container, native: &NativeProgram, p: &ir::Program) -> Re
         return structure::without_live_quads(|| translate_structured(c, native, p));
     }
     let h = by_hash::hash(c);
-    let takes = no_live_quads().takes(lower::host_is_amd(), h)
-        || (*no_live_quads() == NoLiveQuads::ByHost && lower::host_is_amd() && learned(h));
-    if takes && !structure::live_quad_sources(p).is_empty() {
-        return structure::without_live_quads(|| translate_structured(c, native, p));
+    if leaves_at_kills(h) && !structure::live_quad_sources(p).is_empty() {
+        return lower::quad_gone::with(quad_gone_own(h), || {
+            structure::without_live_quads(|| translate_structured(c, native, p))
+        });
     }
     match translate_structured(c, native, p) {
         Err(e) if !structure::live_quad_sources(p).is_empty() => {
@@ -1668,7 +1796,21 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
 
 #[cfg(test)]
 mod no_live_quads_tests {
-    use super::{DEFAULT_NO_LIVE_QUADS, NoLiveQuads, parse_no_live_quads};
+    use super::{DEFAULT_NO_LIVE_QUADS, NoLiveQuads, parse_no_live_quads, quad_gone_takes};
+
+    /// `LARP_QUAD_GONE` is for the listed programs alone, and off unless asked for.
+    #[test]
+    fn the_own_value_is_for_the_listed_programs_alone() {
+        for h in DEFAULT_NO_LIVE_QUADS {
+            assert!(quad_gone_takes(&NoLiveQuads::ByHost, true, h));
+            assert!(!quad_gone_takes(&NoLiveQuads::ByHost, false, h));
+            for other in [NoLiveQuads::All, NoLiveQuads::None, NoLiveQuads::Named(vec![h])] {
+                assert!(!quad_gone_takes(&other, true, h));
+            }
+            assert!(!quad_gone_takes(&NoLiveQuads::ByHost, true, h ^ 1));
+            assert!(!super::quad_gone_own(h));
+        }
+    }
 
     const A: u64 = 0xc10e_7d95_d826_6d2a;
     const B: u64 = 0x43fc_2af1_f709_20f1;

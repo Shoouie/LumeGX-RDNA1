@@ -980,7 +980,10 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
-        let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        let mut passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        if passes != 0 && super::alike_reads_left_out() {
+            passes |= super::bitcode::opt::ALIKE;
+        }
         // Joins a branch's region shares with code outside it get their own copies
         // (`bitcode::joins`), on the cleaned module, which is cleaned again after.
         if super::structured_exits_here() {
@@ -988,6 +991,13 @@ impl Shader {
                 self.m.optimise(passes);
             }
             self.m.split_joins();
+        } else if self.pixel && passes != 0 && super::kill_splits() {
+            // The big programs with a kill of their own: a wave more on the card.
+            self.m.optimise(passes);
+            if self.m.kills_in(super::KILL_SPLITS_FROM) {
+                let budget = self.m.live_insts() / 20;
+                self.m.split_joins_within(budget);
+            }
         }
         if passes != 0 {
             self.m.optimise(passes);

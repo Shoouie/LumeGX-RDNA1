@@ -137,6 +137,7 @@ mod fgdrain;
 mod fgpace;
 mod fgplace;
 mod fgrate;
+pub mod fgscope;
 mod fgshots;
 mod hairtables;
 #[cfg(test)]

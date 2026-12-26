@@ -331,6 +331,8 @@ pub fn run(
     // The field of view (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::fov::install(&hash, image.base()) };
+    // SAFETY: the mapped title image.
+    unsafe { larp_gpu::fgscope::install(&hash, image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

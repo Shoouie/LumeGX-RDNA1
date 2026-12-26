@@ -1574,6 +1574,8 @@ struct Presenting {
     failures: u32,
     /// Where the next picture falls, at a rate ([`crate::fgrate`]).
     steps: Steps,
+    /// MVFG makes no pictures in a view through a scope.
+    scope: crate::fgscope::Hold,
     /// The player's car's marks for FSR frame generation ([`crate::fgcar`]).
     car: Option<crate::fgcar::mask::Mask>,
     /// How the pictures given to [`Presenting::show`] now are sent.
@@ -1779,6 +1781,7 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             steps: Steps::new(),
+            scope: Default::default(),
             car: None,
             how: How::Clock,
         })
@@ -2695,6 +2698,9 @@ pub(crate) fn present(
         return aside(p, &STEPPED_ASIDE);
     }
     let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
+    if generator == Generator::Mvfg && p.scope.frame(inputs.fov) {
+        return aside(p, &STEPPED_ASIDE);
+    }
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {

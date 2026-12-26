@@ -471,11 +471,11 @@ static SCRATCH: Mutex<Option<(u64, ID3D12Resource)>> = Mutex::new(None);
 /// The list of the tiles, remade likewise.
 static TILES: Mutex<Option<(u64, ID3D12Resource)>> = Mutex::new(None);
 
-/// The buffer kept in `place`, made anew where it holds fewer than `bytes`.
-fn grown(device: &ID3D12Device, place: &Mutex<Option<(u64, ID3D12Resource)>>, bytes: u64) -> Option<ID3D12Resource> {
+/// The buffer kept in `place` for `what`, made anew where it holds fewer than `bytes`.
+fn grown(device: &ID3D12Device, what: &str, place: &Mutex<Option<(u64, ID3D12Resource)>>, bytes: u64) -> Option<ID3D12Resource> {
     let mut s = place.lock().unwrap_or_else(|e| e.into_inner());
     if s.as_ref().is_none_or(|(len, _)| *len < bytes) {
-        *s = Some((bytes, buffer(device, bytes).ok()?));
+        *s = Some((bytes, buffer_for(device, what, bytes).ok()?));
     }
     s.as_ref().map(|(_, b)| b.clone())
 }
@@ -516,8 +516,8 @@ pub(crate) fn dispatched(list: &HostList, views: &Views) -> bool {
     }
     let (width, height) = (a.Width as u32, a.Height);
     let bytes = u64::from(width) * u64::from(height) * 8;
-    let Some(scratch) = grown(&host.device, &SCRATCH, bytes) else { return false };
-    let Some(tiles) = grown(&host.device, &TILES, list_bytes(width, height)) else { return false };
+    let Some(scratch) = grown(&host.device, "history fill, pixels", &SCRATCH, bytes) else { return false };
+    let Some(tiles) = grown(&host.device, "history fill, tiles", &TILES, list_bytes(width, height)) else { return false };
     // The scene's depth the trace of this frame read, for its stencil plane: the rooms the far reach leaves out.
     let rooms = far()
         .then(|| {
@@ -555,7 +555,7 @@ pub(crate) fn dispatched(list: &HostList, views: &Views) -> bool {
             list.keep(halves);
         }
         bind(l, pass, table, &views);
-        rounds(l, &list7, fill, (width, height), if far() { 1 + u32::from(rooms.is_some()) } else { 0 }, cars.as_ref().map_or(0, |c| c.1), (!traced::whole()).then_some(&tiles));
+        rounds(l, &list7, fill, (width, height), if far() { 1 + u32::from(rooms.is_some()) } else { 0 }, cars.as_ref().map_or(0, |c| c.1), Some(&tiles));
     }
     barrier(&list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING);
     list.keep(&light.texture);
@@ -579,6 +579,7 @@ mod tests {
     /// On the software adapter: no card needed.
     #[test]
     fn the_fill_is_made_ahead_of_its_first_dispatch() {
+        let _one = crate::softdevice::one();
         use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_12_0, Dxgi::*};
         // SAFETY: plain calls of the system's own D3D12, on its software adapter.
         let device = unsafe {

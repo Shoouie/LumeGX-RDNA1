@@ -31,7 +31,6 @@ use crate::host::HostList;
 use crate::pipeline::host::HostPipeline;
 use crate::resource::HostTexture;
 
-mod whole;
 
 /// A view a dispatch binds: the stage, the table's slot, the entry and the view (`crate::draw`).
 type Bound = (&'static str, u8, u32, View);
@@ -485,17 +484,25 @@ unsafe fn record_means(l: &ID3D12GraphicsCommandList, list7: &ID3D12GraphicsComm
         // SAFETY: an open list; a group pointing at a live barrier of a live buffer.
         unsafe { list7.Barrier(&[group]) };
     };
-    if pass.old {
-        // SAFETY: as the function's.
-        unsafe { record_old_means(l, list7, pass, width, height, zone) };
-        return;
-    }
     // SAFETY: as the function's.
     unsafe {
         let constants = [most_times().to_bits(), width, height];
         l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
         l.SetComputeRootUnorderedAccessView(2, pass.level.GetGPUVirtualAddress());
         // The title's pass wrote the scene's colour as unordered access, and a hold may still read the level.
+        if pass.by_cells {
+            zone("layer: light grid, cells");
+            list7.Barrier(&[barrier_group(&written)]);
+            l.SetPipelineState(&pass.cells);
+            l.Dispatch(CELLS_WIDE.div_ceil(8), CELLS_HIGH.div_ceil(8), 1);
+            zone("layer: light grid, spread and the surfaces' mean");
+            between();
+            l.SetPipelineState(&pass.spread);
+            l.Dispatch(CELLS_WIDE.div_ceil(8), CELLS_HIGH.div_ceil(8), 1);
+            l.SetPipelineState(&pass.average);
+            l.Dispatch(1, 1, 1);
+            return;
+        }
         zone("layer: surfaces' mean light");
         list7.Barrier(&[barrier_group(&written)]);
         l.SetPipelineState(&pass.average);
@@ -510,42 +517,6 @@ unsafe fn record_means(l: &ID3D12GraphicsCommandList, list7: &ID3D12GraphicsComm
             l.SetPipelineState(&pass.spread);
             l.Dispatch(CELLS_WIDE.div_ceil(8), CELLS_HIGH.div_ceil(8), 1);
         }
-    }
-}
-
-/// The same as they were ([`whole`]), with their waits.
-///
-/// # Safety
-/// As [`record_means`]'s.
-unsafe fn record_old_means(l: &ID3D12GraphicsCommandList, list7: &ID3D12GraphicsCommandList7, pass: &Pass, width: u32, height: u32, zone: impl Fn(&'static str)) {
-    let wait = |before, after| {
-        let b = D3D12_GLOBAL_BARRIER {
-            SyncBefore: before,
-            SyncAfter: after,
-            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS | D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
-        };
-        // SAFETY: an open list; a group pointing at a live barrier.
-        unsafe { list7.Barrier(&[barrier_group(&b)]) };
-    };
-    // SAFETY: as the function's.
-    unsafe {
-        zone("layer: surfaces' mean light");
-        wait(D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
-        let constants = [0, width, height, 0, 0, u32::from(local_on()), 0, most_times().to_bits()];
-        l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
-        l.SetComputeRootUnorderedAccessView(2, pass.level.GetGPUVirtualAddress());
-        l.SetPipelineState(&pass.average);
-        l.Dispatch(1, 1, 1);
-        if local_on() {
-            for (pipe, name) in [(&pass.cells, "layer: light grid, cells"), (&pass.spread, "layer: light grid, spread")] {
-                zone(name);
-                wait(D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
-                l.SetPipelineState(pipe);
-                l.Dispatch(CELLS_WIDE.div_ceil(8), CELLS_HIGH.div_ceil(8), 1);
-            }
-        }
-        wait(D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING);
     }
 }
 
@@ -578,15 +549,19 @@ fn barrier_group(g: &D3D12_GLOBAL_BARRIER) -> D3D12_BARRIER_GROUP {
     }
 }
 
-/// The exits' buffer as raw dwords, read ([`scale_reflections`], [`hold_pass`]).
-const EXITS_READ: D3D12_SHADER_RESOURCE_VIEW_DESC = D3D12_SHADER_RESOURCE_VIEW_DESC {
-    Format: DXGI_FORMAT_R32_TYPELESS,
-    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-        Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 1920 * 1088, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
-    },
-};
+/// The view of the exits' buffer as raw dwords, read ([`scale_reflections`], [`hold_pass`]): all of `exits`, or a null one.
+pub(crate) fn exits_read(exits: Option<&ID3D12Resource>) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    // SAFETY: a plain query of a live buffer.
+    let words = exits.map_or(1920 * 1088, |e| (unsafe { e.GetDesc() }.Width / 4) as u32);
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: words, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+        },
+    }
+}
 
 /// The reflections' colour times `scale`: 0 behind the spatial filter (cleared
 /// for the next frame), the misses' scale behind `CS_RayMiss` (the same
@@ -612,7 +587,7 @@ fn scale_reflections(list: &HostList, state: &mut crate::draw::State, target: &s
     // This frame's exits, where the misses' reflection is scaled: whole where the mirror ray leaves the room.
     let exits = (scale > 0.0).then(crate::screenprobes::exits).flatten();
     let flags = u32::from(scale > 0.0 && finite_only()) | (u32::from(exits.is_some()) << 1);
-    let constants = [scale.to_bits(), width, height, flags, exits.map_or(0, |(_, across, down)| across | down << 16)];
+    let constants = [scale.to_bits(), width, height, flags, exits.as_ref().map_or(0, |(_, across, down)| across | down << 16)];
     let slot = next_slot();
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let write = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -630,7 +605,8 @@ fn scale_reflections(list: &HostList, state: &mut crate::draw::State, target: &s
     // live for the process.
     unsafe {
         // The exits' view, or a null one of its kind.
-        host.device.CreateShaderResourceView(exits.map(|e| e.0), Some(&EXITS_READ), cpu(0));
+        let buffer = exits.as_ref().map(|e| &e.0);
+        host.device.CreateShaderResourceView(buffer, Some(&exits_read(buffer)), cpu(0));
         host.device.CreateUnorderedAccessView(&target.texture, None::<&ID3D12Resource>, Some(&write), cpu(1));
         list7.Barrier(&[barrier_group(&into)]);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
@@ -642,7 +618,7 @@ fn scale_reflections(list: &HostList, state: &mut crate::draw::State, target: &s
         list7.Barrier(&[barrier_group(&out)]);
     }
     list.keep(&target.texture);
-    if let Some((exits, _, _)) = exits {
+    if let Some((exits, _, _)) = &exits {
         list.keep(exits);
     }
     state.after_foreign(list);
@@ -664,7 +640,7 @@ fn hold_pass(list: &HostList, state: &mut crate::draw::State, target: &std::sync
     let (width, height, depth) = (d.Width as u32, d.Height, if volume { u32::from(d.DepthOrArraySize) } else { 1 });
     let exits = (spare_exits && !volume).then(crate::screenprobes::exits).flatten();
     let flags = u32::from(finite_only()) | if local_on() { 2 } else { 0 } | (u32::from(exits.is_some()) << 2);
-    let constants = [factor.to_bits(), width, height, depth, flags, exits.map_or(0, |(_, across, down)| across | down << 16)];
+    let constants = [factor.to_bits(), width, height, depth, flags, exits.as_ref().map_or(0, |(_, across, down)| across | down << 16)];
     let slot = next_slot();
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let write = if volume {
@@ -691,7 +667,8 @@ fn hold_pass(list: &HostList, state: &mut crate::draw::State, target: &std::sync
     // and our level buffer; our heap, root signature and pipelines, live for
     // the process.
     unsafe {
-        host.device.CreateShaderResourceView(exits.map(|e| e.0), Some(&EXITS_READ), cpu(0));
+        let buffer = exits.as_ref().map(|e| &e.0);
+        host.device.CreateShaderResourceView(buffer, Some(&exits_read(buffer)), cpu(0));
         host.device.CreateUnorderedAccessView(&target.texture, None::<&ID3D12Resource>, Some(&write), cpu(1));
         list7.Barrier(&[barrier_group(&into)]);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
@@ -705,7 +682,7 @@ fn hold_pass(list: &HostList, state: &mut crate::draw::State, target: &std::sync
     }
     list.keep(&target.texture);
     list.keep(&pass.level);
-    if let Some((exits, _, _)) = exits {
+    if let Some((exits, _, _)) = &exits {
         list.keep(exits);
     }
     state.after_foreign(list);
@@ -775,6 +752,12 @@ void main(uint3 id : SV_DispatchThreadID)
     float most = most_times * asfloat(level.Load(8));
     if (!(most > 0.0 && most < 65504.0)) most = 65504.0;
     float4 sum = 0.0;
+#if defined(MEANS)
+    // The mean comes from these cells, behind them ([`MEAN`]): the limit is by that of the frame before, which
+    // the spread reads at byte 12 while the new one is written.
+    if (all(id.xy == 0)) level.Store(12, level.Load(8));
+    float whole = 0.0;
+#endif
     for (uint k = 0; k < 16; k++) {
         uint2 at = uint2((float2(id.xy) + (float2(k & 3, k >> 2) + 0.5) / 4.0) * size);
         at = min(at, uint2(width - 1, height - 1));
@@ -786,7 +769,14 @@ void main(uint3 id : SV_DispatchThreadID)
         // (and the further past it, the less of its colour: a red and a blue tube under a
         // cell's texels in turn tinted the wall red and blue in turn)
         sum += float4(l > most ? lerp(c * (most / l), most.xxx, 1.0 - most / l) : c, 1.0);
+#if defined(MEANS)
+        whole += l;
+#endif
     }
+#if defined(MEANS)
+    // The cell's light with no limit, in the word its spread light leaves.
+    level.Store(SPREAD_AT + (id.y * CELLS_WIDE + id.x) * CELL_BYTES + 12, asuint(whole));
+#endif
     level.Store4(CELLS_AT + (id.y * CELLS_WIDE + id.x) * CELL_BYTES, asuint(sum.a > 0.0 ? float4(sum.rgb / sum.a, sum.a / 16.0) : 0.0));
 }
 ";
@@ -813,7 +803,11 @@ void main(uint3 id : SV_DispatchThreadID)
             weight += w;
         }
     }
+#if defined(MEANS)
+    float mean = asfloat(level.Load(12));
+#else
     float mean = asfloat(level.Load(8));
+#endif
     if (!(mean >= 0.0 && mean < 65504.0)) mean = 0.0;
     float3 around = weight > 0.001 ? sum / weight : mean.xxx;
     level.Store3(SPREAD_AT + (id.y * CELLS_WIDE + id.x) * CELL_BYTES, asuint(around));
@@ -862,6 +856,36 @@ void main(uint3 t : SV_GroupThreadID)
         // lamp or a sunlit window turning into view lifted every level at once
         // and dropped it as it left.
         float was = asfloat(level.Load(8));
+        level.Store(8, asuint(was > 0.0 && was < 65504.0 ? lerp(was, now, ADAPT) : now));
+    }
+}
+";
+
+/// The same mean from the texels the cells read anyway (16 a cell, 36,864 in all), in place of [`AVERAGE`]
+/// (`LARP_LIGHT_MEANS`): their light with no limit and how many counted, summed up. It runs beside [`SPREAD`], as neither
+/// touches a word the other writes. [`AVERAGE`] is one group whose threads look at 127 texels one after the other, alone
+/// between two waits.
+const MEAN: &str = r"
+#define ADAPT 0.06
+RWByteAddressBuffer level : register(u1);
+groupshared float2 sums[256];
+[numthreads(256, 1, 1)]
+void main(uint i : SV_GroupIndex)
+{
+    float2 s = 0.0;
+    [unroll] for (uint k = 0; k < CELLS_WIDE * CELLS_HIGH / 256; k++) {
+        uint c = (i + k * 256) * CELL_BYTES;
+        s += float2(asfloat(level.Load(SPREAD_AT + c + 12)), 16.0 * asfloat(level.Load(CELLS_AT + c + 12)));
+    }
+    sums[i] = s;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint b = 128; b > 0; b >>= 1) {
+        if (i < b) sums[i] += sums[i + b];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (i == 0) {
+        float now = sums[0].y > 0.0 ? sums[0].x / sums[0].y : 0.0;
+        float was = asfloat(level.Load(12));
         level.Store(8, asuint(was > 0.0 && was < 65504.0 ? lerp(was, now, ADAPT) : now));
     }
 }
@@ -960,8 +984,8 @@ struct Pass {
     gpu: u64,
     step: u32,
     root: ID3D12RootSignature,
-    /// The means and the grid are the old ones ([`whole`]).
-    old: bool,
+    /// The mean is taken from the grid's cells ([`MEAN`], in `average`'s place).
+    by_cells: bool,
     /// The surfaces' mean light and the light grid ([`AVERAGE`], [`CELLS`], [`SPREAD`]).
     level: ID3D12Resource,
     average: ID3D12PipelineState,
@@ -985,27 +1009,46 @@ pub(crate) fn warm(device: &ID3D12Device) -> bool {
 /// The root constants a pass may set.
 const CONSTANTS: u32 = 8;
 
-/// The programs' texts, in the order [`Pass::new`] takes them; `old`: with the means as they were ([`whole`]).
-fn texts(old: bool) -> [String; 6] {
-    let (grid, average, cells, spread) = if old { (whole::GRID, whole::AVERAGE, whole::CELLS, whole::SPREAD) } else { (GRID, AVERAGE, CELLS, SPREAD) };
+/// What holds where `LARP_LIGHT_MEANS` is not set.
+const MEANS_DEFAULT: bool = true;
+
+/// Whether the surfaces' mean light is taken from the light grid's cells ([`MEAN`]): `LARP_LIGHT_MEANS` (on; `0`: a pass of
+/// its own), where that grid is made.
+pub(crate) fn mean_by_cells() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = larp_core::switch::on_or("LARP_LIGHT_MEANS", MEANS_DEFAULT);
+        let on = asked && local_on();
+        if on {
+            tracing::info!("light holds: the surfaces' mean light is taken from the light grid's cells, not in a pass of its own (LARP_LIGHT_MEANS=1)");
+        } else if asked && larp_core::switch::is_set("LARP_LIGHT_MEANS") {
+            tracing::warn!("light holds: LARP_LIGHT_MEANS=1 has no effect with LARP_AMBIENT_LOCAL=0");
+        }
+        on
+    })
+}
+
+/// The programs' texts, in the order [`Pass::new`] takes them; `by_cells`: with the mean from the cells ([`MEAN`]).
+fn texts(by_cells: bool) -> [String; 6] {
+    let means = if by_cells { "#define MEANS 1\n" } else { "" };
     [
-        average.to_owned(),
-        format!("{grid}{cells}"),
-        format!("{grid}{spread}"),
+        if by_cells { format!("{GRID}{MEAN}") } else { AVERAGE.to_owned() },
+        format!("{means}{GRID}{CELLS}"),
+        format!("{means}{GRID}{SPREAD}"),
         CLEAR.to_owned(),
-        format!("{grid}{LOCAL}{HOLD}"),
-        format!("#define VOLUME 1\n{grid}{LOCAL}{HOLD}"),
+        format!("{GRID}{LOCAL}{HOLD}"),
+        format!("#define VOLUME 1\n{GRID}{LOCAL}{HOLD}"),
     ]
 }
 
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| Pass::new(device, crate::screenprobes::whole()).map_err(|e| give_up(format!("its heap, root signature or pipeline ({e})"))).ok())
+    PASS.get_or_init(|| Pass::new(device).map_err(|e| give_up(format!("its heap, root signature or pipeline ({e})"))).ok())
         .as_ref()
 }
 
 impl Pass {
-    fn new(device: &ID3D12Device, old: bool) -> windows::core::Result<Pass> {
+    fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
         use windows::core::s;
         if !usable(device) {
             return Err(windows::core::Error::new(
@@ -1050,7 +1093,8 @@ impl Pass {
             pStaticSamplers: std::ptr::null(),
             Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
         };
-        let texts = texts(old);
+        let by_cells = mean_by_cells();
+        let texts = texts(by_cells);
         let jobs: Vec<_> = texts.iter().map(|t| (t.as_str(), s!("main"))).collect();
         let codes = crate::ours::many(&jobs, s!("cs_5_1"))?;
         // SAFETY: the descriptions point at live parameters, ranges and code;
@@ -1079,7 +1123,7 @@ impl Pass {
                 D3D12_HEAP_FLAG_NONE,
                 &D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                    Width: if old { whole::LEVEL_BYTES } else { LEVEL_BYTES },
+                    Width: LEVEL_BYTES,
                     Height: 1,
                     DepthOrArraySize: 1,
                     MipLevels: 1,
@@ -1093,6 +1137,7 @@ impl Pass {
                 &mut level,
             )?;
             let level = level.ok_or_else(windows::core::Error::empty)?;
+            crate::bufferbook::made(&level, || "ambient fill: the means".to_owned());
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
                 NumDescriptors: VIEWS,
@@ -1105,7 +1150,7 @@ impl Pass {
                 step: device.GetDescriptorHandleIncrementSize(kind),
                 views,
                 root,
-                old,
+                by_cells,
                 level,
                 average,
                 cells,
@@ -1200,8 +1245,6 @@ mod tests {
         assert_eq!(super::SPREAD_AT, 256 + 64 * 36 * 16);
         assert!(super::GRID.contains("#define SPREAD_AT (256 + 64 * 36 * 16)"));
         assert_eq!(super::LEVEL_BYTES, u64::from(super::SPREAD_AT) + 64 * 36 * 16);
-        assert!(super::whole::GRID.contains("#define SPREAD_AT (256 + 64 * 36 * 48)"));
-        assert_eq!(super::whole::LEVEL_BYTES, 256 + 2 * 64 * 36 * 48);
     }
 }
 

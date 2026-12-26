@@ -117,8 +117,9 @@ to 26 MB of graphics memory.
   before the wall, every way ended in it, a dark patch of the cell's shape.) Past 14 m a probe takes the mean.
   Every frame a pixel of each 16 x 16 on screen puts last frame's colour of its surface into that surface's place: a
   cell of the occupancy grid (0.5 m) and the side it faces, so the two sides of a wall are apart. A place keeps its light
-  while it is off screen, for two minutes. The player's figure, people and vehicles are not kept, and a small bright
-  thing (a lamp's bulb, a sign) counts for little of its cell. Outside, what glows counts for no more than a lit surface,
+  while it is off screen, for two minutes. The player's figure, people and vehicles are not kept, and a small
+  thing that glows (a lamp's bulb, head or tube) counts as the surface about it, a wide one with its light
+  (`LARP_PROBE_GLOW_HELD=0` leaves that out). In simple light what glows outside counts for no more than a lit surface,
   whatever its size (`LARP_SIMPLE_SIGNS=0` leaves that out). A
   direction whose end no camera has seen takes half of what lies beyond one of the room's openings where it goes through
   one (so a window behind the camera since the start lights the room), else the mean of the place's others and of the probes; one that is open takes the sky outside, and what lies beyond the window
@@ -134,6 +135,39 @@ the store takes the probes' light on screen inside a room, keeps it off screen, 
 phone's screen) their W every frame as above. The store's answer to rays that reach nothing on screen belongs to the
 trace and is not used: simple lighting has no rays. The light it keeps by place is a buffer of its own (13.7 MB), made only
 with it.
+
+## Our own rays in rooms (`LARP_LIGHT_RAYS`, on; `0` leaves them out)
+
+The set's rays see only what is on screen. Those of a room that reach nothing there are followed through
+the game's walls, floors and furniture within 24 m of the camera, also behind it. The light of a room then hangs less on
+where the camera looks, and flickers less by night. What they meet is lit by the game's own program, with its lamps, its sun and its
+sky. By night the same is done for the street within 16 m of the camera.
+
+**Which cards**
+
+| Card | by default (`LARP_SWRT=auto`) | `LARP_SWRT=1` |
+|---|---|---|
+| Ray tracing in use | off, nothing changes | the same |
+| 8 GB and more, waves of 32 lanes (RX 5000 and later) | on, about 140 MB of video memory, 64 of them for the game's surroundings | the same |
+| Less than 7,000 MB | off | on if there is room for the 64 MB, which such cards seldom have |
+| No waves of 32 lanes (RX 400, RX 500, Vega) | off | off |
+
+**Good to know**
+- It was tested on two AMD cards only (RX 5700 XT, Radeon AI PRO R9700). Where a graphics driver refuses one of the programs that
+  light what the rays meet, the rays are left out for the run, rooms are lit as without them, and the log says why.
+- It needs normal lighting; under Simple lighting (F10) it does nothing. `LARP_LIGHT_RAYS=0` leaves it out altogether.
+- The rays start once all that stands within 4 m of the camera has been read in; until then rooms are lit as without them.
+- People, animals and vehicles stop no ray. Window panes let the rays through, curtains and bedding stop them, and by day light up
+  with the sun behind them. Leaves may stop too many.
+- `LARP_RT_BOOKS` (on) has no effect beside it: the rays need what that switch leaves out. `LARP_RT_BOOKS_NEAR=1` (to try) leaves out
+  only what is too far for them.
+- The 64 MB are taken when a picture first asks for the rays, and only where at least 256 MB of the card's budget stay free
+  beside them. A full card is asked again each second, after thirty refusals every ten seconds; until it has room the
+  light is as without the rays, and the log says why.
+- If the memory or the programs cannot be had, the log says `software rays: left out from here on` and why, and the game goes
+  on with the light as without it.
+- A change of the switch needs a restart. The other `LARP_SWRT_` switches in `environment-variables.md` are for comparing and
+  measuring.
 
 ## The light score (`LARP_LIGHT_SCORE=1`, off)
 

@@ -53,7 +53,7 @@ void simple_probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi
 {
     // No return before the group's barriers.
     uint p = probe_of(gid);
-    uint3 w = p < probes ? records.Load3(p * 12) : uint3(0, asuint(-1.0), 0);
+    uint3 w = p < probes ? records.Load3(min(p, probes - 1) * 12) : uint3(0, asuint(-1.0), 0);
     float z = asfloat(w.y);
     bool active = z >= 0;
     float2 size = render_size();

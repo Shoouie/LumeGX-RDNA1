@@ -77,6 +77,17 @@ bool mend_on() { return (hygiene & (1u << 29)) != 0; }
 #else
 bool mend_on() { return true; }
 #endif
+#ifdef GLOW_HELD
+// How far about a pixel the light is looked at (metres), and from what share of its own light a point there counts as like it.
+static const float GLOW_ABOUT = 0.4;
+static const float GLOW_ALIKE = 0.25;
+// The same by day for what is as bright as the sun may make a surface (these shares of the sky's level: from the first two on,
+// up to the last two): a patch of sun in a room is cut into strips by the window's bars and the legs of a table.
+static const float GLOW_ABOUT_SUN = 0.12;
+static const float4 GLOW_SUN = float4(0.05, 0.1, 8, 12);
+// By day: from the first level of the sky on in part, from the second in full (sunset 600, noon 7000).
+static const float2 GLOW_SUN_UP = float2(600, 1500);
+#endif
 #ifdef SIMPLE_SIGNS
 // The most light a surface outside is kept with (the scene's units), and how much of the sky's level more. By night the
 // brightest hundredth of a street the lamps light has 0.7, only what stands right under a lamp has over 1, and a lit motel
@@ -127,6 +138,35 @@ void kept_find(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                 stands = stands && above >= 0 && occ.Load(above) == OCC_SOLID;
             }
             light = kept.rgb * k;
+#ifdef GLOW_HELD
+            // Kept is the light of half a metre of surface, and a lamp's head or tube fills little of that. Kept as if it filled
+            // it all, it lit a place in the air or not as one of its ways happened to meet it. So a pixel counts with its own
+            // light as far as what lies `about` metres from it on its surface is about as bright (whole from two fifths of it,
+            // not at all up to a quarter); else with the light of the rest there. (On the surface, not upright to the view: a patch of
+            // sun on a floor is as wide from across the room as from beside it.)
+            float bright = dot(light, LUMA);
+            [branch] if (bright > 0 && h.x >= 0) {
+                float3x3 inv = inverse3(r);
+                float level = asfloat(sky.Load(KEPT_CUBE + 12)), share_of = level > 0 ? bright / level : 0;
+                float sunlit = saturate(log2(max(level, 1e-9) / GLOW_SUN_UP.x) / log2(GLOW_SUN_UP.y / GLOW_SUN_UP.x)) * smoothstep(GLOW_SUN.x, GLOW_SUN.y, share_of) * (1 - smoothstep(GLOW_SUN.z, GLOW_SUN.w, share_of));
+                float about = lerp(GLOW_ABOUT, GLOW_ABOUT_SUN, sunlit);
+                float3 u = normalize(a.z < 0.9 ? float3(n.y, -n.x, 0) : float3(0, n.z, -n.y)), v = cross(n, u), dim = 0;
+                float seen = 0, alike = 0;
+                [unroll] for (uint t = 0; t < 8; t++) {
+                    float2 turn;
+                    sincos(0.7853982 * t, turn.x, turn.y);
+                    float3 q = project(inv, p + about * (turn.x * u + turn.y * v), size);
+                    int2 by = int2(round((q.xy - at) * 0.5)), to = h + by;
+                    if (!(q.z > 0.05) || all(by == 0) || any(to < 0) || any(to >= int2(history_w, history_h))) continue;
+                    float3 l = history[to].rgb;
+                    l = all(abs(l) < 1e20) ? max(l, 0) * k : 0;
+                    seen += 1;
+                    if (dot(l, LUMA) > GLOW_ALIKE * bright) alike += 1;
+                    else dim += l;
+                }
+                if (seen >= 2) light = lerp(dim / max(seen - alike, 1), light, alike >= seen ? 1 : smoothstep(0.25, 0.4, alike / seen));
+            }
+#endif
 #ifdef SIMPLE_SIGNS
             // Outside, what glows (a sign, a lamp's glass, a fire) counts for no more than a lit surface. (Without a level of
             // the sky nothing says whether it is day.)
@@ -282,7 +322,8 @@ void kept_means(uint gi : SV_GroupIndex)
 // The light in the air (behind the probes' words): two grids about the camera of 32 x 32 x 16 places, 0.5 m and
 // 1 m apart, each the centre of a cell of the occupancy grid. A place looks 64 ways round and keeps the light on a surface
 // facing each of the six directions (+x, -x, +y, -y, +z, -z: R9G9B9E5, the scene's units), then which place that is and when (as a
-// slot's) and a word not used. A surface takes its light from the places about it on its own side of the walls, so its light
+// slot's) and a word not used (with KEPT_REST what its sets of ways saw).
+// A surface takes its light from the places about it on its own side of the walls, so its light
 // has no edge where the grid's cells have one, and what stands close to a wall takes nothing from it.
 static const uint AIR_AT = KEPT_PROBES_AT + KEPT_PROBES * 8;
 static const int3 AIR_CELLS = int3(32, 32, 16);
@@ -302,6 +343,36 @@ uint air_tag(int3 k) {
     uint3 w = uint3(k.x >> 5, k.y >> 5, k.z >> 4) & 15;
     return w.x | w.y << 4 | w.z << 8;
 }
+#ifdef KEPT_REST
+// The air at rest: a place looks round in REST_SETS fixed ways by turns, turned by its cell of the world and always the same
+// there, not in new ones each time. Whether its light has changed is told by a set of ways against itself, the last time it
+// looked: two sets see different walls and lamps, and that is no change. The slot's last word holds for it the mean light each
+// set saw (1 to REST_LEVELS - 1, REST_STEPS to a factor of two; 0: not looked yet) and, above them, which way the set before
+// this one differed (0 not, 1 darker, 2 brighter): what is kept has noise of its own, so that it takes two sets in a row that
+// differ the same way.
+static const uint REST_SETS = 4;
+static const uint REST_LEVELS = 194;        // (3 x 194^4 is just under 2^32)
+static const uint REST_POWERS[5] = { 1, 194, 194 * 194, 194 * 194 * 194, 194u * 194 * 194 * 194 };
+static const float REST_STEPS = 9;
+// The share of a new look once every set has looked, and where the light has changed.
+static const float REST_SHARE = 0.2;
+static const float REST_QUICK = 0.8;
+// So many steps are no noise: a change at the first look.
+static const int REST_LARGE = 4;
+uint rest_hash(int3 c) {
+    uint h = (uint(c.x) * 73856093u) ^ (uint(c.y) * 19349663u) ^ (uint(c.z) * 83492791u);
+    h = h * 747796405u + 2891336453u;
+    h = ((h >> ((h >> 28) + 4)) ^ h) * 277803737u;
+    return (h >> 22) ^ h;
+}
+// `ray_offset`'s, by the world's cell and the set in place of the slot and the frame.
+float2 rest_offset(int3 c, uint set) {
+    uint h = rest_hash(c);
+    return frac(float2(h & 0xffffu, h >> 16) / 65536.0 + float(set) * float2(0.7548776662, 0.5698402910));
+}
+// A light's level: from a 130th of the scene's unit to 20,000 of them.
+uint rest_level(float light) { return uint(clamp(round(REST_STEPS * (log2(max(light, 1e-9)) + 7)) + 1, 1, REST_LEVELS - 1)); }
+#endif
 int3 air_low(float3 e, int s) { return int3(floor(e / (occ_cell * s))) - AIR_CELLS / 2; }
 
 // The light kept on the sides of cell `c` that face a ray along `d`, each by how squarely it does. w: 1, less
@@ -368,6 +439,14 @@ groupshared uint air_near;
 groupshared float4 air_ways[64];
 groupshared float3 air_dirs[64];
 groupshared float4 air_mean;
+#ifdef KEPT_OWN
+// A place that knows the ends of so many of its 64 ways takes nothing of the held mean.
+static const float KEPT_OWN_WAYS = 16;
+#endif
+#ifdef KEPT_REST
+groupshared float rest_share;   // what the new look counts (1: nothing held before)
+groupshared uint rest_word;     // the sets' light with it
+#endif
 
 // A group a place, a thread a way.
 [numthreads(64, 1, 1)]
@@ -394,7 +473,12 @@ void kept_air(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     }
     GroupMemoryBarrierWithGroupSync();
     wanted = wanted && air_near != 0;
+#ifdef KEPT_REST
+    uint set = value / AIR_EVERY % REST_SETS;
+    float2 u = rest_offset(c * 2 + s, set);
+#else
     float2 u = ray_offset(id);
+#endif
     float4 way = 0;
     uint what = KEPT_LOST;
     float z = 1 - (gi + u.x) / 32, turn = 2.3999632 * gi + 6.2831853 * u.y;
@@ -403,6 +487,11 @@ void kept_air(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     float level_sky = asfloat(sky.Load(KEPT_CUBE + 12));
     if (wanted) {
         way = kept_end((c + 0.5 + 0.4 * (float3(u, frac(u.x + u.y)) * 2 - 1)) * occ_cell, d, origin, what);
+#ifdef KEPT_EDGE
+        // A way near level that meets nothing has only left what is known of the world (16 m): in a hall, or through a door
+        // into a long room, that is no sky. It takes what the other ways take, or the sky through an opening.
+        if (what == KEPT_OPEN && d.z < 0.25) what = KEPT_LOST;
+#endif
     }
     // The openings no camera has seen from here: a room whose window has been behind the camera since the start has its
     // light too.
@@ -443,7 +532,14 @@ void kept_air(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         for (uint i = 0; i < 64; i++) sum += air_ways[i];
         // What a way takes whose end no camera has seen: the mean of the others, the held one among them as 4 of 64.
         float4 held = asfloat(sky.Load4(KEPT_HELD + 16));
+#ifdef KEPT_OWN
+        // (There is one held mean for all rooms, that of what is in view: of a dim room seen from a bright one, the bright
+        // one's. So it counts less the more a place knows of its own surroundings.)
+        float n_held = 4 * saturate(1 - sum.w / KEPT_OWN_WAYS);
+        air_mean = float4((sum.rgb + n_held * (all(abs(held.rgb) < 1e30) ? held.rgb : 0)) / (sum.w + n_held), sum.w);
+#else
         air_mean = float4((sum.rgb + 4 * (all(abs(held.rgb) < 1e30) ? held.rgb : 0)) / (sum.w + 4), sum.w);
+#endif
 #if defined(SIMPLE_FORGET) || defined(SIMPLE_STEADY)
         // (That is the room's the camera was in last. By night in a street: the street's; and after a cut, which no one can
         // tell from where to where, the others' alone. The cut's flag is a frame late: a jump of the camera is one.)
@@ -464,6 +560,17 @@ void kept_air(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             air_mean.rgb = lerp(air_mean.rgb, (sum.rgb + n * place.rgb) / (sum.w + n), kept_night());
         }
 #endif
+#ifdef KEPT_REST
+        uint2 slot = sky.Load2(air_at(k, s) + 24);
+        bool held_here = (slot.x & 0xfff) == air_tag(k) && (slot.x >> 12) != 0 && kept_clock().x - (slot.x >> 12) < KEPT_LIFE && !all_of_them;
+        uint sets = held_here ? slot.y : 0, looked = 0;
+        for (uint j = 0; j < REST_SETS; j++) looked += sets / REST_POWERS[j] % REST_LEVELS != 0 ? 1 : 0;
+        uint was = sets / REST_POWERS[set] % REST_LEVELS, is = rest_level(dot(sum.rgb + (64 - sum.w) * air_mean.rgb, LUMA) / 64);
+        uint before = sets / REST_POWERS[4], differs = was == 0 || abs(int(is) - int(was)) < 2 ? 0 : is < was ? 1 : 2;
+        // (Until every set has looked no change can be told, and what is new is still being found: half.)
+        rest_share = !held_here ? 1 : differs != 0 && (differs == before || abs(int(is) - int(was)) >= REST_LARGE) ? REST_QUICK : looked < REST_SETS ? 0.5 : REST_SHARE;
+        rest_word = sets - before * REST_POWERS[4] - was * REST_POWERS[set] + is * REST_POWERS[set] + differs * REST_POWERS[4];
+#endif
     }
     GroupMemoryBarrierWithGroupSync();
     uint at = air_at(k, s);
@@ -481,14 +588,21 @@ void kept_air(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         uint w = sky.Load(at + 24);
         if ((w & 0xfff) == air_tag(k) && (w >> 12) != 0 && (w >> 12) >= clock.y && clock.x - (w >> 12) < KEPT_LIFE && !all_of_them) {
             float3 old = un_e5(sky.Load(at + gi * 4));
+#ifdef KEPT_REST
+            now = lerp(old, now, rest_share);
+#else
             float a = dot(now, LUMA), b = dot(old, LUMA);
             now = lerp(old, now, lerp(0.35, 1, saturate(1.5 * abs(a - b) / max(max(a, b), 1e-20) - 0.15)));
+#endif
         }
         now = all(now >= 0) && all(now < 1e20) ? now : 0;
         sky.Store(at + gi * 4, e5(now));
     }
     // (The places a wall or a door has come over hold nothing.)
     AllMemoryBarrierWithGroupSync();
+#ifdef KEPT_REST
+    if (gi == 0 && done) sky.Store(at + 28, rest_word);
+#endif
     // (And what no way found light for in all that time is no longer kept.)
     if (gi == 0 && (done || !wanted || kept_clock().x - (sky.Load(at + 24) >> 12) > KEPT_LIFE)) sky.Store(at + 24, done ? air_tag(k) | kept_clock().x << 12 : 0);
 }
@@ -529,7 +643,12 @@ void air_about(uint gi, uint p, bool wanted, float3 surface, float3 n) {
     int3 origin = occ_origin();
     // The places about the surface: of the finer grid near the camera, by chance of either at the border between them.
     float3 off = abs(surface) * float3(1, 1, 2);
+#ifdef KEPT_REST
+    // (By the surface's cell of the world, so that it does not change from frame to frame.)
+    float reach = max(off.x, max(off.y, off.z)) + (rest_hash(int3(floor((e + surface + 0.1 * n) / occ_cell))) & 0xffffu) / 65536.0;
+#else
     float reach = max(off.x, max(off.y, off.z)) + ray_offset(p + 7919).x;
+#endif
     int s = reach < 6.5 ? 1 : 2;
 #ifdef SIMPLE_STEADY
     if (gi == 0) air_far = smoothstep(7, 13, max(off.x, max(off.y, off.z)));

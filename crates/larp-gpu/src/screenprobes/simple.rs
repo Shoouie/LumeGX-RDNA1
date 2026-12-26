@@ -52,8 +52,21 @@ fn mended() -> &'static str {
                 mends.push_str("#define SIMPLE_MEND_KEY 1\r\n");
             }
         }
-        mends
+        mends + &rest(|name| std::env::var(name).ok())
     })
+}
+
+/// The simple light's picture is at rest without being asked: its light in the air stays while nothing changes, and a place
+/// that knows its own room does not take the light of the one in view, and a level way that leaves what is known of the
+/// world is no open sky (the shader's `KEPT_REST`, `KEPT_OWN`, `KEPT_EDGE`). `0` for a switch leaves it out. The normal
+/// light asks for the first two with `1` (`kept::trials`) and has no third.
+const REST: [(&str, &str); 3] = [("LARP_KEPT_REST", "KEPT_REST"), ("LARP_KEPT_OWN", "KEPT_OWN"), ("LARP_KEPT_EDGE", "KEPT_EDGE")];
+fn rest(value: impl Fn(&str) -> Option<String>) -> String {
+    let on: String = REST.iter().filter(|(name, _)| value(name).is_none_or(|v| v.trim() != "0")).map(|(_, define)| format!("#define {define} 1\r\n")).collect();
+    if !on.is_empty() {
+        tracing::info!(rest = on.contains("KEPT_REST"), own = on.contains("KEPT_OWN"), edge = on.contains("KEPT_EDGE"), "screen probes: the simple light at rest (LARP_KEPT_REST, LARP_KEPT_OWN, LARP_KEPT_EDGE; 0 leaves one out)");
+    }
+    on
 }
 
 /// The hygiene bit of the mends at work (the shader's `mend_on`), read only with `LARP_SIMPLE_MEND_KEY=1`.
@@ -182,6 +195,19 @@ mod tests {
         assert!(!super::wanted(Light::Simple, false, true), "ray queries on");
         assert!(!super::wanted(Light::Simple, true, false), "no trace");
         assert!(!super::wanted(Light::Normal, true, true));
+    }
+
+    /// The simple light rests and each room keeps its own light unless `0` says otherwise, in all of its programs.
+    #[test]
+    fn it_is_at_rest_unless_left_out() {
+        let asked = |set: &[(&str, &str)]| super::rest(|name| set.iter().find(|(n, _)| *n == name).map(|(_, v)| v.to_string()));
+        assert_eq!(asked(&[]), "#define KEPT_REST 1\r\n#define KEPT_OWN 1\r\n#define KEPT_EDGE 1\r\n");
+        assert_eq!(asked(&[("LARP_KEPT_REST", "0")]), "#define KEPT_OWN 1\r\n#define KEPT_EDGE 1\r\n");
+        assert!(asked(&[("LARP_KEPT_REST", " 0 "), ("LARP_KEPT_OWN", "0"), ("LARP_KEPT_EDGE", "0")]).is_empty());
+        let text = format!("{}{}", asked(&[]), super::text(true, false, false));
+        for entry in [s!("kept_find"), s!("kept_means"), s!("kept_air"), super::ENTRY] {
+            crate::host::compile(&text, entry, s!("cs_5_1")).unwrap_or_else(|e| panic!("{e}"));
+        }
     }
 
     /// Without it the pass's text is the pass's own (none of the simple light's is in it, so the default programs are

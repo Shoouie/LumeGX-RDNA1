@@ -68,7 +68,7 @@ pub(super) fn record(list: &HostList, device: &ID3D12Device, pipe: &ID3D12Pipeli
     let buffer = {
         let mut held = HALVES.lock().unwrap_or_else(|e| e.into_inner());
         if held.as_ref().is_none_or(|(_, have)| *have != half) {
-            let Ok(made) = buffer(device, u64::from(half) * 2) else { return };
+            let Ok(made) = buffer_for(device, "vehicles' shade", u64::from(half) * 2) else { return };
             *held = Some((made, half));
         }
         held.as_ref().map(|(b, _)| b.clone())

@@ -15,6 +15,8 @@ fn first(slot: &Mutex<Option<Light>>, light: Light) -> (bool, bool) {
 
 /// As [`first`], for the light this thread holds; the log says which light is drawn from here on.
 pub(super) fn began() -> (bool, bool) {
+    crate::lighting::turns();
+    crate::lighting::again();
     let (new, switched) = first(&BEFORE, crate::lighting::now());
     if new {
         if simple::on() {
@@ -32,7 +34,7 @@ fn stale(device: &ID3D12Device, pass: &Pass) -> Vec<(ID3D12Resource, u64)> {
     if worldcache::on()
         && let Some(store) = worldcache::store(device)
     {
-        all.push((store.clone(), worldcache::STORE_BYTES));
+        all.push((store.clone(), worldcache::store_bytes()));
     }
     // The grid is filled under either light; only where the other keeps none it is an old one.
     let other = crate::lighting::hold_to(crate::lighting::now().other());

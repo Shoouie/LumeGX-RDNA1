@@ -194,8 +194,8 @@ impl Score {
                 Some(&srv(DXGI_FORMAT_R16G16B16A16_FLOAT, 0)),
                 D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + ((SLOTS - 1) * step) as usize },
             );
-            let out = buffer(device, BYTES)?;
-            let spare = buffer(device, 256)?;
+            let out = buffer_for(device, "the score", BYTES)?;
+            let spare = buffer_for(device, "the score's spare", 256)?;
             let back = readback(device, 2 * BYTES)?;
             Ok(Score { root, grid, texel, copy, views, cpu, gpu, step, out, spare, back })
         }

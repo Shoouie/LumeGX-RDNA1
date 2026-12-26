@@ -294,8 +294,6 @@ enum Way {
     Trace,
     /// The trace as in play, with the parts of the lighting set that keep light by its place.
     Now,
-    /// The same the old way ([`traced::whole`]).
-    Before,
 }
 
 impl Way {
@@ -303,7 +301,7 @@ impl Way {
         matches!(self, Way::Simple | Way::Glowing | Way::Steady)
     }
     fn in_play(self) -> bool {
-        matches!(self, Way::Now | Way::Before)
+        self == Way::Now
     }
 }
 
@@ -363,8 +361,10 @@ impl Bench {
     fn new(way: Way, day: f32) -> Bench {
         Bench::of(way, day, scene())
     }
+    /// (With LARP_BENCH_WARP=1 on the system's software device: levels, no times.)
     fn of(way: Way, day: f32, scene: Scene) -> Bench {
-        Bench::on(Card::new(), way, day, scene)
+        let card = if std::env::var("LARP_BENCH_WARP").is_ok_and(|v| v.trim() == "1") { Card::software() } else { Card::new() };
+        Bench::on(card, way, day, scene)
     }
     fn on(card: Card, way: Way, day: f32, scene: Scene) -> Bench {
         let text = match way {
@@ -372,8 +372,7 @@ impl Bench {
             Way::Glowing => super::mended().to_owned() + &super::text(false, false, false),
             Way::Steady => super::mended().to_owned() + &super::text(true, true, true),
             Way::Trace => source_with(true, false, &["OCC_OWN", "OCC_START", "OCC_THIN", "OCC_NO_BODIES"]),
-            Way::Now => source_with(true, false, &NOW),
-            Way::Before => source_with(true, false, &[&[traced::WHOLE], &NOW[..]].concat()),
+            Way::Now => source_with(true, false, &NOW.into_iter().chain(kept::glow_held().then_some(kept::GLOW_HELD)).chain(kept::trials()).collect::<Vec<_>>()),
         };
         let grid = [
             (card.pso(&text, s!("occ_scroll")), [16, 16, 16], true),
@@ -392,7 +391,7 @@ impl Bench {
                     .collect::<Vec<_>>(),
             ),
             Way::Trace => (vec![(card.pso(&text, s!("sky_mean")), [1, 1, 1], true)], traced_steps().collect()),
-            Way::Now | Way::Before => {
+            Way::Now => {
                 let own = |entry, groups: [u32; 3]| (card.pso(&text, entry), groups, true);
                 let trace = traced_steps().chain([own(s!("keep_view"), [W.div_ceil(16), H.div_ceil(16), 1])]);
                 let street = [own(s!("street_find"), [64, 1, 1]), own(s!("street_cells"), [128, 1, 1]), own(s!("street_levels"), [4, 1, 1])];
@@ -621,7 +620,7 @@ impl Bench {
                     if [*x, *y, *z] == TRACED {
                         let list7 = l.cast::<ID3D12GraphicsCommandList7>().expect("a list with barriers");
                         let words = texels.as_ref().map_or(gpu(&card.pass.spare), gpu);
-                        self.traced.as_ref().expect("the trace").record(l, &list7, u64::from(PROBES * self.sets), words, || card.uav_barrier());
+                        self.traced.as_ref().expect("the trace").record(l, &list7, u64::from(PROBES * self.sets), words, true, || card.uav_barrier(), || ());
                         card.uav_barrier();
                         continue;
                     }

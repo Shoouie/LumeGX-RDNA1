@@ -795,6 +795,20 @@ impl App {
         ) {
             self.recommend(false);
         }
+        if let Some(found) = self.hw.as_ref().and_then(|hw| hw.driver.clone()) {
+            ui.add_space(8.);
+            let word = match found.level {
+                drivers::Level::TooOld => self.t("drv_too_old"),
+                drivers::Level::Old => self.t("drv_old"),
+                drivers::Level::Recent => self.t("drv_recent"),
+                drivers::Level::Unknown => "",
+            };
+            let line = [found.driver.maker.name(), &found.version(), word].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("   ·   ");
+            let row = slot(ui, 65.);
+            if self.action(ui, row, "driver", (self.t("drv_name"), &line), "\u{e7f4}", true) {
+                paths::open(found.driver.maker.page());
+            }
+        }
         self.pad(ui);
         self.group(ui, self.t("game_folder"));
         let mut dir = self.s.get("game_dir").to_owned();
@@ -1064,6 +1078,12 @@ impl App {
                 Some(deps::Set::Xess),
             ));
         }
+        if self.extension_tier().is_some() {
+            rows.push(match l.and_then(|l| rdnative::installed(&l.bin)) {
+                Some(have) => ("rdn_name", Dot::Good, format!("{}  ·  {}", have.version, self.t(if self.s.on("rdnative") { "on" } else { "off" })), self.t("rdn_note").to_owned(), None),
+                None => ("rdn_name", Dot::Offer, self.t("rdn_missing").to_owned(), String::new(), Some(deps::Set::RdNative)),
+            });
+        }
         let dir = self.s.get("game_dir").trim().to_owned();
         let game = match self.game_state() {
             GameExe::Ok => (Dot::Good, self.t("game_ok").to_owned()),
@@ -1156,6 +1176,7 @@ impl App {
                         deps::Set::Dlss => paths::DLSS_PAGE,
                         deps::Set::Xess => paths::XESS_PAGE,
                         deps::Set::Helixsr | deps::Set::PresetK | deps::Set::HelixFsr => paths::HELIXSR_PAGE,
+                        deps::Set::RdNative => rdnative::PAGE,
                     };
                     if can && res.clicked() {
                         get = Some(*source);
@@ -1169,6 +1190,7 @@ impl App {
                                 deps::Set::Helixsr if play::helix_fg_missing(l) => "get_it_tip",
                                 deps::Set::Helixsr => "helixsr_tip",
                                 deps::Set::PresetK => "presetk_tip",
+                                deps::Set::RdNative => "rdn_note",
                                 _ => "get_it_tip",
                             })
                         )
@@ -1214,6 +1236,8 @@ impl App {
             if set == deps::Set::Helixsr && play::helix_fg_missing(self.root.layer.as_ref()) {
                 // Nothing is built: a file of a program the player has agreed to already.
                 self.start_task(Work::Deps(vec![set]));
+            } else if set == deps::Set::RdNative {
+                self.get_extension();
             } else if set == deps::Set::Helixsr || set == deps::Set::PresetK {
                 // Someone else's program, NVIDIA's DLL under NVIDIA's license, a long build: asked first.
                 let key = if set == deps::Set::PresetK { "m_presetk" } else { "m_helixsr" };
@@ -1504,6 +1528,9 @@ impl App {
                 banner(ui, &fmt(self.t("fg_rate_auto"), &[&fps]), false);
             }
         }
+        if rdnative::on(&self.s, self.root.layer.as_ref()) {
+            banner(ui, self.t("rdn_native"), false);
+        }
         if play::helix_fg_refused(&self.s, self.root.layer.as_ref()) {
             banner(ui, self.t("helixsr_fg_refused"), true);
         }
@@ -1751,6 +1778,67 @@ impl App {
         ui.label(RichText::new(self.t("extra")).font(desc()).color(c::SUB));
     }
 
+    /// RDNative: its download, then its switch and what else there is to do with it. Nothing on a card it is not offered on.
+    fn extension_group(&mut self, ui: &mut egui::Ui) {
+        let (Some(tier), Some(layer)) = (self.extension_tier(), self.root.layer.clone()) else { return };
+        self.pad(ui);
+        self.group(ui, self.t("rdn_name"));
+        let (checking, free) = (self.extension_rx.is_some(), self.task.is_none() && self.extension_rx.is_none());
+        if let Some(have) = rdnative::installed(&layer.bin) {
+            self.look_for_extension(true);
+            let row = slot(ui, 70.);
+            let was = self.s.on("rdnative");
+            self.switch(ui, cell(row, 0, 2), "rdnative", "rdn_use", "rdn_note", "\u{e950}");
+            if !was && self.s.on("rdnative") {
+                // On with its caution accepted and its check's yes.
+                self.s.set("rdnative", "off");
+                if free {
+                    self.turn_extension_on();
+                }
+            }
+            if self.action(ui, cell(row, 1, 2), "rdn_remove", (self.t("rdn_remove"), self.t("rdn_remove_note")), "\u{e74d}", free) {
+                self.ask(self.t("m_rdn_remove"), Kind::Question, Then::ExtensionRemove);
+            }
+            let row = slot(ui, 65.);
+            let version = format!("RDNative {}", have.version);
+            // (Taken only by a click.)
+            let newer = rdnative::newer(self.s.get("rdnative_newest"), &have).map(str::to_owned);
+            let name = newer.as_ref().map_or_else(|| self.t("rdn_update").to_owned(), |to| fmt(self.t("rdn_update_to"), &[to]));
+            if self.action(ui, cell(row, 0, 2), "rdn_update", (&name, &version), "\u{e895}", free && self.extension_look.is_none()) {
+                if newer.is_some() { self.get_extension() } else { self.look_for_extension(false) }
+            }
+            let licence = rdnative::licence(&layer);
+            if self.action(ui, cell(row, 1, 2), "rdn_licence", (self.t("rdn_licence"), self.t("rdn_licence_note")), "\u{e8a5}", licence.is_some())
+                && let Some(file) = licence
+            {
+                paths::open(&file.display().to_string());
+            }
+            if let Some(to) = newer {
+                banner(ui, &fmt(self.t("rdn_newer"), &[&to, &have.version]), false);
+            }
+        } else {
+            let row = slot(ui, 65.);
+            if self.action(ui, row, "rdn_get", (self.t("get_it"), self.t("rdn_missing")), "\u{e896}", free) {
+                self.get_extension();
+            }
+        }
+        if checking {
+            banner(ui, self.t("rdn_checking"), false);
+        } else if self.extension_busy()
+            && let Some(task) = &self.task
+        {
+            let p = task.progress.lock().map(|p| p.clone()).unwrap_or_default();
+            banner(ui, &format!("… {p}"), false);
+        }
+        banner(ui, self.t(if tier == rdnative::Tier::Tried { "rdn_tried" } else { "rdn_untested" }), tier == rdnative::Tier::Untested);
+        if rdnative::on(&self.s, Some(&layer)) {
+            let own = rdnative::overridden(&self.s);
+            if !own.is_empty() {
+                banner(ui, &fmt(self.t("rdn_vars"), &[&own.join("; ")]), true);
+            }
+        }
+    }
+
     fn extra_field(&mut self, ui: &mut egui::Ui, row: Rect) {
         let marker = self.highlights.find(self.page, "extra");
         let p = ui.painter().clone();
@@ -1787,6 +1875,7 @@ impl App {
     }
     fn page_tools(&mut self, ui: &mut egui::Ui) {
         self.update_center(ui);
+        self.extension_group(ui);
         let layer = self.root.layer.clone();
         let mut act = "";
         let sharing = self.share_rx.is_some();

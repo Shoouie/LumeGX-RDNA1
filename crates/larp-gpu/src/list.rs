@@ -1250,6 +1250,7 @@ extern "system" fn close(this: This) -> HRESULT {
     }
     crate::timeline::link_close(this);
     crate::timeline::list_close();
+    crate::slowframes::list_close();
     flush_counters();
     result
 }
@@ -1291,6 +1292,7 @@ pub(crate) fn reset_written(this: This, _allocator: This, pipeline: This) {
         crate::threadpol::tag(crate::threadpol::Role::Record);
     }
     crate::timeline::list_begin();
+    crate::slowframes::list_begin();
     let _hook = crate::timeline::hook(false);
     let _zone = larp_tracy::zone!("list: reset");
     // The parts of a recording that was cut and never submitted go with it
@@ -1427,6 +1429,7 @@ fn writable_or_all(resource: This) -> This {
 #[cfg(test)]
 #[test]
 fn an_unordered_access_barrier_names_only_what_has_it() {
+    let _one = crate::softdevice::one();
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -2933,6 +2936,20 @@ extern "system" fn execute_indirect(
         return;
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // (Each thread's own first: the lock is for a signature new to the thread, not for each drop.)
+    thread_local! {
+        static MINE: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let known = MINE.with_borrow_mut(|mine| {
+        let known = mine.contains(&(signature as usize));
+        if !known {
+            mine.push(signature as usize);
+        }
+        known
+    });
+    if known {
+        return;
+    }
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&(signature as usize)) {

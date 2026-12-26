@@ -294,8 +294,6 @@ enum Way {
     Trace,
     /// The trace as in play, with the parts of the lighting set that keep light by its place.
     Now,
-    /// The same the old way ([`traced::whole`]).
-    Before,
 }
 
 impl Way {
@@ -303,7 +301,7 @@ impl Way {
         matches!(self, Way::Simple | Way::Glowing | Way::Steady)
     }
     fn in_play(self) -> bool {
-        matches!(self, Way::Now | Way::Before)
+        self == Way::Now
     }
 }
 
@@ -336,6 +334,8 @@ struct Bench {
     sets: u32,
     /// The openings the trace of the lighting set takes light from, a quad each.
     openings: Vec<[V3; 4]>,
+    /// Bits of the pass's word a test asks for beside the bench's own.
+    bits: u32,
     /// The light store of the normal light, its fill's programs and the title's cache's constants.
     store: Option<(ID3D12Resource, [ID3D12PipelineState; 2], Vec<u8>)>,
     /// The probes' light of the frame before as the title's resolve has it.
@@ -363,17 +363,18 @@ impl Bench {
     fn new(way: Way, day: f32) -> Bench {
         Bench::of(way, day, scene())
     }
+    /// (With LARP_BENCH_WARP=1 on the system's software device: levels, no times.)
     fn of(way: Way, day: f32, scene: Scene) -> Bench {
-        Bench::on(Card::new(), way, day, scene)
+        let card = if std::env::var("LARP_BENCH_WARP").is_ok_and(|v| v.trim() == "1") { Card::software() } else { Card::new() };
+        Bench::on(card, way, day, scene)
     }
     fn on(card: Card, way: Way, day: f32, scene: Scene) -> Bench {
         let text = match way {
-            Way::Simple => tried(super::mended().to_owned() + &super::text(true, false, false)),
+            Way::Simple => tried(super::mended().to_owned() + super::glare::define(true) + &super::text(true, false, false)),
             Way::Glowing => super::mended().to_owned() + &super::text(false, false, false),
             Way::Steady => super::mended().to_owned() + &super::text(true, true, true),
             Way::Trace => source_with(true, false, &["OCC_OWN", "OCC_START", "OCC_THIN", "OCC_NO_BODIES"]),
-            Way::Now => source_with(true, false, &NOW),
-            Way::Before => source_with(true, false, &[&[traced::WHOLE], &NOW[..]].concat()),
+            Way::Now => source_with(true, false, &NOW.into_iter().chain(kept::glow_held().then_some(kept::GLOW_HELD)).chain(kept::trials()).collect::<Vec<_>>()),
         };
         let grid = [
             (card.pso(&text, s!("occ_scroll")), [16, 16, 16], true),
@@ -392,7 +393,7 @@ impl Bench {
                     .collect::<Vec<_>>(),
             ),
             Way::Trace => (vec![(card.pso(&text, s!("sky_mean")), [1, 1, 1], true)], traced_steps().collect()),
-            Way::Now | Way::Before => {
+            Way::Now => {
                 let own = |entry, groups: [u32; 3]| (card.pso(&text, entry), groups, true);
                 let trace = traced_steps().chain([own(s!("keep_view"), [W.div_ceil(16), H.div_ceil(16), 1])]);
                 let street = [own(s!("street_find"), [64, 1, 1]), own(s!("street_cells"), [128, 1, 1]), own(s!("street_levels"), [4, 1, 1])];
@@ -407,7 +408,7 @@ impl Bench {
         let store = way.in_play().then(|| (card.buffer(&vec![0u8; 163_840 * 64 + 512]), [card.pso(&text, s!("cache_room")), card.pso(&text, s!("cache_fill"))], consts()));
         // (No haze in the house: lit by the sky, it would light a dark room.)
         let haze = if scene.rooms.is_empty() { 0.004 } else { 0.0 };
-        Bench { card, way, scene, cube, day, haze, passes, traced, sky, occ, frame: 1, means: vec![0.0; PROBES as usize], before: None, tint_before: None, repeat: 1, sets: 1, openings: Vec::new(), store, words: vec![0; PROBES as usize], took: 0.0, steps: STEPS, texels: None }
+        Bench { card, way, scene, cube, day, haze, passes, traced, sky, occ, frame: 1, means: vec![0.0; PROBES as usize], before: None, tint_before: None, repeat: 1, sets: 1, openings: Vec::new(), bits: 0, store, words: vec![0; PROBES as usize], took: 0.0, steps: STEPS, texels: None }
     }
 
     fn look(&self, eye: V3, yaw: f32) -> Seen {
@@ -546,7 +547,7 @@ impl Bench {
             HY_EXPIRE | HY_SUN | HY_SCRUB | HY_SCALE | HY_JITTER | HY_SKY_CUBE | HY_ROBUST | HY_REJECT_FILL | HY_OCC_QUICK | HY_LOCAL_CAP | HY_OPEN_SOLID
         };
         c[19] = have_history;
-        (c[24], c[25], c[27]) = (hygiene | kept::HY_KEPT | if cut { HY_RESET } else { 0 }, MEAN_LIFE, 1.0f32.to_bits());
+        (c[24], c[25], c[27]) = (hygiene | self.bits | kept::HY_KEPT | if cut { HY_RESET } else { 0 }, MEAN_LIFE, 1.0f32.to_bits());
         if self.way.in_play() {
             c[24] |= HY_REPROJECT | HY_EYE | HY_CEIL | HY_STEADY | HY_LAMP_OUTLIER | HY_LOOP | lampterm::HY_ALBEDO | street::HY_STREET;
             (c[21], c[26]) = (worldcache::WC_READ, 1.0f32.to_bits());
@@ -621,7 +622,7 @@ impl Bench {
                     if [*x, *y, *z] == TRACED {
                         let list7 = l.cast::<ID3D12GraphicsCommandList7>().expect("a list with barriers");
                         let words = texels.as_ref().map_or(gpu(&card.pass.spare), gpu);
-                        self.traced.as_ref().expect("the trace").record(l, &list7, u64::from(PROBES * self.sets), words, || card.uav_barrier());
+                        self.traced.as_ref().expect("the trace").record(l, &list7, u64::from(PROBES * self.sets), words, true, || card.uav_barrier(), || ());
                         card.uav_barrier();
                         continue;
                     }

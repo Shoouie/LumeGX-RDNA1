@@ -332,6 +332,34 @@ fn a_closed_room_takes_nothing_from_the_sky() {
     }
 }
 
+/// A closed hall of 25 m by day, a lamp near each end: how much daylight its far part, by the edge of the grid of kept places,
+/// takes through the walls. A known fault that this shows and does not judge.
+#[test]
+#[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored simple::street"]
+fn how_much_daylight_a_long_halls_far_end_takes() {
+    let (lo, hi) = ([0.13, -2.88, 0.1], [25.2, 2.07, 2.86]);
+    let wall = |a: V3, b: V3| Solid(a, b, 0.6);
+    let mut s = Scene { solids: vec![Solid([-300.0, -300.0, -1.0], [300.0, 300.0, 0.1], 0.3)], rooms: vec![(lo, hi)], ..Default::default() };
+    s.solids.extend([
+        wall([-0.02, -3.03, 0.0], [lo[0], 2.22, 3.1]),
+        wall([hi[0], -3.03, 0.0], [25.35, 2.22, 3.1]),
+        wall([lo[0], -3.03, 0.0], [hi[0], lo[1], 3.1]),
+        wall([lo[0], hi[1], 0.0], [hi[0], 2.22, 3.1]),
+        wall([-0.02, -3.03, hi[2]], [25.35, 2.22, 3.1]),
+    ]);
+    s.lamps = vec![([4.0, 0.0, 2.4], 60.0), ([20.0, 0.0, 2.4], 60.0)];
+    let near: Box3 = ([5.0, -1.5, 0.0], [8.0, 1.5, 0.2], [0.0, 0.0, 1.0]);
+    let floors: [Box3; 2] = [near, ([11.5, -2.5, 0.0], [15.0, 1.8, 0.2], [0.0, 0.0, 1.0])];
+    let should = truth(&s, floors, 1.0);
+    for way in [Way::Simple, Way::Now] {
+        let mut b = Bench::of(way, 1.0, Scene { solids: s.solids.clone(), rooms: s.rooms.clone(), lamps: s.lamps.clone(), ..Default::default() });
+        let seen = b.look([1.0, 0.0, 1.6], 0.0);
+        let got = b.stay_at(&seen, 200, at(floors));
+        let ev = [0, 1].map(|i| (got[i] / should[i]).log2());
+        println!("{way:?}: 4 to 7 m off {:.4} ({:+.2} EV), 10 to 14 m off {:.4} ({:+.2} EV), should be {should:.4?}", got[0], ev[0], got[1], ev[1]);
+    }
+}
+
 /// The lit wall of a street by night: a lamp over the pavement, seen facing it and facing away. Within 1.6 times, as
 /// the street by day.
 #[test]
@@ -501,5 +529,125 @@ fn a_plain_wall_has_no_patches() {
         // (The normal light's rays end on what the screen shows, thicker than it is: some of its shade stays.)
         let (least, most) = if way != Way::Simple { (0.5, 1.8) } else { (0.6, 1.4) };
         assert!(low > least && step < most, "{what}: patches, {low:.2} of the wall about, steps of {step:.2}");
+    }
+}
+
+/// A still room by day (its window an opening) and by night (a lamp), the camera and the scene at rest: after 200 frames,
+/// over 480 more (16 s at 30 a second), each place's swing (most over least, in EV), the 95th of 100 and the greatest of its
+/// changes from frame to frame (shares of its mean), and the same for the single probe that changes the most.
+#[test]
+#[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored simple::street"]
+fn a_still_room_by_the_simple_light() {
+    for (what, day, scene) in [("day", 1.0, day_house as fn() -> Scene), ("night", NIGHT, || lamp_house(LAMP))] {
+        let mut b = Bench::of(Way::Simple, day, scene());
+        b.openings = vec![WINDOW];
+        let seen = b.look(FACING.0, FACING.1);
+        b.stay_at(&seen, 200, at(LIT_ROOM));
+        let runs: Vec<Vec<f32>> = (0..480).map(|_| (b.go(&seen, false), b.means.clone()).1).collect();
+        let change = |v: &[f32]| {
+            let mean = v.iter().sum::<f32>() / v.len() as f32;
+            let mut c: Vec<f32> = v.windows(2).map(|w| (w[1] - w[0]).abs() / mean.max(1e-9)).collect();
+            c.sort_by(f32::total_cmp);
+            let (lo, hi) = v.iter().fold((f32::MAX, 0.0f32), |s, x| (s.0.min(*x), s.1.max(*x)));
+            (mean, (hi.max(1e-9) / lo.max(1e-9)).log2(), c[c.len() * 95 / 100], c[c.len() - 1])
+        };
+        let should = truth(&scene(), LIT_ROOM, day);
+        for i in 0..2 {
+            let v: Vec<f32> = runs.iter().map(|r| at(LIT_ROOM)(&seen, r)[i]).collect();
+            let (mean, swing, p95, most) = change(&v);
+            println!("still {what}, {}: {mean:.4} ({:+.2} EV of the truth), swing {swing:.3} EV, a frame p95 {p95:.4}, most {most:.4}", PLACES[i], (mean / should[i]).log2());
+        }
+        let on: Vec<(f32, f32)> = (0..PROBES as usize)
+            .filter(|i| seen.at[*i].is_some())
+            .map(|i| {
+                let (_, swing, p95, _) = change(&runs.iter().map(|r| r[i]).collect::<Vec<_>>());
+                (swing, p95)
+            })
+            .collect();
+        let mut swings: Vec<f32> = on.iter().map(|o| o.0).collect();
+        swings.sort_by(f32::total_cmp);
+        println!("still {what}, single probes: swing middle {:.3} EV, a tenth over {:.3}, a hundredth over {:.3}", swings[swings.len() / 2], swings[swings.len() * 9 / 10], swings[swings.len() * 99 / 100]);
+    }
+}
+
+/// How soon the light is where it ends: after a cut into the room from the street, and after its lamp comes on while it is
+/// in view (by night), the last frame at which a place is over 0.1 EV from its light at frame 600.
+#[test]
+#[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored simple::street"]
+fn how_soon_the_simple_light_settles() {
+    for (what, day, on) in [("cut, day", 1.0, false), ("cut, night", NIGHT, false), ("lamp on, night", NIGHT, true)] {
+        let scene = |lit: bool| if day > 0.5 { day_house() } else { lamp_house(if lit { LAMP } else { 0.0 }) };
+        let mut b = Bench::of(Way::Simple, day, scene(!on));
+        b.openings = vec![WINDOW];
+        let facing = b.look(FACING.0, FACING.1);
+        if on {
+            b.stay_at(&facing, 200, at(LIT_ROOM));
+            b.scene = scene(true);
+        } else {
+            let street = b.look(STREET[1].0, STREET[1].1);
+            b.stay_at(&street, 60, |_, _| [0.0; 1]);
+        }
+        let seen = b.look(FACING.0, FACING.1);
+        let runs: Vec<[f32; 2]> = (0..600).map(|i| (b.go(&seen, !on && i == 1), at(LIT_ROOM)(&seen, &b.means)).1).collect();
+        let should = truth(&scene(true), LIT_ROOM, day);
+        for i in 0..2 {
+            let end = runs[540..].iter().map(|r| r[i]).sum::<f32>() / 60.0;
+            let late = |ev: f32| runs.iter().rposition(|r| (r[i].max(1e-9) / end).log2().abs() > ev).map_or(0, |f| f + 1);
+            println!("settle {what}, {}: ends {end:.4} ({:+.2} EV of the truth), within 0.3 EV from frame {}, within 0.1 EV from frame {}", PLACES[i], (end / should[i]).log2(), late(0.3), late(0.1));
+        }
+    }
+}
+
+/// A room without a window behind a wall, seen first after a cut from the street: how far its light ends from the truth.
+#[test]
+#[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored simple::street"]
+fn a_dim_room_after_a_cut_has_its_light() {
+    for (what, day) in [("night", NIGHT), ("day", 1.0)] {
+        let dim = || {
+            let mut s = lamp_house(LAMP);
+            s.lamps = vec![([8.3, 3.0, 2.2], 60.0)];
+            s
+        };
+        let mut b = Bench::of(Way::Simple, day, dim());
+        b.openings = vec![WINDOW];
+        let street = b.look(STREET[1].0, STREET[1].1);
+        b.stay_at(&street, 60, |_, _| [0.0; 1]);
+        let lit = b.look(FACING.0, FACING.1);
+        b.go(&lit, true);
+        b.stay_at(&lit, 90, |_, _| [0.0; 1]);
+        let seen = b.look(DARK.0, DARK.1);
+        b.go(&seen, true);
+        let got = b.stay_at(&seen, 300, at(DARK_ROOM));
+        let should = truth(&dim(), DARK_ROOM, day);
+        println!("dim room after a cut, {what}: {got:.4?}, should be {should:.4?}: {:+.2} / {:+.2} EV", (got[0] / should[0]).log2(), (got[1] / should[1]).log2());
+    }
+}
+
+/// A leaf of the window, on its outer side and so marked as outside like the title's sashes, seen from the room by day: with
+/// the camera known to be in a room (`glare::HY_ROOM`) its inner side is lit about as it should be, and not from the street;
+/// the room about it has the light it had.
+#[test]
+#[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored simple::street"]
+fn a_sash_seen_from_the_room_is_lit_as_the_room() {
+    let leafed = || {
+        let mut s = day_house();
+        s.solids.push(Solid([3.4, 5.09, 1.0], [4.4, 5.13, 2.3], 0.7));
+        s
+    };
+    let leaf: Box3 = ([3.45, 5.05, 1.05], [4.35, 5.11, 2.25], [0.0, -1.0, 0.0]);
+    let should = leafed().truth([3.9, 5.09, 1.65], leaf.2, 1.0);
+    let got = [0, simple::glare::HY_ROOM].map(|bits| {
+        let mut b = Bench::of(Way::Simple, 1.0, leafed());
+        b.openings = vec![WINDOW];
+        b.bits = bits;
+        let seen = b.look(FACING.0, FACING.1);
+        let room = b.stay_at(&seen, 90, at(LIT_ROOM));
+        (mean_at(&seen, &b.means, leaf), room)
+    });
+    println!("a window's leaf from the room: as outside {:.3}, as the room {:.3}, should be {should:.3}; the room {:.3?} and {:.3?}", got[0].0, got[1].0, got[0].1, got[1].1);
+    assert!(far(got[1].0, should) < 2.5, "{:.3} against {should:.3}", got[1].0);
+    assert!(far(got[1].0, should) < far(got[0].0, should), "no nearer than before");
+    for i in 0..2 {
+        assert!(far(got[0].1[i], got[1].1[i]) < 1.1, "{}: the room's own light changed", PLACES[i]);
     }
 }

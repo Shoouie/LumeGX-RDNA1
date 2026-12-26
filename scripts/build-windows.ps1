@@ -318,7 +318,7 @@ try {
         Write-Host 'Runtime files this script does NOT download (see README, "Running on an RX 5700 XT"):'
         Write-Host ("  - Agility SDK D3D12Core.dll + d3d12SDKLayers.dll into {0}\D3D12\" -f (Join-Path $targetDir $profileDir))
         Write-Host ("  - AMD FSR amd_fidelityfx_*_dx12.dll into {0}\fsr\" -f (Join-Path $targetDir $profileDir))
-        Write-Host 'Then start with .\play-rx5700xt.cmd "<path to game_scarlett_master.exe>".'
+        Write-Host 'Then build the launcher (-Package larp-launcher) and start larp-launcher.exe beside larp.exe.'
     }
     exit 0
 }

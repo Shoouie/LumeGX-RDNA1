@@ -466,13 +466,33 @@ fn disclosure_for(
 /// The disclosure for the asks and offers as they stand now.
 fn current_disclosure() -> Disclosure {
     let offers = Generator::ALL.map(offered_by);
-    disclosure_for(
+    // (What was asked for, also where OptiScaler holds it off.)
+    let d = disclosure_for(
         requested_generator(),
-        asked(),
+        ASKED.load(Relaxed),
         chosen(),
         &offers,
         launcher_choice(),
-    )
+    );
+    if crate::optiscaler::holds() { held_off(d, crate::xefg::left_out()) } else { d }
+}
+
+/// `d` where OptiScaler generates, so that nothing of the layer's does ([`crate::optiscaler`]);
+/// `xess`: the pictures XeSS frame generation was asked to show to each frame, if it was.
+fn held_off(d: Disclosure, xess: Option<u32>) -> Disclosure {
+    let requested = xess.map_or(d.requested, |shown| format!("XeSS {shown}x"));
+    if requested == "off" {
+        return Disclosure { requested, ..d };
+    }
+    Disclosure {
+        requested,
+        effective: "off".to_owned(),
+        reason: Some(
+            "OptiScaler generates frames by its own file (OptiScaler.ini), so LumeGX's stays off; a value picked in the F10 menu or \
+             LARP_FG_WITH_OPTISCALER=1 goes before it"
+                .to_owned(),
+        ),
+    }
 }
 
 /// The last disclosure line logged, so repeated settings applies and
@@ -563,6 +583,11 @@ pub fn ask_generator(which: Option<u32>) {
     disclose_change("asked for now; from the title's next present");
 }
 
+/// Whether the menu says that MVFG makes more: the generator was left to the default (`asked` 0), which took FSR.
+fn more_by_mvfg(asked: u32, runs: Generator, mvfg: bool) -> bool {
+    asked == 0 && runs == Generator::Fsr && mvfg
+}
+
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
@@ -571,10 +596,14 @@ pub fn status() -> String {
     if crate::xefg::presents() {
         return match crate::xefg::status() {
             Some((version, shown)) => {
-                format!("Intel XeSS {version} {shown}x generates (chosen in the launcher); these entries count in a run without it.")
+                let said = format!("Intel XeSS {version} {shown}x generates (chosen in the launcher); these entries count in a run without it.");
+                format!("{said} {}", crate::screenrate::note(crate::screenrate::Pictures::each(shown))).trim_end().to_owned()
             }
             None => "Intel XeSS frame generation is on (chosen in the launcher), waiting for the upscaler's frames; these entries count in a run without it.".to_owned(),
         };
+    }
+    if crate::optiscaler::holds() && (ASKED.load(Relaxed) != 0 || crate::xefg::left_out().is_some()) {
+        return larp_core::i18n::text("status.fg_optiscaler").to_owned();
     }
     // What was asked for against what generates, where they differ.
     let differs = || {
@@ -619,9 +648,19 @@ pub fn status() -> String {
             Generator::Helix => larp_core::i18n::format("status.fg_helixsr_active", &[&count, &(count + 1)]),
         }
     };
+    let too_many = crate::screenrate::note(pictures_of(rate, count));
+    // (Not where the screen cannot show what 2x makes.)
+    if too_many.is_empty() && more_by_mvfg(ASKED_GENERATOR.load(Relaxed), generator, can(Generator::Mvfg)) {
+        said.push(' ');
+        said.push_str(&larp_core::i18n::format("status.fg_more_mvfg", &[&larp_core::i18n::text("setting.frame_generator.label")]));
+    }
     if let Some(note) = differs() {
         said.push(' ');
         said.push_str(&note);
+    }
+    if !too_many.is_empty() {
+        said.push(' ');
+        said.push_str(&too_many);
     }
     said
 }
@@ -641,9 +680,37 @@ pub(crate) fn fsr_version_made() -> Option<String> {
     held(&FSR_RUNS).clone()
 }
 
-/// What was asked for.
+/// The most frames the chosen generator makes to each of the title's, for what the menus list: what
+/// it said at the start, else what its kind makes.
+pub fn most() -> u32 {
+    let generator = chosen();
+    offered_by(generator).unwrap_or(match generator {
+        Generator::Fsr => FSR_MOST,
+        Generator::Mvfg => crate::mvfg::MOST,
+        Generator::Helix => crate::helixfg::MOST,
+        Generator::Dlss => MOST_GENERATED,
+    })
+}
+
+/// The generator asked for and the pictures it is to show for the title's frames.
+pub(crate) fn asked_for() -> (&'static str, crate::screenrate::Pictures) {
+    let (generator, count) = wanted();
+    (generator.name(), pictures_of(rate_of(generator).filter(|_| count != 0), count))
+}
+
+/// The pictures of `rate`, or of `count` generated to each frame without one.
+fn pictures_of(rate: Option<Rate>, count: u32) -> crate::screenrate::Pictures {
+    use crate::screenrate::Pictures;
+    match rate {
+        Some(Rate::Tenths(n)) => Pictures::Tenths(n),
+        Some(Rate::Target(n)) => Pictures::Target(n),
+        None => Pictures::each(count + 1),
+    }
+}
+
+/// What was asked for; none while OptiScaler generates ([`crate::optiscaler`]).
 fn asked() -> u32 {
-    ASKED.load(Relaxed)
+    if crate::optiscaler::holds() { 0 } else { ASKED.load(Relaxed) }
 }
 
 /// The generator asked for, and the count asked for within what it offers.
@@ -827,6 +894,11 @@ pub fn generated_each() -> u32 {
     GENERATED_EACH.load(Relaxed)
 }
 
+/// The generated frames AMD's swap chain was given to show.
+pub(crate) fn proxied() -> u64 {
+    PROXIED.load(Relaxed)
+}
+
 /// The generator that generates now.
 pub fn running() -> Option<Generator> {
     Generator::ALL.into_iter().find(|g| g.index() as u32 + 1 == RUNNING.load(Relaxed))
@@ -883,6 +955,7 @@ pub fn prepare(data: Option<&std::path::Path>) -> Vec<String> {
         crate::helixfg::keep_mark_in(data);
     }
     let mut lines = Vec::new();
+    crate::optiscaler::at_start();
     for generator in Generator::ALL {
         let found = OFFERED[generator.index()]
             .get_or_init(|| match generator {
@@ -1157,6 +1230,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     };
     let Some(copies) = input_copies(depth, vectors) else { return };
     const COPY_SOURCE: u32 = 0x800;
+    crate::cardzones::own(list, "layer: the frame's inputs copied for frame generation");
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
     // SAFETY: an open host list; the title's two textures in the layouts
@@ -1500,6 +1574,8 @@ struct Presenting {
     failures: u32,
     /// Where the next picture falls, at a rate ([`crate::fgrate`]).
     steps: Steps,
+    /// MVFG makes no pictures in a view through a scope.
+    scope: crate::fgscope::Hold,
     /// The player's car's marks for FSR frame generation ([`crate::fgcar`]).
     car: Option<crate::fgcar::mask::Mask>,
     /// How the pictures given to [`Presenting::show`] now are sent.
@@ -1525,6 +1601,8 @@ static PARKED: AtomicBool = AtomicBool::new(false);
 /// if less), their count, and how many had it later than that.
 static MADE_US: AtomicU64 = AtomicU64::new(0);
 static MADE: AtomicU64 = AtomicU64::new(0);
+/// Generated frames given to AMD's swap chain, which presents them itself.
+static PROXIED: AtomicU64 = AtomicU64::new(0);
 static MADE_LATER: AtomicU64 = AtomicU64::new(0);
 /// The title's own pictures shown at their time: their count, and how long after it
 /// we sent them, summed and the longest.
@@ -1703,6 +1781,7 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             steps: Steps::new(),
+            scope: Default::default(),
             car: None,
             how: How::Clock,
         })
@@ -2619,6 +2698,9 @@ pub(crate) fn present(
         return aside(p, &STEPPED_ASIDE);
     }
     let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
+    if generator == Generator::Mvfg && p.scope.frame(inputs.fov) {
+        return aside(p, &STEPPED_ASIDE);
+    }
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -2720,8 +2802,10 @@ pub(crate) fn present(
     let mut car_table = None;
     let mut clock = p.clock.take();
     let mut stamp = None;
-    // (HelixSR's is loaded and made here, and its shaders are compiled: the title's watchdog waits for it.)
-    let making = (generator == Generator::Helix && feature.is_none())
+    // (Made here, its programs read from the disk or compiled, by a vendor's code or ours: the title's watchdog
+    // waits for it. MVFG's took a minute on a player's slow disk, and the title was ended.)
+    let making = feature
+        .is_none()
         .then(|| crate::stall::title_call(crate::stall::Making::FrameGeneration));
     let ran = p.makes.run(host, None, |list| {
         stamp = clock.as_mut().and_then(|clock| clock.start(list));
@@ -2947,6 +3031,7 @@ pub(crate) fn present(
     // picture is presented now and nothing waits for the pacer.
     if generator == Generator::Fsr && crate::fsrfg::proxy() {
         GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+        PROXIED.fetch_add(u64::from(each), Relaxed);
         p.catch_up(host);
         p.show_kept(host);
         return true;
@@ -3106,6 +3191,9 @@ fn shown_pacing(clock: &mut Clock) {
         now.wrapping_sub(DROPPED_LOGGED[why].swap(now, Relaxed))
     });
     let made = MADE.swap(0, Relaxed);
+    let shown = times.len() as f64 / since.as_secs_f64();
+    let call_ms = CALLED_US.swap(0, Relaxed) as f64 / 1e3 / times.len() as f64;
+    crate::screenrate::window(shown, call_ms);
     tracing::info!(
         "frame generation: pictures shown {:.1} a second; between them shortest {:.1} ms, median {:.1}, 95th \
          percentile {:.1}, longest {:.1} (by the card's clock); {} of {} under 8 ms, {} over 25 ms; {} of the title's \
@@ -3113,7 +3201,7 @@ fn shown_pacing(clock: &mut Clock) {
          waited for; generating {:.1} ms on the card (longest {:.1}), then {:.1} until its list ran (longest \
          {:.1}: the swap chain's buffer free, the card come to it); Present calls {:.2} ms each (longest {:.1}), on {}; the title's queue told to wait for a picture {} times; the \
          title's own sent {:.1} ms after their time (longest {:.1}), then {:.1} until their lists ran (longest {:.1}; above the shortest seen); {} made generated ones held for their distance; {} pictures put among the game's lists",
-        times.len() as f64 / since.as_secs_f64(),
+        shown,
         at(0.0),
         at(0.5),
         at(0.95),
@@ -3133,7 +3221,7 @@ fn shown_pacing(clock: &mut Clock) {
         making.1,
         waited.0,
         waited.1,
-        CALLED_US.swap(0, Relaxed) as f64 / 1e3 / times.len() as f64,
+        call_ms,
         CALLED_MOST_US.swap(0, Relaxed) as f64 / 1e3,
         if presentqueue::own().is_some() { "a queue of their own" } else { "the graphics queue" },
         HELD_BACK.swap(0, Relaxed),
@@ -3469,6 +3557,7 @@ mod hold_tests {
     /// The title's picture and planes outlive the title's own hold on them. On the system's software device.
     #[test]
     fn the_titles_picture_and_planes_are_held() {
+        let _one = crate::softdevice::one();
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
         use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COMMON, D3D12CreateDevice, ID3D12Device};
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
@@ -3541,6 +3630,19 @@ mod disclosure_tests {
     }
 
     #[test]
+    fn what_was_asked_for_is_named_where_optiscaler_holds_it_off() {
+        let said = |asked: u32, xess: Option<u32>| {
+            let all = Generator::ALL.map(|_| Ok(3));
+            held_off(disclosure_for(Some(Generator::Fsr), asked, Generator::Fsr, &all, None), xess).line()
+        };
+        let line = said(1, None);
+        assert!(line.contains("requested FSR 2x; effective off; reason: OptiScaler generates"), "{line}");
+        assert!(said(0, Some(3)).contains("requested XeSS 3x; effective off; reason: OptiScaler"));
+        // Nothing asked for: nothing held off.
+        assert!(said(0, None).ends_with("requested off; effective off; no fallback"));
+    }
+
+    #[test]
     fn fsr_4x_clamped_to_2x_is_disclosed_with_reason() {
         // The log evidence: FSR asked for 4x silently ran 2x (FSR makes
         // one generated frame to each of the title's).
@@ -3560,6 +3662,13 @@ mod disclosure_tests {
             "{:?}",
             d.reason
         );
+    }
+
+    #[test]
+    fn mvfg_is_named_where_the_default_took_fsr() {
+        assert!(more_by_mvfg(0, Generator::Fsr, true));
+        assert!(!more_by_mvfg(2, Generator::Fsr, true) && !more_by_mvfg(0, Generator::Fsr, false));
+        assert!(!more_by_mvfg(0, Generator::Dlss, true) && !more_by_mvfg(0, Generator::Mvfg, true));
     }
 
     #[test]

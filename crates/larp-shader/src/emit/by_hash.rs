@@ -52,6 +52,23 @@ pub(crate) struct Code {
 /// The table.
 pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 
+/// Those that hold only where our rays' hits are lit by the title's programs (`LARP_SWRT_LIGHT=title`): without it these programs
+/// are the title's to the byte, and keep the translations they had.
+const TITLE_LIGHT_CODE: &[Code] = include!("by_hash/title_light.rs");
+
+/// Those for our rays' ends in the title's world probes (`LARP_SWRT_WORLD=1` with it).
+const TITLE_WORLD_CODE: &[Code] = include!("by_hash/title_world.rs");
+
+/// Whether they hold: the host says it once, before anything is translated ([`set_title_light`]). Bit 0 the first, bit 1 the second.
+static TITLE_LIGHT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// The title's programs light our rays' hits in this run, and (`world`) those rays end in its world probes.
+pub fn set_title_light(light: bool, world: bool) {
+    TITLE_LIGHT.store(u8::from(light) | u8::from(light && world) << 1, std::sync::atomic::Ordering::Release);
+}
+fn titles_of(said: u8) -> [&'static [Code]; 2] {
+    [if said & 1 != 0 { TITLE_LIGHT_CODE } else { &[] }, if said & 2 != 0 { TITLE_WORLD_CODE } else { &[] }]
+}
+
 /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc), for the two builds
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
@@ -66,7 +83,10 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 
 /// [`code_rules`] of the code whose length and key are `(len, fnv)`.
 fn code_rules_of((len, fnv): (usize, u64)) -> impl Iterator<Item = &'static Code> {
+    let [titles, world] = titles_of(TITLE_LIGHT.load(std::sync::atomic::Ordering::Acquire));
     CODE.iter()
+        .chain(titles)
+        .chain(world)
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -95,10 +115,34 @@ pub(super) fn point_rounded_of(h: u64) -> bool {
     h == CASCADE_POINT_HASH && cascade_point()
 }
 
+thread_local! {
+    /// See [`with_own_hits`].
+    static OWN_HITS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the program of [`OWN_HITS_CODE`] taking its rays' starts, ways and hits from records of ours
+/// ([`super::translate_own_hits`]).
+pub(super) fn with_own_hits<R>(f: impl FnOnce() -> R) -> R {
+    crate::setting::with(&OWN_HITS, true, f)
+}
+
+/// Whether `code` is the program [`with_own_hits`] is for.
+pub(super) fn takes_own_hits(code: &[u8]) -> bool {
+    OWN_HITS_CODE.iter().any(|r| r.len == code.len() && r.fnv == code_key(code))
+}
+
+/// The program that lights the hits of the title's irradiance cache (`CS_IrradianceCache_Shade`, a53a7977fe762268), so
+/// that it lights any ray's hit: see the entries.
+const OWN_HITS_CODE: &[Code] = include!("by_hash/own_hits.rs");
+
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
 /// this host.
 pub(crate) fn replace_code(code: &mut [u8]) {
-    let rules: Vec<&Code> = code_rules(code).collect();
+    let mut rules: Vec<&Code> = code_rules(code).collect();
+    if OWN_HITS.get() {
+        let key = (code.len(), code_key(code));
+        rules.extend(OWN_HITS_CODE.iter().filter(|r| (r.len, r.fnv) == key));
+    }
     for rule in rules {
         let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
         for (at, word) in (rule.from..rule.to).step_by(4).zip(words) {
@@ -601,6 +645,17 @@ pub fn rules_for_code(container: &[u8], code: Option<(usize, u64)>) -> [u8; 32] 
         });
         any = true;
     }
+    // the parts on trial (`super::parts`), where one is on for the program
+    if let Some(part) = super::parts::part_of(h) {
+        f.u64(20);
+        f.u64(part as u64);
+        any = true;
+    }
+    // quad reads past a kill (`LARP_QUAD_GONE`), where it is on for the program
+    if super::quad_gone_own(h) {
+        f.u64(21);
+        any = true;
+    }
     // [`WHOLE`]
     if let Some(rule) = rule_of(h) {
         f.u64(3);
@@ -848,5 +903,31 @@ mod picture_rules_tests {
             }
         }
         assert_eq!(code_rules_of((7428, 0x7c6d_ae8c_1b0c_607b)).count(), 0);
+    }
+
+    /// With LARP_OWN_HITS the container of the title's program: what its variant binds beside the title's, on each kind of host.
+    #[test]
+    #[ignore = "needs the title's program: LARP_OWN_HITS=<file> cargo test -p larp-shader --lib -- --ignored the_variant_binds"]
+    fn the_variant_binds_what_the_title_does() {
+        use crate::emit::{binds_within, translate, translate_own_hits};
+        let container = std::fs::read(std::env::var("LARP_OWN_HITS").expect("LARP_OWN_HITS")).expect("the file");
+        for (wave, amd, rdna2, rdna1) in [(64, false, false, false), (32, false, false, false), (64, true, false, false), (64, true, true, false), (32, true, true, false), (64, true, false, true), (32, true, false, true)] {
+            crate::emit::set_host_max_wave(wave);
+            crate::emit::set_host_amd(amd);
+            crate::emit::set_host_rdna2(rdna2);
+            crate::emit::set_host_rdna1(rdna1);
+            // (As a card of the first RDNA is taken: no halves of its own, no rays.)
+            crate::emit::set_host_native_half(!rdna1);
+            crate::emit::set_host_ray_queries(!rdna1);
+            let (own, title) = (translate_own_hits(&container).expect("the variant"), translate(&container).expect("the title's"));
+            for (whose, h) in [("ours ", &own), ("title", &title)] {
+                println!("{wave} {amd} {rdna2} {whose}: user {:?}\n  cbvs {:?} srvs {:?} uavs {:?} indexed {:?} samplers {} halves {:?} slots {:?}",
+                    h.user_data, h.root_cbvs, h.root_srvs, h.root_uavs, h.root_indexed_views, h.samplers.len(), h.half_views, h.slot_views);
+            }
+            let ours: Vec<(u8, u32)> = [0, 3, 7, 12, 13].map(|e| (1, e)).to_vec();
+            println!("{:?}", binds_within(&own, &title, &ours));
+            assert_eq!(own.samplers, title.samplers);
+            binds_within(&own, &title, &ours).expect("within the title's");
+        }
     }
 }

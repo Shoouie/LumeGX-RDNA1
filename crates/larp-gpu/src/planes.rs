@@ -253,6 +253,8 @@ impl Pass {
     /// The pipeline that draws into a target of `format`, blending over it
     /// (`blend`) or not.
     fn pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT, blend: bool) -> Option<ID3D12PipelineState> {
+        // (On the thread that presents, at the first use of each: the title's watchdog waits for it.)
+        let _call = crate::stall::title_call(crate::stall::Making::Pipeline);
         let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, _, pipeline)) = made.iter().find(|m| (m.0, m.1) == (format.0, blend)) {
             return pipeline.clone();

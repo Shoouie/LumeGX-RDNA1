@@ -58,6 +58,11 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
+That LumeGX's frame generation stays off while OptiScaler generates frames
+(crates/larp-gpu/src/optiscaler.rs) follows Mandy (commit 4fe1419e7) and
+larpcity/larp (apps/larp/src/fgtools.rs), both GPL-3.0-or-later. The code was
+written for LumeGX.
+
 The second sharpening pass (crates/larp-gpu/src/sharpen_more.hlsl) follows the
 Robust Contrast Adaptive Sharpening of AMD's FidelityFX FSR 1, Copyright (c)
 2021 Advanced Micro Devices, Inc., under the same license.

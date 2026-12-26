@@ -183,7 +183,7 @@ void cache_room(uint gi : SV_GroupIndex)
         uint cells = wc_window(of);
         cells *= of.x * of.x * of.y;
         bool indoors = (wc_store_bits & WC_READ) != 0 && t.w > 0 && uint(t.w) * 2 >= wc_counts[0];
-#if defined(TRACE_WHOLE) || !defined(KEPT_LIGHT)
+#ifndef KEPT_LIGHT
         indoors = true;
 #endif
         wc_target.Store3(0, uint3(indoors ? (cells + 63) / 64 : 0, 1, 1));

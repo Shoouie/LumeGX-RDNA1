@@ -160,6 +160,12 @@ impl Report {
         (record(&head, &k.lines), k.code)
     }
 
+    /// The record as it stands: its first line is the whole one's.
+    fn so_far(&self) -> String {
+        let k = self.known();
+        format!("{}\n  (written ahead: this report had come to {})", record(&k.head, &k.lines), k.at)
+    }
+
     /// Until the limit of the report under way, which may move meanwhile.
     fn wait_limit(&self) {
         let mut k = self.known();
@@ -210,6 +216,11 @@ pub(crate) fn keep(lines: Vec<String>, places: Places) {
     (k.lines, k.places) = (lines, places);
 }
 
+/// A line of the record before those of [`keep`].
+pub(crate) fn add_first(line: String) {
+    REPORT.known().lines.insert(0, line);
+}
+
 /// Where the card's lists are in the report under way.
 pub(crate) fn places() -> Places {
     REPORT.known().places.clone()
@@ -224,6 +235,15 @@ pub(crate) fn head(text: &str, code: u32) {
 /// What the report is at from now on.
 pub(crate) fn at(what: &'static str) {
     REPORT.known().at = what;
+}
+
+/// The record with what there is so far goes to the disk, in the place of an earlier one; the whole one takes its place.
+pub(crate) fn ahead() {
+    if REPORT.written.load(Ordering::Acquire) {
+        return;
+    }
+    let text = REPORT.so_far();
+    crate::host::keep_ahead(&text);
 }
 
 /// The report waits for something that takes up to `more`.

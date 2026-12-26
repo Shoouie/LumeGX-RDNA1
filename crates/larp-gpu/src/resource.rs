@@ -354,7 +354,7 @@ pub(crate) fn depth_texture(this: This) -> bool {
     !this.is_null() && resource(this).desc.flags & 2 != 0
 }
 
-/// Whether texture `this` is the depth texture of the sun's cascades (`crate::keptatlas`).
+/// Whether texture `this` has the shape of the depth texture of the sun's cascades (`crate::keptatlas`).
 pub(crate) fn cascade_atlas(this: This) -> bool {
     if this.is_null() {
         return false;
@@ -399,29 +399,17 @@ pub(crate) struct Twin {
     /// their depth texture that nothing ever asked for.
     #[cfg(feature = "diagnostics")]
     asked: [std::sync::atomic::AtomicBool; 2],
-    /// Whether its textures are in the card's memory ([`crate::twinaway`]).
-    pub(crate) stay: crate::twinaway::Stay,
 }
 
 impl Twin {
-    /// The objects that come and go with its use ([`crate::twinaway`]): its textures. (Not
-    /// `through`: only textures as large as the picture have one, and they are used every frame.)
-    fn textures(&self) -> impl Iterator<Item = &HostTexture> {
-        std::iter::once(&*self.colour).chain(self.plane.as_deref())
-    }
-
-    pub(crate) fn objects(&self) -> impl Iterator<Item = Option<windows::Win32::Graphics::Direct3D12::ID3D12Pageable>> {
-        self.textures().map(|t| crate::twinaway::pageable(&t.texture))
-    }
-
+    /// What its textures take. (Not `through`.)
     pub(crate) fn bytes(&self) -> impl Iterator<Item = u64> {
-        self.textures().map(|t| t.bytes)
+        std::iter::once(&*self.colour).chain(self.plane.as_deref()).map(|t| t.bytes)
     }
 }
 
 impl Drop for Twin {
     fn drop(&mut self) {
-        crate::twinaway::ends(self);
         TWINS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
@@ -566,12 +554,10 @@ fn twin_bytes(d: &ResourceDesc) -> u64 {
 /// or R8 for the stencil plane of a format that has one, with unordered
 /// access only. A format with a stencil plane gets a twin for its depth
 /// plane too, R16 for the console's 16-bit depth-stencil formats and R32
-/// otherwise. Without a twin such views stay null. `open`: the texture is made in the unordered
-/// access layout. The twin is not in the card's memory yet ([`crate::twinaway`]).
+/// otherwise. Without a twin such views stay null.
 /// [`LACKED`] is set where a part of it had no memory.
 fn twin_texture(
     desc: &ResourceDesc,
-    open: bool,
     depth: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
 ) -> Option<std::sync::Arc<Twin>> {
     use std::sync::atomic::Ordering::Relaxed;
@@ -611,7 +597,7 @@ fn twin_texture(
     let made = crate::shortmem::pressed(crate::shortmem::Of::Card, twin_bytes(&d), || unsafe {
         host.device.CreateCommittedResource(
             &heap,
-            crate::twinaway::heap_flags(),
+            D3D12_HEAP_FLAG_NONE,
             (&raw const d).cast(),
             D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
             None,
@@ -675,7 +661,7 @@ fn twin_texture(
         let made = crate::shortmem::pressed(crate::shortmem::Of::Card, twin_bytes(&d), || unsafe {
             host.device.CreateCommittedResource(
                 &heap,
-                crate::twinaway::heap_flags(),
+                D3D12_HEAP_FLAG_NONE,
                 (&raw const d).cast(),
                 D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
                 None,
@@ -697,16 +683,13 @@ fn twin_texture(
         None
     };
     TWINS[0].fetch_add(1, Relaxed);
-    let twin = std::sync::Arc::new(Twin {
+    Some(std::sync::Arc::new(Twin {
         colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
         through,
         plane,
         #[cfg(feature = "diagnostics")]
         asked: Default::default(),
-        stay: crate::twinaway::Stay::new(open),
-    });
-    crate::twinaway::made(&twin);
-    Some(twin)
+    }))
 }
 
 /// The typeless format of a format's family (itself if it has none).
@@ -1804,7 +1787,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             return None;
         };
         LACKED.set(false);
-        let twin = twin_texture(&r.desc, r.host.layout.load(Relaxed) == crate::barriers::LAYOUT_UNORDERED_ACCESS, &texture);
+        let twin = twin_texture(&r.desc, &texture);
         if LACKED.take() {
             if waits_for_twin(true, r.host.twin_refused.fetch_add(1, Relaxed) + 1) {
                 // (Nothing names the texture yet: it goes, and comes with its
@@ -2559,6 +2542,7 @@ fn host_texture(
     at: usize,
     fed: bool,
 ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>, u64)> {
+    let _made = crate::slowframes::making();
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
     if desc.dimension == BUFFER {
@@ -2764,7 +2748,8 @@ fn host_texture(
         Ok(Some(t)) => {
             // (One placed in the alias pool's heap, or among the small ones, is counted with the heap.)
             if !pooled.get() {
-                if small {
+                // (With `crate::smallkeep` it stays after its end, which is what matters: this holds the last made.)
+                if small && !crate::smallkeep::on() {
                     crate::smallpool::hold(&t);
                 }
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
@@ -2776,7 +2761,11 @@ fn host_texture(
                     && crate::heaps::small()
                     && crate::poolheap::alias_pool_high()
                 {
-                    crate::poolheap::stay_on_card(host, &t);
+                    // (Below the pool: a heap needs one unbroken stretch of the card's memory,
+                    // and the system moves only what ranks lower out of its way. Ranked alike,
+                    // these lay all over the card and a new pool went to the PC's memory with
+                    // room free: frames of 126 to 136 ms against 37 to 55, RX 5700 XT.)
+                    crate::poolheap::rank(host, &t, crate::poolheap::rank_of_targets());
                 }
             }
             name(&t, !casts.is_empty());

@@ -310,7 +310,9 @@ mod gpu {
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
         if let Some(table_offset_dwords) = extra_uav {
-            native.used.push(UsedResource { table_offset_dwords, ..native.used[0] });
+            // (with the top bit: a shader view)
+            let kind = if table_offset_dwords >> 31 != 0 { ResourceType::Srv } else { ResourceType::Uav };
+            native.used.push(UsedResource { kind, table_offset_dwords: table_offset_dwords & !(1 << 31), ..native.used[0] });
         }
         if heap {
             native.layout.push(RootParam {
@@ -373,6 +375,37 @@ mod gpu {
             v.validate(&mut copy).expect("DXIL validation failed");
         }
         shader
+    }
+
+    /// The small program of `lightwalk` on the software device: with garbage for its counts it ends, and with
+    /// no more rounds than its bounds give.
+    #[test]
+    fn a_bounded_walk_over_lights_ends_on_the_software_device() {
+        use super::super::lightwalk::{small_program, small_program_gives};
+        use super::super::parts::{Part, TEST_PART};
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let warp = match device(true) {
+            Ok(host) => host,
+            Err(e) => return eprintln!("WARP: {e}; skipped"),
+        };
+        // (Windows' own has waves of 4; Microsoft's package beside the test has them of 32 too.)
+        if !waves(&warp).contains(&32) {
+            return eprintln!("WARP's waves are {:?} lanes wide, none of 32; skipped", waves(&warp));
+        }
+        TEST_PART.set(Some(Some(Part::LightWalk)));
+        let shader = build_valu_cs(&small_program());
+        TEST_PART.set(None);
+        let few = [0, 1, 5, 11, 12, 200, u32::MAX];
+        let mut cases = Vec::new();
+        for last in few {
+            for planes in [0, 1 << 24, 0x0B12_3456, 0x0C00_0000, u32::MAX] {
+                cases.extend([1, 0x8000_0001, 0x1234_5678, u32::MAX].map(|word| [last, planes, word, 0]));
+            }
+        }
+        let got = run(&warp, &shader, &cases, None).expect("the software device");
+        for (&[last, planes, word, _], got) in cases.iter().zip(got) {
+            assert_eq!(got, small_program_gives(last, planes, word), "{last:#x} {planes:#x} {word:#x}");
+        }
     }
 
     /// The user data and the loads that a program reading a root SRV (`s[0:1]`) as `load` says
@@ -448,6 +481,7 @@ mod gpu {
         body.extend(again(20, 0, 12));
         body.push(vop1(0x001, 0, sgpr(23)));
         let shader = build_valu_cs(&body);
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let warp = match device(true) {
             Ok(host) => host,
             Err(why) => return eprintln!("skipped: {why}"),
@@ -486,6 +520,7 @@ mod gpu {
             body.push(vop1(0x001, 0, sgpr(23)));
             build_valu_cs(&body)
         };
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let warp = match device(true) {
             Ok(host) => host,
             Err(why) => return eprintln!("skipped: {why}"),
@@ -532,6 +567,28 @@ mod gpu {
                     "table dword {dword}"
                 );
             });
+        }
+    }
+
+    /// With its part on, three dwords read through a typed view of a table are three elements of a
+    /// view of single dwords, and the host is told the place; without it one element.
+    #[test]
+    fn three_dwords_of_a_typed_view_are_read_one_by_one() {
+        use super::super::parts::{Part, TEST_PART};
+        for on in [false, true] {
+            let mut body = vec![vop1(0x001, 5, 135)]; // element 7
+            let mut descriptor = s_load_dwordx4(12, 4);
+            descriptor[1] |= 480 * 4;
+            body.extend(descriptor);
+            body.extend(mubuf(0x02, 0, 5, 12, true, 0));
+            TEST_PART.set(Some(on.then_some(Part::BoxDwords)));
+            build_cs_with_table_entry(&body, false, Some(480 | 1 << 31), |lowered| {
+                let access = ("dx.op.bufferLoad.f32".to_owned(), [10, 0x409], None);
+                assert_eq!(lowered.typed_buffer_accesses, vec![access; if on { 3 } else { 1 }]);
+                let places = if on { vec![(1, 480 | super::super::BY_DWORDS)] } else { Vec::new() };
+                assert_eq!(lowered.half_views, places);
+            });
+            TEST_PART.set(None);
         }
     }
 
@@ -676,6 +733,7 @@ mod gpu {
     /// meshlet culling needs of its depth pyramid; with a sampler that clamps, the edge's texels.
     #[test]
     fn a_gather_at_a_level_reads_the_border_past_the_edge() {
+        let _one = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let warp = match device(true) {
             Ok(host) => host,
             Err(why) => return eprintln!("skipped: {why}"),

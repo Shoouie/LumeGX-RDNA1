@@ -61,8 +61,8 @@ impl Root {
             // A build tree: the launcher beside larp.exe in target\release.
             let target = dir.parent().unwrap_or(dir);
             let replace = target.join("shader-replace");
-            // Its data, cache and logs: the layer's own default folder (`%LOCALAPPDATA%\larp`), the
-            // one `play-rx5700xt.cmd` runs with, so the settings and the made pipelines are kept.
+            // Its data, cache and logs: the layer's own default folder (`%LOCALAPPDATA%\larp`), so
+            // the settings and the made pipelines are those of a start without the launcher.
             let home = std::env::var_os("LOCALAPPDATA").map_or_else(|| target.join("play"), |l| PathBuf::from(l).join("larp"));
             (
                 Some(Layer {
@@ -144,18 +144,45 @@ pub fn graphics_textures_bad(dir: &str) -> bool {
     std::fs::metadata(Path::new(dir.trim()).join(GRAPHICS_TEXTURES)).map_or(0, |m| m.len()) < GRAPHICS_TEXTURES_SIZE
 }
 
-/// The four parts of the version in `file`'s version resource; None where it has none.
-pub fn file_version(file: &Path) -> Option<[u16; 4]> {
-    use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW};
+/// `file`'s version resource, aligned for the structures read from it; None where it has none.
+fn version_data(file: &Path) -> Option<Vec<u64>> {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW};
     let name = wide_path(file);
-    // SAFETY: a terminated path; a buffer of the size asked for, aligned for the structure read
-    // from it; the pointer returned lies in it.
+    // SAFETY: a terminated path; a buffer of the size asked for.
     unsafe {
         let size = GetFileVersionInfoSizeW(name.as_ptr(), std::ptr::null_mut());
         let mut data = vec![0u64; (size as usize).div_ceil(8)];
-        if size == 0 || GetFileVersionInfoW(name.as_ptr(), 0, size, data.as_mut_ptr().cast()) == 0 {
+        (size != 0 && GetFileVersionInfoW(name.as_ptr(), 0, size, data.as_mut_ptr().cast()) != 0).then_some(data)
+    }
+}
+
+/// The product `file`'s version resource names, in its first language.
+pub fn product_name(file: &Path) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::VerQueryValueW;
+    let data = version_data(file)?;
+    let (mut at, mut len) = (std::ptr::null_mut(), 0u32);
+    // SAFETY: the resource read above, terminated names; each pointer returned lies in it, with `len` bytes
+    // (the languages) or characters (the name).
+    unsafe {
+        if VerQueryValueW(data.as_ptr().cast(), wide(r"\VarFileInfo\Translation").as_ptr(), &mut at, &mut len) == 0 || len < 4 {
             return None;
         }
+        let [lang, page] = at.cast::<[u16; 2]>().read_unaligned();
+        let name = format!(r"\StringFileInfo\{lang:04x}{page:04x}\ProductName");
+        if VerQueryValueW(data.as_ptr().cast(), wide(&name).as_ptr(), &mut at, &mut len) == 0 || len == 0 {
+            return None;
+        }
+        let text = std::slice::from_raw_parts(at.cast::<u16>(), len as usize);
+        Some(String::from_utf16_lossy(text).trim_end_matches('\0').trim().to_owned())
+    }
+}
+
+/// The four parts of the version in `file`'s version resource; None where it has none.
+pub fn file_version(file: &Path) -> Option<[u16; 4]> {
+    use windows_sys::Win32::Storage::FileSystem::{VS_FIXEDFILEINFO, VerQueryValueW};
+    let data = version_data(file)?;
+    // SAFETY: the resource read above; the pointer returned lies in it.
+    unsafe {
         let (mut at, mut len) = (std::ptr::null_mut(), 0u32);
         if VerQueryValueW(data.as_ptr().cast(), wide("\\").as_ptr(), &mut at, &mut len) == 0 || (len as usize) < size_of::<VS_FIXEDFILEINFO>() {
             return None;
@@ -487,11 +514,16 @@ pub fn end_processes(pids: &[u32]) -> Vec<u32> {
 
 /// Opens `target` (a page's address, a folder) the way Explorer would.
 pub fn open(target: &str) {
+    opens(target);
+}
+
+/// [`open`]; whether Windows took it (`ShellExecuteW` answers more than 32).
+pub fn opens(target: &str) -> bool {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     let (verb, what) = (wide("open"), wide(target));
     // SAFETY: terminated strings.
-    unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), what.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+    unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), what.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) as usize > 32 }
 }
 
 /// An Explorer window with `file` selected.
@@ -695,6 +727,17 @@ pub fn stamp_now() -> String {
     format!("{:04}{:02}{:02}-{:02}{:02}{:02}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
 }
 
+/// A console program for a test, without a window. The launcher and its tests have no console, so
+/// Windows opens one for each such child, and Windows Terminal keeps it on the desktop.
+#[cfg(test)]
+pub fn quiet(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut command = std::process::Command::new(program);
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -863,7 +906,7 @@ mod tests {
         assert_eq!(first("larp.exe --lang pt settings export").as_deref(), Some("settings"));
         assert_eq!(first("larp.exe --lang pt run D:\\x").as_deref(), Some("run"));
         // Read from a process that runs: under another name, so that no other test takes it for a game.
-        let mut wait = std::process::Command::new("cmd").args(["/c", "ping -n 3 127.0.0.1 >nul"]).spawn().unwrap();
+        let mut wait = quiet("cmd").args(["/c", "ping -n 3 127.0.0.1 >nul"]).spawn().unwrap();
         let line = command_line(wait.id());
         let _ = wait.kill();
         let _ = wait.wait();

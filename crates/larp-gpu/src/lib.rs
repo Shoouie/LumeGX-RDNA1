@@ -59,27 +59,31 @@ pub mod cardmem;
 mod commitmem;
 mod shortmem;
 #[cfg(test)]
+mod rootreads;
+#[cfg(test)]
+mod softdevice;
+#[cfg(test)]
 mod bounds;
 #[cfg(test)]
 mod nulltiles;
 #[cfg(test)]
-mod evictcard;
-#[cfg(test)]
 mod slotcard;
+mod slotscan;
 mod budgets;
 mod hostmem;
 mod poolheap;
 mod seat;
-mod twinaway;
 mod ownedslab;
 mod uppack;
 mod truebytes;
 mod upscalerinput;
+mod upscalerlib;
 pub mod awake;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
 mod passes;
+mod passgate;
 pub mod pager;
 pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
@@ -92,13 +96,31 @@ pub mod slotfree;
 pub mod recfree;
 /// Diagnostics: the title's choice of the local lights given a shadow slot, and its cap.
 pub mod shadowslots;
+/// Which of the switches that save time are on, in one line.
+pub mod speedset;
+mod memsaves;
+/// Kept shadow maps for lamps marked "moving" that stand still.
+pub mod lampmaps;
 /// Diagnostics: what each host descriptor shows, and those that show a destroyed object.
 mod shows;
+/// Diagnostics: places read as a buffer that name a texture, and the other way round.
+#[cfg(feature = "diagnostics")]
+mod asbuffer;
 /// Diagnostics: the slots a material's texture-index table names, by what each names.
 #[cfg(feature = "diagnostics")]
 pub mod tableslots;
 pub mod bvh;
 pub mod scenepass;
+pub mod swrt;
+pub mod swrtfigure;
+mod swrtstreet;
+mod lightset;
+mod swrtsun;
+mod swrttitle;
+mod swrtfill;
+mod swrtworld;
+pub mod rtbooks;
+pub mod rthold;
 mod spared;
 pub mod dlss;
 pub mod dlssfg;
@@ -115,6 +137,7 @@ mod fgdrain;
 mod fgpace;
 mod fgplace;
 mod fgrate;
+pub mod fgscope;
 mod fgshots;
 mod hairtables;
 #[cfg(test)]
@@ -151,6 +174,8 @@ mod missing;
 mod texwrong;
 mod aheadlist;
 mod lostlist;
+pub mod losslearned;
+mod lostlook;
 pub use insist::Insisting;
 pub mod descriptor;
 pub mod device;
@@ -168,6 +193,8 @@ mod fillclose;
 mod fillorder;
 mod formatviews;
 mod freedtex;
+mod bufferbook;
+mod smallkeep;
 mod smallmem;
 mod smallpool;
 mod halves;
@@ -193,6 +220,7 @@ mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
+pub mod inputage;
 pub mod reflex;
 pub mod records_learned;
 pub mod regions;
@@ -206,6 +234,7 @@ pub mod shader_cache;
 #[cfg(test)]
 mod shader_manifest;
 pub mod shader_replace;
+mod shaderparts;
 pub mod sharpen;
 mod ambient;
 mod screenprobes;
@@ -238,29 +267,34 @@ mod picturesize;
 mod firstchain;
 pub mod firsttargets;
 mod tearing;
+mod screenrate;
 mod stall;
 mod stressmap;
-mod stutter;
+mod shown;
+pub mod stutter;
+mod slowframes;
 pub mod streamed;
 pub mod tablefill;
 #[allow(dead_code)] // (Storage first: its users follow in the same change.)
 mod tablespans;
 mod tabledirect;
 mod nodevice;
+mod optiscaler;
+mod guests;
 mod vmcalls;
 mod watch;
 pub mod wcheap;
 pub mod wcdemand;
-pub mod heapdemand;
 #[cfg(feature = "diagnostics")]
 mod writers;
 
 pub use host::{
     HostAdapter, host_adapter, nvidia_card,
     WindowMessageHandler, alt_enter, ask_borderless, borderless_status, dispatch_presenter_message, dred_after_crash, name_window,
-    on_every_report, on_failure, on_frame_thread, on_presenter_message, on_report, window_name,
+    on_every_report, on_failure, on_failure_ahead, on_frame_thread, on_presenter_message, on_report, window_name,
 };
 pub use hostmem::{steady_card_bytes, steady_card_use, title_wc_heap};
+pub use optiscaler::player_chose as frame_generation_picked;
 pub use uploadheaps::proxy as other_dxgi;
 pub use nodevice::no_device;
 

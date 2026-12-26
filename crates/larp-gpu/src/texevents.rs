@@ -3124,6 +3124,15 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) -> bool {
     made
 }
 
+/// Whether `hosted` waits behind `handle`'s entry ([`handle_shows`]) and that one shows a texture whose
+/// copies were sent: then the handle has something to show for as long as `hosted`'s are not.
+pub(crate) fn waits_behind(handle: u64, hosted: &Arc<Hosted>) -> bool {
+    with_registry(|r| {
+        r.entries.get(&handle).is_some_and(|e| e.hosted.sent.load(Relaxed) != 0 && e.hosted.made().is_some())
+            && r.waiting.get(&handle).is_some_and(|w| w.iter().any(|e| Arc::ptr_eq(&e.hosted, hosted)))
+    })
+}
+
 /// The title slots whose host slot shows a texture of the entry at
 /// `address` (a mip handle's, `crate::mips`).
 pub(crate) fn slots_showing(address: u64) -> Vec<u64> {

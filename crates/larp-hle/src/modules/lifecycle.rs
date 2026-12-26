@@ -211,7 +211,7 @@ fn hook(hwnd: HWND) {
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
     super::theme::apply(hwnd);
-    super::gameinput::mnk::register_raw_mouse(hwnd);
+    super::gameinput::mnk::window(hwnd);
 }
 
 /// Mouse and keyboard's share of the window's messages
@@ -221,19 +221,19 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
     if !mnk::enabled() {
         return None;
     }
+    super::gameinput::rawmouse::came(message, (!mnk::mouse_captured()).then_some(super::gameinput::mouse::Free::LetGo));
     match message {
         wm::WM_INPUT if mnk::mouse_captured() => {
-            mnk::on_raw_input(lparam);
+            mnk::on_motion(hwnd, message, lparam);
             return Some(0);
         }
+        wm::WM_MOUSEMOVE if mnk::mouse_captured() => mnk::on_motion(hwnd, message, lparam),
         wm::WM_SETCURSOR if mnk::native_mouse_enabled() && (lparam & 0xffff) == wm::HTCLIENT as isize => {
-            // SAFETY: plain cursor calls on the window's thread.
-            unsafe {
-                wm::SetCursor(if mnk::mouse_captured() {
-                    std::ptr::null_mut()
-                } else {
-                    wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)
-                });
+            let captured = mnk::mouse_captured();
+            super::gameinput::rawmouse::show(!captured);
+            if !captured {
+                // SAFETY: plain calls on the window's thread.
+                unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
             }
             return Some(1);
         }
@@ -244,7 +244,7 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
             }
         }
         wm::WM_KILLFOCUS | wm::WM_NCDESTROY => mnk::on_focus_lost(),
-        wm::WM_MOVE | wm::WM_SIZE => mnk::refresh_cursor_clip(hwnd),
+        wm::WM_MOVE | wm::WM_SIZE => mnk::on_window_changed(hwnd),
         wm::WM_KEYDOWN if (lparam & (1 << 30)) == 0 => match wparam as u32 {
             mnk::VK_TOGGLE => {
                 mnk::toggle_capture();
@@ -270,6 +270,7 @@ extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     say_window(message, wparam);
+    crate::nativekeys::feed(message, wparam, lparam);
     // A user close (close button, Alt+F4, window or taskbar menu); a
     // console title never sees one, nor a WM_CLOSE from it.
     if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
@@ -372,7 +373,7 @@ impl Told {
                 "window: closed by the player (its button, Alt+F4 or its menu)".to_owned()
             }
             wm::WM_CLOSE => "window: asked to close by another program (the task manager, Windows)".to_owned(),
-            wm::WM_ENDSESSION if wparam != 0 => "window: Windows ends the session (shut down, restarted or signed out)".to_owned(),
+            wm::WM_ENDSESSION if wparam != 0 => larp_core::runlog::SESSION.to_owned(),
             _ => return None,
         };
         self.said += 1;

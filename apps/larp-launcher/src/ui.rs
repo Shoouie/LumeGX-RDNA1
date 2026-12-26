@@ -12,10 +12,11 @@ use eframe::egui::{self, Align, Align2, Color32, CornerRadius, FontFamily, FontI
 
 use crate::paths::{self, Ask, GameExe, Kind, Root};
 use crate::settings::Settings;
+use crate::drivers;
 use crate::system::{self, Hardware, RES_SIZES};
 use crate::texts::{Lang, fmt, text};
 use crate::update::{self, Progress, Release};
-use crate::{deps, lab, play, profiles, services, settings_check, support};
+use crate::{deps, lab, play, profiles, rdnative, services, settings_check, support};
 
 mod ui_colors {
     use eframe::egui::Color32;
@@ -244,6 +245,10 @@ enum Then {
     Report(services::Crash, String),
     /// The suggestion's changes, applied.
     Reco(Vec<(&'static str, String)>),
+    /// A page opened in the browser.
+    Page(&'static str),
+    /// Never told of this version of the graphics driver again.
+    DriverNever(String),
     /// PLAY again from its check number `n` (see [`App::play`]).
     Play(u8),
     /// The start with files of two releases in the folder all the same.
@@ -255,7 +260,7 @@ enum Then {
     Update(Release),
     ClearCache,
     Reset,
-    /// Smoother frame generation on, its warning read.
+    /// The separate queue for frame generation on, its warning read.
     FgQueue,
     /// The settings files cleaned (or reset), and the unknown variables out of the launcher's list.
     CheckFix(bool, Vec<String>),
@@ -269,6 +274,22 @@ enum Then {
     Steam(SteamWork),
     /// The window closed though DLLs are being installed.
     CloseAnyway,
+    /// The experimental driver extension's caution accepted: it is checked, and on if it can be used.
+    ExtensionOn,
+    ExtensionRemove,
+    /// It is turned off after a crash with it; then the report is asked about, in these words.
+    ExtensionOff(String, services::Crash, String),
+}
+
+/// The damaged files a crash message names, a line each: five at most, then how many more (`more`).
+fn named_files(files: &[String], more: &str) -> String {
+    const NAMED: usize = 5;
+    let mut said = files.iter().take(NAMED).cloned().collect::<Vec<_>>().join("\n");
+    if files.len() > NAMED {
+        said.push('\n');
+        said.push_str(&fmt(more, &[&(files.len() - NAMED).to_string()]));
+    }
+    said
 }
 
 /// Whether a log of `when` that says the card was full is told of with the upscaler at `now`, after
@@ -343,6 +364,8 @@ pub struct App {
     has_rtx: bool,
     hw: Option<Hardware>,
     hw_rx: Option<Receiver<Hardware>>,
+    /// The graphics driver is to be looked at once the player has nothing else before them.
+    driver_waits: bool,
     page: usize,
     frames: u32,
     check: Check,
@@ -398,9 +421,15 @@ pub struct App {
     /// The window closes whatever is under way: the player said so.
     leaving: bool,
     /// A report's zip (none: no logs) and its address, while they are made.
-    report_rx: Option<Receiver<(Option<PathBuf>, String)>>,
+    report_rx: Option<Receiver<(Option<PathBuf>, services::Report)>>,
     /// NVIDIA's shader heap being set: its size after, in MiB.
     nv_rx: Option<Receiver<Option<u32>>>,
+    /// The experimental driver extension being checked on a thread of its own, and what for.
+    extension_rx: Option<(rdnative::Ask, Receiver<Result<rdnative::Checked, rdnative::Stop>>)>,
+    /// Its latest release being looked up; true: quietly, for the page's hint.
+    extension_look: Option<(bool, Receiver<Result<String, String>>)>,
+    /// The download under way is its first here: then the player is asked whether to turn it on.
+    extension_new: bool,
     /// Another folder's saves being copied: robocopy's code, and that folder.
     saves_rx: Option<(PathBuf, Receiver<i32>)>,
     /// LumeGX on the player's Discord profile while this window is open (`App::on_discord`).
@@ -448,6 +477,7 @@ impl App {
             news: News::default(),
             trophies: Trophies::default(),
             play_first: false,
+            driver_waits: true,
             gallery: None,
             console_icons: None,
             hero: None,
@@ -475,6 +505,9 @@ impl App {
             leaving: false,
             report_rx: None,
             nv_rx: None,
+            extension_rx: None,
+            extension_look: None,
+            extension_new: false,
             saves_rx: None,
             discord: Default::default(),
             s,
@@ -663,7 +696,9 @@ impl App {
         }
         if answer.is_none() {
             // What cannot be taken back is answered by its button only.
-            let by_button = matches!(d.yes, Then::Update(_) | Then::LabProgress(_) | Then::EndGame(_) | Then::Reset | Then::FgQueue | Then::ClearCache | Then::CloseAnyway);
+            let by_button = matches!(d.yes, Then::Update(_) | Then::LabProgress(_) | Then::EndGame(_) | Then::Reset | Then::FgQueue | Then::ClearCache | Then::CloseAnyway | Then::ExtensionOn | Then::ExtensionRemove)
+                // (It comes up some time after the window: that Enter was meant for PLAY.)
+                || matches!(d.three, Some((_, Then::DriverNever(_))));
             let enter = ctx.input_mut(take_enter) && !by_button;
             if enter {
                 answer = Some(1);
@@ -698,6 +733,15 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Then::Deps(sets) => self.start_task(Work::Deps(sets)),
+            Then::ExtensionOn => {
+                self.s.set("rdnative_agreed", "on");
+                self.turn_extension_on();
+            }
+            Then::ExtensionRemove => self.remove_extension(),
+            Then::ExtensionOff(ask, crash, when) => {
+                self.s.set("rdnative", "off");
+                self.ask(ask, Kind::Warning, Then::Report(crash, when));
+            }
             Then::Saves(None) => self.s.set("saves_import", "declined"),
             Then::Saves(Some(folder)) => self.import_saves(&folder),
             Then::Report(crash, when) => self.report(Some((&crash, &when))),
@@ -710,6 +754,8 @@ impl App {
                 let gone: Vec<String> = profiles::decode(&before).into_iter().map(|(k, _)| k).filter(|k| !now.iter().any(|(n, _)| n == k)).collect();
                 self.write_title_options(&gone);
             }
+            Then::Page(url) => paths::open(url),
+            Then::DriverNever(version) => self.s.set("driver_told", format!("{version}|never")),
             Then::Play(n) => self.play(ctx, n),
             Then::EndGame(pids) => {
                 let left = paths::end_processes(&pids);
@@ -827,6 +873,7 @@ impl App {
         }
         self.offer_deps();
         self.offer_saves();
+        self.offer_extension_loss();
         self.offer_crash();
         self.offer_lighter();
         self.send_logs();
@@ -956,6 +1003,7 @@ impl App {
         }
         // Read now: a PLAY pressed next begins the log anew.
         let ended = support::ended(&layer, sent);
+        let extension = rdnative::said_in_log(&layer);
         let hw = self.hw.clone();
         let game = self.root.version.clone();
         let (tx, rx) = channel();
@@ -965,7 +1013,7 @@ impl App {
         std::thread::spawn(move || {
             let hw = hw.unwrap_or_else(|| system::hardware(Some(&layer)));
             let (card, system) = system::report_lines(&hw);
-            let about = support::About { launcher: update::VISTA.to_owned(), game, card, system, ended };
+            let about = support::About { launcher: update::VISTA.to_owned(), game, card, system, extension, ended };
             let done = support::send(&layer, &install, reason, &about, &stop)
                 .map(|()| log_time)
                 .map_err(|e| format!("{e:#}"));
@@ -981,6 +1029,60 @@ impl App {
         done
     }
 
+    /// The card was refused, `cards` being those the layer named, before a start (a question) or
+    /// after one: where a newer driver is the cure, the one found and the one needed, with its
+    /// maker's page a click away; that none is, where the card is `too_old`.
+    fn tell_refused(&mut self, cards: &[String], too_old: Option<String>, after: bool) {
+        self.driver_waits = false;
+        // Without the packaged D3D12 any driver is refused.
+        let packaged = play::has_agility(self.root.layer.as_ref());
+        let driver = packaged.then(|| system::old_driver(cards)).flatten();
+        self.say_refused(driver, too_old.filter(|_| packaged), after);
+    }
+
+    fn say_refused(&mut self, driver: Option<system::Driver>, too_old: Option<String>, after: bool) {
+        let kind = if after { Kind::Error } else { Kind::Warning };
+        match driver {
+            Some(d) => {
+                let labels = [fmt(self.t("b_card_page"), &[d.maker.name()]), self.t("b_card_anyway").to_owned(), self.t("b_card_close").to_owned()];
+                self.ask_three(system::driver_words(&d, self.lang), kind, labels, Then::Page(d.maker.page()), Then::Play(3), Then::Nothing);
+            }
+            None => {
+                let words = too_old.map_or_else(|| self.t("m_card").to_owned(), |card| system::too_old_words(&card, self.lang));
+                if after { self.say(words, kind) } else { self.ask(format!("{words}\n\n{}", self.t("m_card_anyway")), kind, Then::Play(3)) }
+            }
+        }
+    }
+
+    /// An old graphics driver, told of before anything fails: once, then not for a week, and never in the way of a
+    /// start or over a running game.
+    fn offer_driver(&mut self) {
+        if !self.driver_waits || self.frames <= 3 || self.play_first || self.game_rx.is_some() || !self.dialogs.is_empty() {
+            return;
+        }
+        let Some(hw) = &self.hw else { return };
+        self.driver_waits = false;
+        let Some(found) = hw.driver.clone().filter(drivers::Found::tells) else { return };
+        // (Without the packaged D3D12 any driver is refused.)
+        if paths::game_running() || (found.refused && !play::has_agility(self.root.layer.as_ref())) {
+            return;
+        }
+        let now = crate::community::now() as i64;
+        if !drivers::is_due(self.s.get("driver_told"), &found.driver.version, now) {
+            return;
+        }
+        self.s.set("driver_told", format!("{}|{now}", found.driver.version));
+        let _ = self.keep();
+        self.say_old_driver(&found);
+    }
+
+    fn say_old_driver(&mut self, found: &drivers::Found) {
+        let (d, lang) = (&found.driver, self.lang);
+        let words = if found.refused { system::driver_words(d, lang) } else { system::old_words(found, lang) };
+        let labels = [fmt(self.t("b_card_page"), &[d.maker.name()]), self.t("b_driver_never").to_owned(), self.t("b_not_now").to_owned()];
+        self.ask_three(words, Kind::Warning, labels, Then::Page(d.maker.page()), Then::DriverNever(d.version.clone()), Then::Nothing);
+    }
+
     fn offer_crash(&mut self) {
         let Some(crash) = services::last_crash(self.root.layer.as_ref()) else { return };
         if self.s.get("crash_seen").parse::<i64>().unwrap_or(0) >= crash.when {
@@ -994,7 +1096,8 @@ impl App {
             && support::play_log_start(layer).is_some_and(|start| crash.when >= start)
             && services::card_refused(layer)
         {
-            self.say(self.t("m_card"), Kind::Error);
+            let (cards, too_old) = (services::cards_refused(layer), services::card_too_old(layer));
+            self.tell_refused(&cards, too_old, true);
             return;
         }
         let mut what = crash.what.clone();
@@ -1002,8 +1105,16 @@ impl App {
             what = what.chars().take(300).collect::<String>() + "...";
         }
         let when = paths::local_time(crash.when);
-        let ask = match &crash.file {
-            Some(file) => fmt(
+        let ask = match crash.files.as_slice() {
+            [_, _, ..] => fmt(
+                self.tr(
+                    "El juego se cerró con un error el {0}, y se encontraron dañados varios archivos del juego:\n\n{1}\n\nEs la causa más probable. Copia de nuevo estos archivos desde una copia completa del juego; LumeGX no puede repararlos. Cuando son varios, la causa puede ser una copia defectuosa, la unidad o la memoria (RAM) del PC: si vuelve a ocurrir, conviene copiar el juego entero de nuevo y comprobar la unidad y la memoria.\n\n¿Informar igualmente?",
+                    "O jogo fechou com um erro em {0}, e vários arquivos do jogo foram encontrados danificados:\n\n{1}\n\nEssa é a causa mais provável. Copie esses arquivos de novo de uma cópia completa do jogo; o LumeGX não pode consertá-los. Quando são vários, a origem pode ser uma cópia ruim, o disco ou a memória (RAM) do PC: se acontecer de novo, vale copiar o jogo inteiro outra vez e testar o disco e a memória.\n\nRelatar mesmo assim?",
+                    "The game closed with an error on {0}, and several files of the game were found damaged:\n\n{1}\n\nThat is most likely the cause. Copy these files again from a complete copy of the game; LumeGX cannot repair them. With several, a bad copy, the drive or the PC's memory (RAM) can be behind it: if it happens again, it is worth copying the whole game again and testing the drive and the memory.\n\nReport it all the same?",
+                ),
+                &[&when, &named_files(&crash.files, self.tr("y {0} más", "e mais {0}", "and {0} more"))],
+            ),
+            [file] => fmt(
                 self.tr(
                     "El juego se cerró con un error el {0}, y se encontró dañado un archivo del juego:\n\n{1}\n\nEs la causa más probable. Copia de nuevo este archivo desde una copia completa del juego; LumeGX no puede repararlo.\n\n¿Informar igualmente?",
                     "O jogo fechou com um erro em {0}, e um arquivo do jogo foi encontrado danificado:\n\n{1}\n\nEssa é a causa mais provável. Copie esse arquivo de novo de uma cópia completa do jogo; o LumeGX não pode consertá-lo.\n\nRelatar mesmo assim?",
@@ -1011,7 +1122,15 @@ impl App {
                 ),
                 &[&when, file],
             ),
-            None => match &crash.foreign {
+            [] if crash.memory.is_some() => fmt(
+                self.tr(
+                    "El juego se cerró con un error el {0}. Poco antes, Windows se quedó sin memoria: en este PC puede repartir {1} GB en total (RAM y archivo de paginación).\n\nEs la causa más probable. Antes de jugar, cierra otros programas, primero los navegadores. Te recomendamos también {2} y reiniciar Windows.\n\n¿Informar igualmente?",
+                    "O jogo fechou com um erro em {0}. Pouco antes, o Windows ficou sem memória: neste PC ele pode dar {1} GB no total (RAM e arquivo de paginação).\n\nEssa é a causa mais provável. Antes de jogar, feche outros programas, primeiro os navegadores.\n\nComo resolver: {2}, depois reinicie o Windows.\n\nRelatar mesmo assim?",
+                    "The game closed with an error on {0}. Shortly before, Windows had run out of memory: on this PC it can give {1} GB in all (RAM and page file).\n\nThat is most likely the cause. Before you play, close other programs, browsers first.\n\nFix: {2}, then restart Windows.\n\nReport it all the same?",
+                ),
+                &[&when, &system::n0(crash.memory.unwrap_or(0) as f64 / 1024.0, self.lang), &system::page_file_step(self.lang)],
+            ),
+            [] => match &crash.foreign {
                 Some(file) => fmt(
                     self.tr(
                         "El juego se cerró con un error el {0}, en un archivo que no es de LumeGX ni del juego:\n\n{1}\n\nEs de un mod o de otro programa (un overlay, por ejemplo). Quítalo o cierra ese programa y prueba de nuevo.\n\n¿Informar igualmente?",
@@ -1020,9 +1139,53 @@ impl App {
                     ),
                     &[&when, file],
                 ),
+                None if services::is_freeze(&what) => fmt(
+                    self.tr(
+                        "El juego se congeló el {0}: su ventana dejó de responder y Windows lo cerró. El juego no pudo escribir ningún error.\n\n¿Crear un ZIP de los registros e informar? Se abrirá en el navegador un informe de GitHub ya rellenado: arrastra el ZIP a él y envíalo.",
+                        "O jogo travou em {0}: a janela parou de responder e o Windows o fechou. O jogo não conseguiu registrar nenhum erro.\n\nGerar o zip dos logs e relatar? Um relato no GitHub abre no navegador já preenchido: arraste o zip para ele e envie.",
+                        "The game froze on {0}: its window no longer answered, and Windows closed it. The game could write no error of its own.\n\nMake a zip of the logs and report it? A report on GitHub opens in your browser, filled in: drag the zip into it and send.",
+                    ),
+                    &[&when],
+                ),
                 None => fmt(self.t("m_crash_found"), &[&when, &what]),
             },
         };
+        let next = match crash.next.as_deref() {
+            Some("copies") => Some(self.tr(
+                "La tarjeta gráfica se perdió mientras se copiaban datos a ella. Desde el próximo inicio, LumeGX los copia de otra manera, sin que tengas que hacer nada. Si el juego vuelve a cerrarse así, prueba a reiniciar Windows; puede ayudar.",
+                "A placa de vídeo foi perdida enquanto dados eram copiados para ela. A partir do próximo início, o LumeGX copia de outra maneira, sozinho. Se o jogo fechar assim de novo, tente reiniciar o Windows; pode ajudar.",
+                "The graphics card was lost while data was being copied to it. From the next start on LumeGX copies in another way, by itself. If the game closes like this again, try restarting Windows; it may help.",
+            ).to_owned()),
+            Some("restart") => Some(self.tr(
+                "La tarjeta gráfica se perdió otra vez en el mismo punto, también con la otra manera de copiar. Prueba a reiniciar Windows; puede ayudar.",
+                "A placa de vídeo foi perdida de novo no mesmo ponto, também com a outra maneira de copiar. Tente reiniciar o Windows; pode ajudar.",
+                "The graphics card was lost at the same place again, with the other way of copying too. Try restarting Windows; it may help.",
+            ).to_owned()),
+            Some(place @ ("windows" | "light")) => {
+                let draws = self.tr(
+                    "La tarjeta gráfica se perdió más de una vez en el mismo punto. Desde el próximo inicio, LumeGX dibuja ese punto de otra manera, sin que tengas que hacer nada.",
+                    "A placa de vídeo foi perdida mais de uma vez no mesmo ponto. A partir do próximo início, o LumeGX desenha esse ponto de outra maneira, sozinho.",
+                    "The graphics card was lost at the same place more than once. From the next start on LumeGX draws that place in another way, by itself.",
+                );
+                // (The light's programs are made again for it.)
+                let longer = self.tr(
+                    "El próximo inicio tardará más, solo una vez.",
+                    "O próximo início demora mais, só uma vez.",
+                    "The next start takes longer, once.",
+                );
+                Some(if place == "light" { format!("{draws} {longer}") } else { draws.to_owned() })
+            }
+            _ => None,
+        };
+        let ask = next.map_or(ask.clone(), |next| format!("{next}\n\n{ask}"));
+        // In a run with RDNative: off by one click.
+        let ran = self.s.get("rdnative_ran").parse::<i64>().unwrap_or(0);
+        if ran > 0 && crash.when >= ran && rdnative::on(&self.s, self.root.layer.as_ref()) {
+            let labels = ["b_yes", "rdn_turn_off", "b_no"].map(|key| self.t(key).to_owned());
+            let off = Then::ExtensionOff(ask.clone(), crash.clone(), when.clone());
+            self.ask_three(format!("{ask}\n\n{}", self.t("rdn_was_on")), Kind::Warning, labels, Then::Report(crash, when), off, Then::Nothing);
+            return;
+        }
         self.ask(ask, Kind::Warning, Then::Report(crash, when));
     }
 
@@ -1067,7 +1230,9 @@ impl App {
             let (card, pc) = system::report_lines(&hw);
             let swaps = swaps.unwrap_or_else(|| deps::all_swapped(&layer.bin));
             let crash = crash.as_ref().map(|(crash, when)| (crash, when.as_str()));
-            let _ = tx.send((zip, services::report_url(crash, &version, &card, &pc, &deps::report_line(&swaps))));
+            let extension = rdnative::said_in_log(&layer).map(|said| format!("RDNative: {said}"));
+            let dlls = extension.into_iter().chain(Some(deps::report_line(&swaps)).filter(|l| !l.is_empty())).collect::<Vec<_>>().join("; ");
+            let _ = tx.send((zip, services::report(crash, &version, &card, &pc, &dlls)));
         });
         self.report_rx = Some(rx);
     }
@@ -1085,7 +1250,7 @@ impl App {
             }
         };
         self.report_rx = None;
-        let (zip, url) = made;
+        let (zip, report) = made;
         if let Some(zip) = &zip {
             paths::show_in_folder(zip);
         }
@@ -1094,7 +1259,18 @@ impl App {
             Some(zip) if paths::copy_file(&zip) => self.say(self.t("m_zip_copied"), Kind::Info),
             Some(_) => {}
         }
-        paths::open(&url);
+        if !services::open_report(&report, paths::opens) {
+            // (A dialog's text can be selected and copied.)
+            let text = fmt(
+                self.tr(
+                    "La página del informe no se abrió. Abre esta dirección en tu navegador, y selecciona y copia el texto de abajo (Ctrl+C) en el informe:\n\n{0}\n\n{1}",
+                    "A página do relato não abriu. Abra este endereço no navegador, e selecione e copie o texto abaixo (Ctrl+C) para o relato:\n\n{0}\n\n{1}",
+                    "The report's page did not open. Open this address in your browser, and select and copy the text below (Ctrl+C) into the report:\n\n{0}\n\n{1}",
+                ),
+                &[&format!("{}/issues/new?template=bug_report.yml", paths::REPO_URL), &report.text],
+            );
+            self.say(text, Kind::Warning);
+        }
     }
 
     /// What [`crate::recovery::recover`] did at the start.
@@ -1450,8 +1626,8 @@ impl App {
     // ---- PLAY ----
 
     /// PLAY from its check `from` on: 0 the game's file, 1 the memory, 2 the Agility SDK and the card, 3
-    /// a game already running, 4 NVIDIA's shader heap, 5 the start. A question stops it; its
-    /// Yes goes on from the next check.
+    /// a game already running, 4 NVIDIA's shader heap, 5 the experimental driver extension, 6 the start. A question
+    /// stops it; its Yes goes on from the next check.
     fn play(&mut self, ctx: &egui::Context, from: u8) {
         if self.updating() {
             return;
@@ -1462,6 +1638,10 @@ impl App {
             return;
         }
         if self.nv_rx.is_some() {
+            return;
+        }
+        if self.extension_busy() {
+            self.say(self.t("rdn_busy"), Kind::Info);
             return;
         }
         if self.saves_rx.is_some() {
@@ -1559,8 +1739,8 @@ impl App {
         }
         // Said before the start, and the start still the player's: the driver may have changed since
         // the launcher looked.
-        if from <= 2 && self.hw.as_ref().is_some_and(|h| h.card_refused) {
-            self.ask(format!("{}\n\n{}", self.t("m_card"), self.t("m_card_anyway")), Kind::Warning, Then::Play(3));
+        if from <= 2 && let Some(cards) = self.hw.as_ref().filter(|h| h.card_refused).map(|h| (h.refused.clone(), h.too_old.clone())) {
+            self.tell_refused(&cards.0, cards.1, false);
             return;
         }
         if from <= 3 {
@@ -1575,6 +1755,13 @@ impl App {
             }
         }
         if from <= 4 && self.nv_heap(&layer) {
+            return;
+        }
+        // Checked before every start: the driver, the card or the folder may have changed. It goes on from its answer.
+        if from <= 5 && rdnative::on(&self.s, Some(&layer)) {
+            if !self.offer_extension_loss() {
+                self.check_extension(rdnative::Ask::Start);
+            }
             return;
         }
         let _ = self.keep();
@@ -1623,6 +1810,196 @@ impl App {
         let ask = if again { format!("{}\n\n{}", self.t("m_nv_heap_crash"), self.t("m_nv_heap")) } else { self.t("m_nv_heap").to_owned() };
         self.ask_or(ask, Kind::Info, Then::NvHeap(true), Then::NvHeap(false));
         true
+    }
+
+    // ---- the experimental driver extension ----
+
+    /// How this PC's card stands to it; none where it is not offered.
+    fn extension_tier(&self) -> Option<rdnative::Tier> {
+        rdnative::OFFERED.then(|| self.hw.as_ref().and_then(|hw| rdnative::tier(&hw.gpu)))?
+    }
+
+    /// Whether it is being fetched or checked.
+    fn extension_busy(&self) -> bool {
+        self.extension_rx.is_some() || matches!(self.task.as_ref().map(|t| &t.work), Some(Work::Deps(sets)) if sets.contains(&deps::Set::RdNative))
+    }
+
+    /// The latest release fetched because the player asked for it: the first one here leads to the question whether to
+    /// turn it on, a later one takes the place of the one that is here.
+    fn get_extension(&mut self) {
+        if self.task.is_some() || self.extension_rx.is_some() {
+            return;
+        }
+        self.extension_new = self.root.layer.as_ref().is_some_and(|l| rdnative::installed(&l.bin).is_none());
+        self.start_task(Work::Deps(vec![deps::Set::RdNative]));
+    }
+
+    /// Whether there is a newer one: asked by the player, or `quiet`ly by its page, at most once a day and not where the
+    /// player wants no looking for updates. It only tells.
+    fn look_for_extension(&mut self, quiet: bool) {
+        let now = paths::unix_now();
+        let looked = self.s.get("rdnative_looked").parse::<i64>().unwrap_or(0);
+        if self.extension_look.is_some() || (quiet && (!self.s.on("update_check") || self.game_was_running || (now - looked).abs() < 24 * 3600)) {
+            return;
+        }
+        self.s.set("rdnative_looked", now.to_string());
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(rdnative::latest().map_err(|e| format!("{e:#}")));
+        });
+        self.extension_look = Some((quiet, rx));
+    }
+
+    fn poll_extension_look(&mut self) {
+        let Some((quiet, rx)) = &self.extension_look else { return };
+        let (quiet, found) = match rx.try_recv() {
+            Ok(found) => (*quiet, found),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(_) => (true, Err(String::new())),
+        };
+        self.extension_look = None;
+        match found {
+            Ok(tag) => {
+                self.s.set("rdnative_newest", tag.clone());
+                let Some((layer, have)) = self.root.layer.as_ref().and_then(|l| Some((l, rdnative::installed(&l.bin)?))) else { return };
+                if quiet || rdnative::newer(&tag, &have).is_some() {
+                } else if have.whole(&layer.bin) {
+                    self.say(fmt(self.t("rdn_newest"), &[&have.version]), Kind::Info);
+                } else {
+                    // Files of it are missing: the player was told that this fetches them again.
+                    self.get_extension();
+                }
+            }
+            Err(_) if quiet => {}
+            Err(e) => self.extension_not_got(e),
+        }
+    }
+
+    fn extension_not_got(&mut self, e: String) {
+        match rdnative::quiet(&e) {
+            Some(key) => self.say(fmt(self.t(key), &[rdnative::LEAST]), Kind::Info),
+            None => self.say(e, Kind::Warning),
+        }
+    }
+
+    /// The player turns it on: its caution first, once, then its check, whose answer decides.
+    fn turn_extension_on(&mut self) {
+        if paths::game_running() {
+            self.say(self.t("m_close_game"), Kind::Warning);
+        } else if rdnative::waits_for_restart(&self.s) {
+            self.say(self.t("rdn_restart"), Kind::Warning);
+        } else if !self.s.on("rdnative_agreed") {
+            self.ask(self.t("m_rdn_warn"), Kind::Warning, Then::ExtensionOn);
+        } else {
+            self.check_extension(if rdnative::lost(&self.s) > 0 { rdnative::Ask::OnAnew } else { rdnative::Ask::On });
+        }
+    }
+
+    fn check_extension(&mut self, ask: rdnative::Ask) {
+        let Some(layer) = self.root.layer.clone() else { return };
+        if self.extension_busy() || self.updating() {
+            self.say(self.t("rdn_busy"), Kind::Info);
+            return;
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(rdnative::check(&layer, ask));
+        });
+        self.extension_rx = Some((ask, rx));
+    }
+
+    fn poll_extension(&mut self, ctx: &egui::Context) {
+        // Never with Intel's frame generation, wherever that was chosen (the picker, a suggestion, a profile).
+        if self.s.on("rdnative") && self.s.get("frame_generation").starts_with("xess ") && rdnative::on(&self.s, self.root.layer.as_ref()) {
+            self.s.set("frame_generation", "off");
+            self.say(self.t("rdn_xess"), Kind::Warning);
+        }
+        let Some((ask, rx)) = &self.extension_rx else { return };
+        let done = match rx.try_recv() {
+            Ok(done) => done,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(_) => Err(rdnative::Stop::Failed("?".to_owned())),
+        };
+        let ask = *ask;
+        self.extension_rx = None;
+        self.extension_checked(ask, done, ctx);
+    }
+
+    /// Its check is `done`: it is on or the game starts with it, or it is off and the player is told why.
+    fn extension_checked(&mut self, ask: rdnative::Ask, done: Result<rdnative::Checked, rdnative::Stop>, ctx: &egui::Context) {
+        let start = ask == rdnative::Ask::Start;
+        let why = match done {
+            Ok(checked) if checked.verdict != rdnative::Verdict::No => {
+                if start {
+                    let before = self.game_started;
+                    self.play(ctx, 6);
+                    // Something else held the start up (saves being copied, say): nothing is left there without a game.
+                    if self.game_started == before {
+                        self.put_extension_away();
+                    }
+                    return;
+                }
+                self.put_extension_away();
+                self.s.set("rdnative", "on");
+                self.s.set("rdnative_lost", "0");
+                let mut text = fmt(self.t("rdn_on"), &[&checked.text]);
+                let own = rdnative::overridden(&self.s);
+                if !own.is_empty() {
+                    text.push_str(&format!("\n\n{}", fmt(self.t("rdn_vars"), &[&own.join("; ")])));
+                }
+                self.say(text, if checked.verdict == rdnative::Verdict::Warned { Kind::Warning } else { Kind::Info });
+                return;
+            }
+            Ok(checked) => checked.words(),
+            Err(stop) => stop.words(),
+        };
+        let why = fmt(self.t(why.0), &[&why.1]);
+        self.put_extension_away();
+        self.s.set("rdnative", "off");
+        if start {
+            self.ask(format!("{why}\n\n{}", self.t("rdn_start_without")), Kind::Warning, Then::Play(6));
+        } else {
+            self.say(why, Kind::Warning);
+        }
+    }
+
+    fn put_extension_away(&self) {
+        if let Some(layer) = &self.root.layer {
+            rdnative::put_away(&layer.bin);
+        }
+    }
+
+    /// The graphics card was lost in the last run with it: it is off, and the player is told so. False where it was not.
+    fn offer_extension_loss(&mut self) -> bool {
+        let Some(when) = self.root.layer.as_ref().and_then(|l| rdnative::loss(&self.s, l)) else { return false };
+        rdnative::take_loss(&mut self.s, when);
+        let _ = self.keep();
+        let key = if rdnative::waits_for_restart(&self.s) { "m_rdn_lost" } else { "m_rdn_lost_since" };
+        self.say(self.t(key), Kind::Warning);
+        true
+    }
+
+    fn remove_extension(&mut self) {
+        if paths::game_running() {
+            self.say(self.t("m_close_game"), Kind::Warning);
+            return;
+        }
+        let Some(layer) = self.root.layer.clone().filter(|_| !self.extension_busy()) else { return };
+        self.s.set("rdnative", "off");
+        // Another download is another choice: its caution is shown again.
+        self.s.set("rdnative_agreed", "off");
+        for (key, none) in [("rdnative_newest", ""), ("rdnative_looked", "0"), ("rdnative_ran", "0")] {
+            self.s.set(key, none);
+        }
+        // (A card lost with it still asks for a restart, should it be fetched again before one.)
+        if !rdnative::waits_for_restart(&self.s) {
+            self.s.set("rdnative_lost", "0");
+        }
+        let _ = self.keep();
+        match rdnative::remove(&layer, rdnative::data().as_deref(), rdnative::shared().as_deref()) {
+            Ok(()) => self.say(self.t("rdn_removed"), Kind::Info),
+            Err(e) => self.say(format!("{e:#}"), Kind::Warning),
+        }
     }
 
     // ---- background work ----
@@ -1757,7 +2134,7 @@ impl App {
     }
 
     fn start_task(&mut self, work: Work) {
-        if self.task.is_some() {
+        if self.task.is_some() || self.extension_rx.is_some() {
             return;
         }
         // An update also puts back a larp.exe that is gone.
@@ -1815,6 +2192,7 @@ impl App {
         let (tx, rx) = channel();
         let wake = ctx.clone();
         let logs = self.root.layer.as_ref().map(|l| l.home.join("logs"));
+        let layer = self.root.layer.clone();
         let title = paths::title_id(self.s.get("game_dir"));
         crate::waiter::watching(game.id());
         std::thread::spawn(move || {
@@ -1823,6 +2201,9 @@ impl App {
             if let Some(logs) = logs.filter(|_| !paths::game_running()) {
                 larp_core::runlog::process_ended(&logs, game.id(), code);
                 services::record_from_windows(&logs, title.as_deref(), game.id(), code);
+                if let Some(layer) = &layer {
+                    rdnative::after_run(layer, rdnative::data().as_deref());
+                }
                 crate::waiter::ended();
             }
             let _ = tx.send(code);
@@ -1843,14 +2224,15 @@ impl App {
             return;
         }
         self.come_back(ctx);
+        self.offer_extension_loss();
         let asked = self.dialogs.len();
         self.offer_crash();
         if code == Some(0) || self.dialogs.len() != asked {
             return;
         }
         // Without a crash written down, it is the log that says so.
-        if self.root.layer.as_ref().is_some_and(services::card_refused) {
-            self.say(self.t("m_card"), Kind::Error);
+        if let Some(cards) = self.root.layer.as_ref().filter(|l| services::card_refused(l)).map(|l| (services::cards_refused(l), services::card_too_old(l))) {
+            self.tell_refused(&cards.0, cards.1, true);
         } else if short {
             let said = self.root.layer.as_ref().and_then(services::last_words).unwrap_or_default();
             let code = code.map_or_else(|| "?".to_owned(), |c| format!("{:#x}", c as u32));
@@ -1897,6 +2279,10 @@ impl App {
 
     /// What F10 changed is taken back; first what another window, which may have started the game, saved.
     fn after_game(&mut self) {
+        // (Where another window or Steam started it.)
+        if let Some(layer) = &self.root.layer {
+            rdnative::after_run(layer, rdnative::data().as_deref());
+        }
         play::take_in_others(&mut self.s, &mut self.on_disk, &self.root.ini());
         play::sync_from_game(&mut self.s, self.root.layer.as_ref());
     }
@@ -1955,6 +2341,8 @@ impl App {
         self.poll_report();
         self.poll_saves();
         self.poll_nv(ctx);
+        self.poll_extension(ctx);
+        self.poll_extension_look();
         if let Some(rx) = &self.logs_rx
             && let Ok(done) = rx.try_recv()
         {
@@ -1971,6 +2359,10 @@ impl App {
         if let Some(rx) = &self.hw_rx
             && let Ok(hw) = rx.try_recv()
         {
+            // The card was changed for one it does not run on.
+            if hw.gpu != "?" && rdnative::tier(&hw.gpu).is_none() {
+                self.s.set("rdnative", "off");
+            }
             self.hw = Some(hw);
             self.hw_rx = None;
             // Chosen before the card was known, or on another card.
@@ -1983,6 +2375,7 @@ impl App {
                 self.recommend(true);
             }
         }
+        self.offer_driver();
         if let Some(rx) = &self.swaps_rx
             && let Ok(swaps) = rx.try_recv()
         {
@@ -2021,7 +2414,11 @@ impl App {
                 (Some(Work::ClearCache), _) => self.cache_filled = None,
                 (Some(Work::Deps(_)), Err(e)) => {
                     self.swaps_rx = Self::check_swaps(&self.root);
-                    self.say(e, Kind::Warning);
+                    self.extension_not_got(e);
+                }
+                (Some(Work::Deps(sets)), Ok(_)) if sets.contains(&deps::Set::RdNative) && std::mem::take(&mut self.extension_new) => {
+                    self.s.set("rdnative_agreed", "off");
+                    self.turn_extension_on();
                 }
                 (Some(Work::Deps(_)), Ok(lines)) => {
                     self.swaps_rx = Self::check_swaps(&self.root);
@@ -2101,7 +2498,7 @@ impl App {
                 self.s.set("game_dir", paths::tidy_dir(&p.display().to_string()));
             }
         }
-        if self.task.is_some() || matches!(self.check, Check::Checking(_)) || self.hw_rx.is_some() || self.swaps_rx.is_some() || self.folder_rx.is_some() || self.share_rx.is_some() || self.report_rx.is_some() || self.saves_rx.is_some() || self.nv_rx.is_some() || self.check_rx.is_some() || self.check_fix_rx.is_some() {
+        if self.task.is_some() || matches!(self.check, Check::Checking(_)) || self.hw_rx.is_some() || self.swaps_rx.is_some() || self.folder_rx.is_some() || self.share_rx.is_some() || self.report_rx.is_some() || self.saves_rx.is_some() || self.nv_rx.is_some() || self.extension_rx.is_some() || self.check_rx.is_some() || self.check_fix_rx.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
     }
@@ -2326,6 +2723,72 @@ mod enter_key {
         assert!(app.s.on("fg_queue"));
     }
 
+    /// Told when nothing else is before the player, once; "do not ask again" holds for that version only.
+    #[test]
+    fn an_old_driver_is_told_of_once_and_not_in_the_way() {
+        let (mut app, ctx) = app("old-driver");
+        let found = |version: &str| {
+            let driver = system::Driver { card: "AMD Radeon RX 5700 XT".into(), version: version.into(), maker: system::Maker::Amd, date: None };
+            Some(drivers::Found::of(driver, false))
+        };
+        let hw = |version: &str| Hardware { gpu: "AMD Radeon RX 5700 XT".into(), vram_gb: 8., screen_w: 1920, screen_h: 1080, hz: 60, ram_gb: 16., cpu_cores: 8, cpu_threads: 16, card_refused: false, refused: Vec::new(), too_old: None, driver: found(version) };
+        (app.hw, app.frames, app.driver_waits) = (Some(hw("24.3.1")), 4, true);
+        app.dialogs.clear();
+        app.play_first = true;
+        app.offer_driver();
+        assert!(app.dialogs.is_empty(), "a start from Steam goes first");
+        app.play_first = false;
+        app.say("another", Kind::Info);
+        app.offer_driver();
+        assert!(app.dialogs.len() == 1 && app.driver_waits, "one thing at a time");
+        app.dialogs.clear();
+        // (Not over the game, should it run beside this test.)
+        if paths::game_running() {
+            return;
+        }
+        app.offer_driver();
+        let labels = &app.dialogs[0].three.as_ref().unwrap().0;
+        assert_eq!(labels[..], ["AMD driver page", "Don't tell me again", "Not now"]);
+        assert!(app.dialogs[0].text.contains("26.12.1 or newer"));
+        let _ = frame(&ctx, 0., Some(false), || app.show_dialog(&ctx));
+        assert_eq!(app.dialogs.len(), 1, "an Enter meant for PLAY does not answer it");
+        app.dialogs.clear();
+        app.driver_waits = true;
+        app.offer_driver();
+        assert!(app.dialogs.is_empty(), "told already");
+        app.run(Then::DriverNever("24.3.1".into()), &ctx);
+        assert_eq!(app.s.get("driver_told"), "24.3.1|never");
+        for (version, asks) in [("24.3.1", 0), ("26.12.1", 0), ("24.8.1", 1)] {
+            (app.hw, app.driver_waits) = (Some(hw(version)), true);
+            app.offer_driver();
+            assert_eq!(app.dialogs.len(), asks, "{version}");
+        }
+    }
+
+    #[test]
+    fn a_refused_card_is_led_to_its_makers_drivers() {
+        let (mut app, ctx) = app("refused");
+        let driver = system::Driver { card: "AMD Radeon RX 5700 XT".into(), version: "21.5.2".into(), maker: system::Maker::Amd, date: None };
+        app.say_refused(Some(driver), None, true);
+        let (labels, mid) = app.dialogs[0].three.as_ref().unwrap();
+        assert_eq!(labels[..], ["AMD driver page", "Start anyway", "Close"]);
+        assert!(matches!(mid, Then::Play(3)) && matches!(app.dialogs[0].no, Then::Nothing));
+        assert!(matches!(frame(&ctx, 0., Some(false), || app.show_dialog(&ctx)), Some(Then::Page(url)) if url.starts_with("https://www.amd.com/")));
+        // No driver to blame: the neutral text, with the question before a start only.
+        app.say_refused(None, None, false);
+        app.say_refused(None, None, true);
+        let (before, after) = (&app.dialogs[0], &app.dialogs[1]);
+        assert!(before.three.is_none() && before.text.ends_with("Start anyway?") && matches!(before.yes, Then::Play(3)));
+        assert!(after.three.is_none() && after.text == app.t("m_card") && matches!(after.yes, Then::Nothing));
+        // One that no driver helps: no word of installing one, and the start still the player's.
+        app.dialogs.clear();
+        app.say_refused(None, Some("AMD FirePro W5100".into()), false);
+        app.say_refused(None, Some("AMD FirePro W5100".into()), true);
+        let (before, after) = (&app.dialogs[0], &app.dialogs[1]);
+        assert!(after.text.contains("too old for the game: AMD FirePro W5100") && !after.text.contains("Install"));
+        assert!(before.text == format!("{}\n\nStart anyway?", after.text) && matches!(before.yes, Then::Play(3)) && matches!(after.yes, Then::Nothing));
+    }
+
     #[test]
     fn a_held_enter_answers_nothing_and_none_ends_the_running_game() {
         let (mut app, ctx) = app("held");
@@ -2364,6 +2827,14 @@ mod enter_key {
 #[cfg(test)]
 mod picker_texts {
     use super::*;
+
+    #[test]
+    fn a_crash_message_names_five_damaged_files_and_counts_the_rest() {
+        let files: Vec<String> = (1..=16).map(|i| format!("f{i}")).collect();
+        assert_eq!(named_files(&files[..2], "and {0} more"), "f1\nf2");
+        assert_eq!(named_files(&files[..5], "and {0} more"), "f1\nf2\nf3\nf4\nf5");
+        assert_eq!(named_files(&files, "and {0} more"), "f1\nf2\nf3\nf4\nf5\nand 11 more");
+    }
 
     /// Some keys are put together as the list is made (`v_fsr_` and the mode), so a search for them
     /// finds nothing: their texts were once taken out as unused, and the names of the keys showed.
@@ -2465,7 +2936,7 @@ mod game_watch {
         let mut app = App::new(Root::at(&dir), Some("en".into()), None);
         let ctx = egui::Context::default();
         // A process standing in for larp.exe, ending at once.
-        let game = std::process::Command::new("cmd").args(["/c", "exit"]).stdin(std::process::Stdio::null()).spawn().unwrap();
+        let game = paths::quiet("cmd").args(["/c", "exit"]).stdin(std::process::Stdio::null()).spawn().unwrap();
         app.watch_game(game, &ctx);
         assert!(app.game_was_running && app.game_rx.is_some());
         let start = std::time::Instant::now();
@@ -2574,5 +3045,361 @@ mod choice_names {
         put(&dir, &["helixsr/fg/nvngx_dlssg.dll", "helixsr/fg/helixsr.ini"]);
         assert_eq!(shown(&app).as_deref(), Some("HelixSR 2\u{d7} (experimental)"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod extension_tests {
+    use super::*;
+
+    /// A window on a release folder whose extension is installed, its check being `program`; on an RX 5700 XT.
+    fn app(name: &str, program: &str) -> (App, egui::Context, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("larp-extension-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("larp.exe"), b"no program").unwrap();
+        if !program.is_empty() {
+            rdnative::tests::installed_with(&bin, program);
+        }
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let mut app = App::new(Root::at(&dir), Some("en".into()), Some(4));
+        app.highlights = Highlights::default();
+        app.hw_rx = None;
+        app.reco_pending_first = false;
+        app.driver_waits = false;
+        app.hw = Some(card("AMD Radeon RX 5700 XT"));
+        (app, ctx, dir)
+    }
+
+    fn card(gpu: &str) -> Hardware {
+        Hardware { gpu: gpu.into(), vram_gb: 8., screen_w: 1920, screen_h: 1080, hz: 60, ram_gb: 16., cpu_cores: 8, cpu_threads: 16, card_refused: false, refused: Vec::new(), too_old: None, driver: None }
+    }
+
+    fn wait(app: &mut App, ctx: &egui::Context) {
+        assert!(app.extension_rx.is_some());
+        while app.extension_rx.is_some() {
+            app.poll_extension(ctx);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn shown(app: &mut App, ctx: &egui::Context) -> Vec<String> {
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            let input = egui::RawInput { screen_rect: Some(area(0., 0., 1200., 4000.)), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.page_tools(ui));
+            out.textures_delta.clear();
+            texts = out.shapes.into_iter().filter_map(|s| if let egui::Shape::Text(t) = s.shape { Some(t.galley.text().to_owned()) } else { None }).collect();
+        }
+        texts
+    }
+
+    #[test]
+    fn it_is_on_only_with_its_caution_accepted_and_its_checks_yes() {
+        let (mut app, ctx, dir) = app("on", "cmd");
+        // (Refused while a game runs, should one run beside this test.)
+        if paths::game_running() {
+            return;
+        }
+        app.s.set("extra", "LARP_BARYCENTRICS=1");
+        app.turn_extension_on();
+        assert!(app.extension_rx.is_none() && !app.s.on("rdnative"), "nothing is started before the answer");
+        let asked = app.dialogs.pop_front().unwrap();
+        assert!(asked.text.contains("needs a restart") && asked.text.contains("RX 5000 cards only") && asked.text.contains("RDNative's own go along"));
+        app.run(Then::Nothing, &ctx);
+        assert!(!app.s.on("rdnative_agreed") && app.extension_rx.is_none());
+        app.run(asked.yes, &ctx);
+        assert!(!app.s.on("rdnative"), "its check first");
+        wait(&mut app, &ctx);
+        assert!(app.s.on("rdnative") && !dir.join("bin").join("d3d12.dll").exists());
+        let told = app.dialogs.pop_front().unwrap().text;
+        assert!(told.contains("on from the next start") && told.contains("LARP_BARYCENTRICS=1"), "{told}");
+        // Accepted once: not asked again.
+        app.s.set("rdnative", "off");
+        app.turn_extension_on();
+        assert!(app.dialogs.is_empty());
+        wait(&mut app, &ctx);
+        assert!(app.s.on("rdnative"));
+        // Intel's frame generation is taken back, with the reason.
+        app.dialogs.clear();
+        app.s.set("frame_generation", "xess 2x");
+        app.poll_extension(&ctx);
+        assert_eq!(app.s.get("frame_generation"), "off");
+        assert!(app.dialogs[0].text.contains("XeSS") && app.dialogs[0].text.contains("lost"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_no_of_its_check_leaves_it_off_and_a_start_is_asked_about() {
+        let (mut app, ctx, dir) = app("no", "where");
+        if paths::game_running() {
+            return;
+        }
+        app.s.set("rdnative_agreed", "on");
+        app.turn_extension_on();
+        wait(&mut app, &ctx);
+        assert!(!app.s.on("rdnative") && app.dialogs[0].text.contains("cannot be used on this PC now"));
+        app.dialogs.clear();
+        app.s.set("rdnative", "on");
+        app.check_extension(rdnative::Ask::Start);
+        wait(&mut app, &ctx);
+        assert!(!app.s.on("rdnative") && !dir.join("bin").join("dxgi.dll").exists());
+        assert!(app.dialogs[0].text.ends_with("Start the game without it?") && matches!(app.dialogs[0].yes, Then::Play(6)));
+        // Another program's file: named, and left alone.
+        app.dialogs.clear();
+        std::fs::write(dir.join("bin").join("dxgi.dll"), b"ReShade").unwrap();
+        app.turn_extension_on();
+        wait(&mut app, &ctx);
+        assert!(app.dialogs[0].text.contains("dxgi.dll") && dir.join("bin").join("dxgi.dll").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_start_held_up_after_its_check_leaves_no_dll_there() {
+        let (mut app, ctx, dir) = app("held", "cmd");
+        app.s.set("rdnative_agreed", "on");
+        app.s.set("rdnative", "on");
+        app.check_extension(rdnative::Ask::Start);
+        // Begun while it was checked.
+        let (_tx, rx) = channel();
+        app.saves_rx = Some((dir.clone(), rx));
+        wait(&mut app, &ctx);
+        assert!(app.game_started.is_none() && app.s.on("rdnative"));
+        assert!(rdnative::DLLS.iter().all(|dll| !dir.join("bin").join(dll).exists()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn its_first_download_leads_to_the_question_and_a_later_one_does_not() {
+        let (mut app, ctx, dir) = app("got", "cmd");
+        if paths::game_running() {
+            return;
+        }
+        let done = |app: &mut App, new: bool| {
+            let (tx, rx) = channel();
+            tx.send(Ok(vec!["RDNative 0.9.15".to_owned()])).unwrap();
+            app.extension_new = new;
+            app.task = Some(Task { work: Work::Deps(vec![deps::Set::RdNative]), progress: Default::default(), done: rx });
+            app.poll(&ctx);
+            app.dialogs.pop_front().unwrap()
+        };
+        // (From another folder's settings: the caution all the same.)
+        app.s.set("rdnative_agreed", "on");
+        let asked = done(&mut app, true);
+        assert!(asked.text == app.t("m_rdn_warn") && matches!(asked.yes, Then::ExtensionOn));
+        assert!(!app.s.on("rdnative") && app.extension_rx.is_none());
+        assert!(done(&mut app, false).text.contains("0.9.15"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Presses what the page Tools shows as `label`, with the mouse.
+    fn press(app: &mut App, ctx: &egui::Context, label: &str) {
+        let mut frame = |events: Vec<egui::Event>| {
+            let input = egui::RawInput { screen_rect: Some(area(0., 0., 1200., 4000.)), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.page_tools(ui));
+            out.textures_delta.clear();
+            out.shapes.into_iter().find_map(|s| match s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + vec2(3., 3.)),
+                _ => None,
+            })
+        };
+        frame(Vec::new());
+        let at = frame(Vec::new()).unwrap_or_else(|| panic!("{label} is not on the page"));
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        frame(vec![egui::Event::PointerMoved(at)]);
+        frame(vec![button(true)]);
+        frame(vec![button(false)]);
+    }
+
+    /// The folder as a session with it leaves one that was cut short, and Windows' two with what it keeps there.
+    fn after_a_session(app: &mut App, dir: &std::path::Path) {
+        let bin = dir.join("bin");
+        for (key, value) in [("rdnative", "on"), ("rdnative_agreed", "on"), ("rdnative_ran", "5"), ("rdnative_lost", "7"), ("rdnative_looked", "9"), ("rdnative_newest", "v0.9.15")] {
+            app.s.set(key, value);
+        }
+        app.keep().unwrap();
+        rdnative::place(&bin).unwrap();
+        rdnative::release(&bin);
+        for file in ["bin/rdnative-check_dxgi.log", "bin/larp_d3d11.log", "larp_dxgi.log", "logs/rdnative.log", "logs/rdnative-lost.log", "logs/rdnative-check.log", "bin/other_dxgi.log",
+            "LOCALAPPDATA/RDNative/state.ini", "LOCALAPPDATA/RDNative/lost.txt", "LOCALAPPDATA/RDNative/cache/a", "LOCALAPPDATA/Other/a", "ProgramData/RDNative/cache/a"] {
+            let file = dir.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"x").unwrap();
+        }
+        rdnative::PLACES.set(Some(dir.to_owned()));
+    }
+
+    /// Every file and folder under `dir` whose path names it, or a file its Direct3D part writes.
+    fn left_of_it(dir: &std::path::Path) -> Vec<String> {
+        let (mut all, mut left) = (vec![dir.to_owned()], Vec::new());
+        while let Some(at) = all.pop() {
+            for e in std::fs::read_dir(at).unwrap().flatten() {
+                let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                if name.contains("rdnative") || rdnative::DLLS.contains(&name.as_str()) || name.starts_with("larp_") {
+                    left.push(e.path().strip_prefix(dir).unwrap().display().to_string());
+                }
+                if e.path().is_dir() {
+                    all.push(e.path());
+                }
+            }
+        }
+        left.sort();
+        left
+    }
+
+    #[test]
+    fn switched_off_the_next_start_is_without_it() {
+        let (mut app, ctx, dir) = app("off", "cmd");
+        if paths::game_running() {
+            return;
+        }
+        after_a_session(&mut app, &dir);
+        // (A program of Windows' in the game's place, under a name of its own: it ends at once.)
+        let mut layer = app.root.layer.clone().unwrap();
+        layer.exe = layer.bin.join("stand-in.exe");
+        let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from).join("System32");
+        std::fs::copy(system.join("where.exe"), &layer.exe).unwrap();
+        let set = |app: &App| play::environment(&app.s, &layer, false, "").into_iter().filter(|(k, _)| rdnative::NEEDS.iter().any(|(n, _)| k == n)).count();
+        assert_eq!(set(&app), 3);
+        press(&mut app, &ctx, "Use RDNative");
+        assert!(!app.s.on("rdnative") && app.dialogs.is_empty(), "one press, no question");
+        assert_eq!(set(&app), 0);
+        play::start(&mut app.s, &layer).unwrap().wait().unwrap();
+        let log = std::fs::read_to_string(dir.join("logs").join("play.log")).unwrap();
+        assert!(log.contains("RDNative (experimental driver): off (0.9.15 is downloaded)"), "{log}");
+        assert_eq!(app.s.get("rdnative_ran"), "0");
+        let left = left_of_it(&dir.join("bin"));
+        assert!(!left.iter().any(|f| f.ends_with(".dll") && !f.starts_with("RDNative")) && !left.iter().any(|f| f.contains("placed") || f.contains("_dxgi")), "{left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn removed_nothing_of_it_is_left() {
+        let (mut app, ctx, dir) = app("removed", "cmd");
+        if paths::game_running() {
+            return;
+        }
+        after_a_session(&mut app, &dir);
+        press(&mut app, &ctx, "Remove");
+        let asked = app.dialogs.pop_front().unwrap();
+        assert!(matches!(asked.yes, Then::ExtensionRemove) && left_of_it(&dir).len() > 10, "nothing before the answer");
+        app.run(asked.yes, &ctx);
+        assert_eq!(app.dialogs.pop_front().unwrap().text, "RDNative is removed.");
+        assert_eq!(left_of_it(&dir), Vec::<String>::new());
+        assert!(dir.join("bin/other_dxgi.log").exists() && dir.join("LOCALAPPDATA/Other/a").exists(), "others' files stay");
+        // Its lines are there as in every launcher.ini, at what a new one has.
+        let kept = play::load_settings(&app.root.ini(), None);
+        for (key, new) in crate::settings::DEFAULTS.iter().filter(|(k, _)| k.starts_with("rdnative")) {
+            assert_eq!(kept.get(key), *new, "{key}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_newer_one_is_only_told_of() {
+        let (mut app, ctx, dir) = app("newer", "cmd");
+        let found = |app: &mut App, quiet: bool, tag: &str| {
+            let (tx, rx) = channel();
+            tx.send(Ok(tag.to_owned())).unwrap();
+            app.extension_look = Some((quiet, rx));
+            app.poll_extension_look();
+            assert!(app.task.is_none(), "nothing is fetched");
+        };
+        app.s.set("rdnative_looked", paths::unix_now().to_string());
+        let hint = |app: &App| fmt(app.t("rdn_newer"), &["0.9.16", "0.9.15"]);
+        for quiet in [true, false] {
+            found(&mut app, quiet, "v0.9.16");
+            assert!(app.dialogs.is_empty());
+            let texts = shown(&mut app, &ctx);
+            assert!(texts.contains(&hint(&app)) && texts.iter().any(|t| t == "Update to 0.9.16"), "{texts:?}");
+        }
+        found(&mut app, true, "v0.9.15");
+        assert!(app.dialogs.is_empty() && !shown(&mut app, &ctx).contains(&hint(&app)));
+        found(&mut app, false, "v0.9.15");
+        assert!(app.dialogs.pop_front().unwrap().text.contains("0.9.15 is the newest"));
+        // Its page asks at most once a day, and never for a player who wants no looking for updates.
+        app.look_for_extension(true);
+        assert!(app.extension_look.is_none());
+        app.s.set("rdnative_looked", "0");
+        app.s.set("update_check", "off");
+        app.look_for_extension(true);
+        assert!(app.extension_look.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_crash_with_it_offers_to_turn_it_off() {
+        let (mut app, ctx, dir) = app("crash", "cmd");
+        let now = paths::unix_now();
+        let title = dir.join("data").join("7952987A");
+        std::fs::create_dir_all(&title).unwrap();
+        std::fs::write(title.join("crashes.log"), format!("unix time {now}, process 1\nlarp: unhandled exception 0xc0000005\n")).unwrap();
+        for (key, value) in [("rdnative", "on"), ("rdnative_agreed", "on"), ("rdnative_ran", &(now - 5).to_string())] {
+            app.s.set(key, value);
+        }
+        app.offer_crash();
+        let asked = app.dialogs.pop_front().unwrap();
+        let (labels, off) = asked.three.unwrap();
+        assert_eq!(labels[1], "Turn off RDNative");
+        app.run(off, &ctx);
+        assert!(!app.s.on("rdnative"));
+        let then = app.dialogs.pop_front().unwrap();
+        assert!(asked.text == format!("{}\n\n{}", then.text, app.t("rdn_was_on")));
+        assert!(then.three.is_none() && matches!(then.yes, Then::Report(..)));
+        // One without it: as ever.
+        app.s.set("rdnative_ran", "0");
+        app.s.set("crash_seen", "0");
+        app.offer_crash();
+        assert!(app.dialogs.pop_front().unwrap().three.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn after_a_lost_card_it_is_off_and_asks_for_a_restart() {
+        let (mut app, _, dir) = app("lost", "cmd");
+        if paths::game_running() {
+            return;
+        }
+        let now = paths::unix_now();
+        let title = dir.join("data").join("7952987A");
+        std::fs::create_dir_all(&title).unwrap();
+        std::fs::write(title.join("crashes.log"), format!("unix time {now}, process 1\nlarp: host GPU failure: device removed\n")).unwrap();
+        for (key, value) in [("rdnative", "on"), ("rdnative_agreed", "on")] {
+            app.s.set(key, value);
+        }
+        assert!(!app.offer_extension_loss(), "that run was without it");
+        app.s.set("rdnative_ran", (now - 5).to_string());
+        assert!(app.offer_extension_loss());
+        assert!(!app.s.on("rdnative") && app.dialogs[0].text.contains("Restart your PC"));
+        assert!(!app.offer_extension_loss(), "told once");
+        app.dialogs.clear();
+        app.turn_extension_on();
+        assert!(app.extension_rx.is_none() && app.dialogs[0].text.contains("has not been restarted"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn it_is_shown_in_every_language_on_rx_5000_cards_only() {
+        for program in ["", "cmd"] {
+            let (mut app, ctx, dir) = app("page", program);
+            for lang in [Lang::Es, Lang::En, Lang::Pt, Lang::Fr, Lang::Pl, Lang::Ru, Lang::De, Lang::Tr, Lang::ZhCn, Lang::ZhTw] {
+                app.lang = lang;
+                app.hw = Some(card("AMD Radeon RX 5700 XT"));
+                let has = |texts: &[String], app: &App, key: &str| texts.iter().any(|t| t == app.t(key) || *t == app.t(key).to_uppercase());
+                let texts = shown(&mut app, &ctx);
+                assert!(has(&texts, &app, "rdn_name") && has(&texts, &app, "rdn_tried"), "{lang:?}: {texts:?}");
+                assert_eq!(has(&texts, &app, "rdn_use"), !program.is_empty(), "{lang:?}");
+                assert!(lang == Lang::En || app.t("m_rdn_warn") != text(Lang::En, "m_rdn_warn"), "{lang:?}");
+                app.hw = Some(card("AMD Radeon RX 5600 XT"));
+                let texts = shown(&mut app, &ctx);
+                assert!(has(&texts, &app, "rdn_untested"), "{lang:?}");
+                app.hw = Some(card("AMD Radeon RX 6700 XT"));
+                assert!(!has(&shown(&mut app, &ctx), &app, "rdn_name"), "{lang:?}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

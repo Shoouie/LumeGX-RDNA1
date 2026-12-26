@@ -11,9 +11,23 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 ### Capturing & Releasing the Mouse
 - In `auto`, an active physical controller takes priority. Keyboard/mouse mapping returns after the last active pad has been idle for 300 ms, or immediately when it disconnects. `mnk` keeps the configured bindings available regardless of past controller input.
 - Every key press, click and wheel notch reaches the game as a press of its own, up to 8 of a button, however short it is and however long a frame takes, for up to a second; in menus and with either keyboard layout too. This does not change key bindings, extend mouse movement or generate repeated presses.
-- After Alt+Tab the first mouse move over the window takes the mouse back, if the game had it before.
-- **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the game window** (when no controller is active, or anytime when `LARP_CONTROLS=mnk`).
-- **Release mouse:** Press **`F10`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
+- **The game has the mouse without a click** while its window is in front, after the shaders are made. In `auto`, once you use a controller the mouse is free again, until you press a key or click in the picture; after a click it stays the game's, controller or not.
+- **Release mouse:** Press **`F6`** (again, or a click, takes it back), **`F10`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
+
+### Keys in the game's own input system (`LARP_CONTROLS=native`, to try)
+The game maps every control to actions with names of their own (`INPUT_JUMP`, `INPUT_VEH_CAR_ACCELERATE`), and this version of it has no key for any. With `LARP_CONTROLS=native` LumeGX adds keys and mouse buttons there, in place of pressing the buttons of a gamepad for them. The game then decides by what you are doing which action of a key counts, as it does for a gamepad's buttons, and prompts show the key of the very action.
+
+- **Off by default, and for game version 1.0.2.1 only.** With another version it does nothing and says so in the log; the controls are then those of `auto`.
+- **`keys.ini`** is written beside `controls.ini` at the first start. It shows the default keys behind a `#`; take the `#` away, or add a line, to choose your own: one line an action, `INPUT_RELOAD = R, Mouse4`. A line `PAD_RLEFT = Space` holds for every action the game has on that button, unless the action has a line of its own. `-` stands before the keys of the left or upper half of a stick (`PAD_LX = -A, D`), `none` for no key, and `0x...` for an action whose name is not known. A line that cannot be read is left out and named in the log.
+- **The file is read again when you save it**, while the game runs.
+- **Keys go by their place** on the keyboard: `W` is the key above `S` on every layout, and prompts show what your keyboard prints on it.
+- **Prompts follow the device used last**: any key, click or move of the mouse shows keys, a pressed button or a moved stick of a gamepad shows the gamepad's. `LARP_PROMPTS=xbox`, `playstation` or `keys` holds one of them.
+- **Esc** pauses in play and goes back in menus (`MenuEsc` in the file).
+- **`Left Alt` held** moves the gamepad's right stick with the mouse, for minigames that read only that. The mouse does so by itself on the weapon wheel.
+- **The keyboard scheme "Darner"** cannot be used together with it: chosen in the launcher or in F10 it stays off, and F10 and the log say so.
+- **The default keys are those of the Classic PC layout below**, also at the wheel and in aircraft. On top of them the right mouse button aims at the wheel, `Esc` goes back in menus, `Page Up` / `Page Down` and the wheel turn pages, `Y`, `U`, `O` and `N` stand beside the D-pad keys for talking, the second choice, the other shoulder and dropping a weapon. Not there yet: slow walk (`G`), and `Mouse4` for puzzles with the left stick.
+- `I` `J` `K` `L` look round (`PAD_RY = -I, K`, `PAD_RX = -J, L`). For other keys write your own lines, `PAD_RX = -Num4, Num6` and `PAD_RY = -Num8, Num2` for instance, or `none`.
+- Mouse sensitivity, the camera and the world map are as with the other modes. `controls.ini`'s keys, `walk`, the drag keys, `lmb_melee` and the flight keys have no effect in this mode; F10 does not edit `keys.ini` yet.
 
 ### Default PC Keyboard & Mouse Bindings
 
@@ -21,6 +35,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 |---|---|---|
 | **Move / Steer** | `W` `A` `S` `D` | Left Stick |
 | **Camera Look / Aim** | **Mouse Movement** | Right Stick |
+| **Look round with keys** | `I` `J` `K` `L` *(in aircraft they fly)* | Right Stick |
 | **Shoot / Accelerate (Gas)** | **Left Mouse Button** *(or `X`)* | Right Trigger (`RT`) |
 | **Aim / Brake / Reverse** | **Right Mouse Button** *(or `Z`)* | Left Trigger (`LT`) |
 | **Sprint** | `Shift` | `L3` |
@@ -52,7 +67,8 @@ Use `profile = classic`, `profile = modern` or `profile = custom` in `controls.i
 
 ### Vehicle Controls
 - **Keyboard driving** (on by default in Classic PC, configurable with `keyboard_driving` in `controls.ini`). At the wheel, `W` / `S` are gas / brake, `A` / `D` steer, `Space` is the handbrake, and `Shift` / `Ctrl` lean.
-- **No vehicle camera auto-center** (`vehicle_auto_center = 0`, or `LARP_VEHICLE_AUTO_CENTER=0`): in a vehicle the camera stays where you left it.
+- **Looking round with keys** (`I` `J` `K` `L`) pushes the right stick, as in every version. A key you give another action in `controls.ini` no longer looks round.
+- **Vehicle camera auto-center** (`vehicle_auto_center`, or `LARP_VEHICLE_AUTO_CENTER`): with `auto`, the default, the game turns the camera back behind the vehicle 1.5 seconds after you last moved the mouse; `1` leaves it to the game alone, `0` keeps the camera where you left it. With a gamepad `auto` is the same as `1`. `F8` changes it while you drive.
 
 - **Horn / radio / headlights** (Classic PC binds `G`, `Q` and `H`). With keyboard driving enabled, these keys sound the horn, open the radio / vehicle menu, and toggle headlights.
 

@@ -311,6 +311,11 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl Fn() -> Cow<'static, s
     }
 }
 
+/// The work marked last in `list` runs `program` too ([`crate::cardmarks::Marks::within`]).
+pub(crate) fn within(list: &HostList, program: &'static str) {
+    list.zones.card.within(program);
+}
+
 /// [`mark`] for work of the layer's own, by its name. The list also keeps the name among its programs, for the
 /// report of a lost card: a list with a pass of ours and no program of the title's else says nothing there.
 #[inline(always)]

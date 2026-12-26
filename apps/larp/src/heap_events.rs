@@ -7,19 +7,21 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
 use larp_game::hooks::{Function, HeapEvents, RecordFrees, RecordRoom, ViewItems};
 use larp_hle::heapfeed::{self, Event};
 use larp_hle::recfree;
 
+mod pages;
+
 /// The build's table and the image's base, set before the first detour is
 /// placed.
 static TABLE: OnceLock<(HeapEvents, usize)> = OnceLock::new();
 
 /// The functions as they were, one per hook, by the indices below.
-static ORIGINALS: [AtomicUsize; 21] = [const { AtomicUsize::new(0) }; 21];
+static ORIGINALS: [AtomicUsize; 25] = [const { AtomicUsize::new(0) }; 25];
 const WRITEBACK: usize = 0;
 const FLIP: usize = 1;
 const ENQUEUE_LISTS: usize = 2;
@@ -42,6 +44,10 @@ const HIT_RECORD: usize = 17;
 const RECORD_FREE: usize = 18;
 const PART_FREE: usize = 19;
 const RECORDS_SWAP: usize = 20;
+const PAGE_TAKE: usize = 21;
+const PAGE_TAKE_COMPUTE: usize = 22;
+const LIST_CLOSE: usize = 23;
+const CONTEXT_CLOSE: usize = 24;
 
 /// # Safety
 /// Slot `row` of [`ORIGINALS`] holds the function as it was, of type `F`
@@ -106,21 +112,26 @@ static FLIPS: AtomicU64 = AtomicU64::new(0);
 const WALK_GUARD: usize = 1 << 16;
 
 /// The transient pool as `transient_pool_init` made it, and per page the
-/// cursor its holder had at its last kick (0: none since its last release).
+/// cursor its holder had at its last kick (0: none since its last release),
+/// the cursor at which its context let go of it (`pages`; 0: not told), and
+/// whether it was sent ahead of its release.
 struct Pool {
     base: usize,
     page: usize,
     marks: Box<[AtomicUsize]>,
+    ends: Box<[AtomicUsize]>,
+    early: Box<[AtomicBool]>,
 }
 
 impl Pool {
     /// The mark of the page at `memory`, if it is a page of the pool.
     fn mark(&self, memory: usize) -> Option<&AtomicUsize> {
+        self.marks.get(self.index(memory)?)
+    }
+
+    fn index(&self, memory: usize) -> Option<usize> {
         let offset = memory.wrapping_sub(self.base);
-        if offset % self.page != 0 {
-            return None;
-        }
-        self.marks.get(offset / self.page)
+        (offset % self.page == 0).then_some(offset / self.page)
     }
 }
 
@@ -170,8 +181,8 @@ impl Marks {
         if base == 0 || page == 0 || count == 0 {
             return None;
         }
-        let marks = (0..count).map(|_| AtomicUsize::new(0)).collect();
-        let _ = self.pool.set(Pool { base, page, marks });
+        let none = || (0..count).map(|_| AtomicUsize::new(0)).collect();
+        let _ = self.pool.set(Pool { base, page, marks: none(), ends: none(), early: (0..count).map(|_| AtomicBool::new(false)).collect() });
         self.pool.get()
     }
 }
@@ -187,7 +198,12 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
         return original(address, len);
     }
     if let Some((t, image)) = TABLE.get() {
-        if len > 0 {
+        if heapfeed::checking() {
+            // SAFETY: the table of this image.
+            unsafe { tell_pools(t, *image, address) };
+        }
+        // SAFETY: the table of this image.
+        if len > 0 && !(pool_narrow() && unsafe { pool_region_written(t, *image, address, len) }) {
             heapfeed::written(address, len, Event::WriteBack);
         }
         let f = &t.frame_heaps;
@@ -202,6 +218,156 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
     original(address, len)
 }
 
+/// What holds where `LARP_FED_POOL_NARROW` is not set.
+const POOL_NARROW_DEFAULT: bool = true;
+
+/// `LARP_FED_POOL_NARROW` (on; `0`: all of it is sent): the free records of
+/// the title's pools are left out of the pool region's write-back.
+fn pool_narrow() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on_or("LARP_FED_POOL_NARROW", POOL_NARROW_DEFAULT);
+        if on {
+            tracing::info!("the title's pool region: its free records are not sent to the card (LARP_FED_POOL_NARROW=1)");
+        }
+        on
+    })
+}
+
+/// The fed heap is made (once a run, the graphics device known): what hangs
+/// on how it is written is chosen, and the log says which of the switches
+/// that save time are on, and why the others are not.
+fn heap_made(mapped: bool) {
+    pages::heap_made(mapped);
+    use larp_hle::speedset;
+    let narrow = if pool_narrow() { Ok(()) } else { Err(speedset::unset_or_set("LARP_FED_POOL_NARROW")) };
+    let mut states = vec![
+        ("LARP_PAGES_USED", pages::used_state()),
+        ("LARP_PAGES_EARLY", pages::early_state(mapped)),
+        ("LARP_FED_POOL_NARROW", narrow),
+        speedset::without_rays("LARP_RT_BOOKS", crate::rtbooks::state()),
+        crate::phaseorder::state(),
+    ];
+    states.extend(speedset::states());
+    tracing::info!("{}", speedset::line(&states));
+}
+
+/// Since the last line: write-backs of the pool region sent without its free
+/// records, their bytes, the bytes left out, the ranges sent, the ranges of
+/// records taken during a send, and the nanoseconds of it all.
+static NARROWED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+thread_local! {
+    /// The lists of the write-back before, for their memory (one job of the
+    /// title's comes here, once a frame).
+    static NARROW: Cell<heapfeed::poolnarrow::Narrowed> = Cell::default();
+}
+
+/// The title's memory pools and the address of each one's map.
+///
+/// # Safety
+/// `t` is the table of the image at `image`.
+unsafe fn title_pools(t: &HeapEvents, image: usize) -> (Vec<heapfeed::poolnarrow::Pool>, Vec<usize>) {
+    let m = &t.memory_pools;
+    let (mut pools, mut maps) = (Vec::with_capacity(m.most), Vec::with_capacity(m.most));
+    // SAFETY: by the contract: the pools' count and table, each descriptor's
+    // fields read only when it is not 0. The pools and their maps are made
+    // once at render init and kept for the run.
+    unsafe {
+        for i in 0..(global::<u32>(image + m.count) as usize).min(m.most) {
+            let d: usize = global(image + m.table + size_of::<u64>() * i);
+            if d == 0 {
+                continue;
+            }
+            let (map, records): (usize, usize) = (load(d + m.map_at), load(d + m.records_at));
+            if map != 0 && records != 0 {
+                let (stride, count) = (load::<u32>(d + m.stride_at) as usize, load::<u32>(d + m.count_at) as usize);
+                pools.push(heapfeed::poolnarrow::Pool { records, stride, count });
+                maps.push(map);
+            }
+        }
+    }
+    (pools, maps)
+}
+
+/// With the check, before the write-back of the title's pool region: its
+/// pools are told, with or without `LARP_FED_POOL_NARROW`.
+///
+/// # Safety
+/// `t` is the table of the image at `image`.
+unsafe fn tell_pools(t: &HeapEvents, image: usize, address: usize) {
+    // SAFETY: by the contract.
+    if address != 0 && address == unsafe { global::<usize>(image + t.frame_heaps.gpupool) } {
+        // SAFETY: by the contract.
+        let (pools, maps) = unsafe { title_pools(t, image) };
+        heapfeed::title_pools(&pools.into_iter().zip(maps).collect::<Vec<_>>());
+    }
+}
+
+/// The write-back of `[address, address + len)` when it is the title's whole
+/// pool region: the title's pools inside it are read
+/// (`larp_gpu::heapfeed::poolnarrow`), what is not a free record goes up,
+/// then the records taken meanwhile. False: it is another range, or no pool
+/// is made yet, and the caller sends it whole.
+///
+/// # Safety
+/// `t` is the table of the image at `image`.
+unsafe fn pool_region_written(t: &HeapEvents, image: usize, address: usize, len: usize) -> bool {
+    let f = &t.frame_heaps;
+    // SAFETY: by the contract: the gpupool region's address and size.
+    let (region, bytes) = unsafe { (global::<usize>(image + f.gpupool), global::<u64>(image + f.gpupool_size) as usize) };
+    if region == 0 || address != region || len != bytes {
+        return false;
+    }
+    let (began, since) = (std::time::Instant::now(), larp_gpu::timeline::since());
+    // SAFETY: by the contract.
+    let (pools, maps) = unsafe { title_pools(t, image) };
+    if pools.is_empty() {
+        return false;
+    }
+    // SAFETY: each pool's map, a byte per record, kept for the run; the title
+    // sets and clears bit 0 with plain stores on other threads (a single byte
+    // load).
+    let in_use = |i: usize, k: usize| unsafe { ((maps[i] + k) as *const u8).read_volatile() } & 1 != 0;
+    let mut n = NARROW.take();
+    heapfeed::poolnarrow::narrow(region, region + bytes, &pools, heapfeed::poolnarrow::JOIN, in_use, &mut n);
+    for &(a, b) in &n.sends {
+        pages::tell(a, b - a, Event::WriteBack);
+    }
+    fence(Ordering::SeqCst);
+    let taken = heapfeed::poolnarrow::now_in_use(&pools, &n.free, in_use);
+    for &(a, b) in &taken {
+        pages::tell(a, b - a, Event::WriteBack);
+    }
+    if heapfeed::checking() {
+        let records = |&(i, first, end): &(u32, u32, u32)| {
+            let (p, map) = (pools[i as usize], maps[i as usize]);
+            (first as usize..end as usize).map(move |k| (p.records + k * p.stride, p.records + (k + 1) * p.stride, map + k))
+        };
+        heapfeed::left_out(n.free.iter().flat_map(records).collect());
+    }
+    larp_gpu::timeline::long(since, larp_gpu::timeline::POOL_REGION, bytes as u64 - n.free_bytes);
+    let ns = began.elapsed().as_nanos() as u64;
+    let now = [1, bytes as u64, n.free_bytes, n.sends.len() as u64, taken.len() as u64, ns];
+    NARROW.set(n);
+    for (c, v) in NARROWED.iter().zip(now) {
+        c.fetch_add(v, Ordering::Relaxed);
+    }
+    if NARROWED[0].load(Ordering::Relaxed) >= FLIPS_PER_LINE {
+        let [times, whole, left, ranges, taken, ns] = NARROWED.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64);
+        tracing::info!(
+            "the title's pool region per write-back: {:.2} MB, {:.2} MB of free records left out, {:.0} ranges sent, {:.2} \
+             taken into use meanwhile, {:.0} us (LARP_FED_POOL_NARROW=1)",
+            whole / times / 1e6,
+            left / times / 1e6,
+            ranges / times,
+            taken / times,
+            ns / times / 1e3,
+        );
+    }
+    true
+}
+
 /// In place of `frameheap_flip()`: before the function, the bottom-up
 /// ranges of heaps 1 to 3 that the job did not write back (from its mark,
 /// or from the base without one, to the bottom cursor), the buffers of
@@ -213,6 +379,7 @@ extern "system" fn flipping() -> u64 {
     let _flip = larp_gpu::timeline::span(larp_gpu::timeline::FLIP);
     // The tick's frame is built: its number goes to the render thread.
     larp_hle::reflex::frame_built();
+    larp_hle::inputage::frame_built();
     if !heapfeed::on() {
         return original();
     }
@@ -225,6 +392,7 @@ extern "system" fn flipping() -> u64 {
         if flips % FLIPS_PER_LINE == 0 {
             print_seen();
         }
+        pages::flipped();
         if flips % FLIPS_PER_COUNT == 0 {
             // SAFETY: as above.
             unsafe { records_taken(t, *image) };
@@ -450,7 +618,7 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
         });
         walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |_, memory, page| {
             if memory != 0 && memory != held.kept && !freed.contains(&memory) {
-                heapfeed::written(memory, page, Event::TransientRetired);
+                pages::retired(MARKS.pool(t, image), memory, memory + page);
             }
         });
     }
@@ -458,10 +626,11 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
     // with this batch (its mark is still that cursor).
     if let Some((memory, cursor)) = held.left
         && cursor > memory
-        && let Some(mark) = MARKS.pool(t, image).and_then(|p| p.mark(memory))
+        && let Some(pool) = MARKS.pool(t, image)
+        && let Some(mark) = pool.mark(memory)
         && mark.load(Ordering::Acquire) == cursor
     {
-        heapfeed::written(memory, cursor - memory, Event::TransientRetired);
+        pages::retired(Some(pool), memory, cursor);
     }
 }
 
@@ -487,9 +656,7 @@ fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
             end
         }
     };
-    if top > memory {
-        heapfeed::written(memory, top - memory, Event::TransientRelease);
-    }
+    pages::released(pool, memory, top);
 }
 
 /// A context's page state as it stands.
@@ -561,7 +728,7 @@ unsafe fn kept(t: &HeapEvents, image: usize, cmdbuf: usize) -> Option<PageState>
         }
     };
     if top > state.cursor {
-        heapfeed::written(state.cursor, top - state.cursor, Event::TransientKick);
+        pages::tell(state.cursor, top - state.cursor, Event::TransientKick);
     }
     Some(state)
 }
@@ -645,11 +812,13 @@ extern "system" fn enqueueing_lists(batch: usize, b: usize, c: usize) -> u64 {
         return original(batch, b, c);
     }
     if let Some((t, image)) = TABLE.get() {
+        let (began, nested) = (pages::enqueue_begins(), KEEPING.get().is_some());
         // SAFETY: the context of the keep-enqueue this call is nested in,
         // on this thread.
         let held = KEEPING.take().map_or_else(Held::default, |keeping| unsafe { kept_at_enqueue(t, *image, keeping) });
         // SAFETY: the batch the title passed, alive for this call.
         unsafe { enqueue_pages(t, *image, batch, held) };
+        pages::enqueue_told(began, nested);
     }
     original(batch, b, c)
 }
@@ -686,6 +855,7 @@ extern "system" fn discarding(queue: usize, batch: usize) -> u64 {
                 if let Some(mark) = pool.and_then(|p| p.mark(memory)) {
                     mark.store(0, Ordering::Release);
                 }
+                pages::forgotten(pool, memory);
             })
         };
     }
@@ -750,7 +920,7 @@ extern "system" fn kicking_async(cmdbuf: usize, token: usize, cctx: usize) -> u6
         let now = unsafe { page_state(t, cmdbuf) };
         let expected = trimmed(t, entry);
         if now.record == entry.record && now.cursor < expected {
-            heapfeed::written(now.cursor, entry.cursor - now.cursor, Event::TransientKick);
+            pages::tell(now.cursor, entry.cursor - now.cursor, Event::TransientKick);
             if let Some(mark) = MARKS.pool(t, *image).and_then(|p| p.mark(entry.memory)) {
                 mark.store(now.cursor, Ordering::Release);
             }
@@ -1859,6 +2029,8 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
             Err(e) => tracing::debug!("hook: the hit records' builder at title+{:#x} not placed: {e}", f.rva),
         }
     }
+    pages::place(&e.page_ends, base);
+    heapfeed::when_made(heap_made);
     heapfeed::hooked();
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
 }

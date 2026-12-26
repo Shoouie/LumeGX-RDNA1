@@ -46,6 +46,40 @@ float3 less_coloured(float3 c) {
 }
 #endif
 
+#ifdef SIMPLE_GLARE
+// The camera is in a room (`simple::glare`), which is told by what stands within so many metres of it.
+static const uint HY_ROOM = 1u << 30;
+static const float NEAR_IT = 6;
+groupshared uint simple_framed;
+// Whether opening `k` of the room has the surface at `s` (camera-relative) in it: a window's sash, a door's leaf. The title's
+// stencil has these as outside, their side to the room too. So much round the opening's edges, on its side to the camera and
+// on the other counts, in metres.
+static const float FRAME_ROUND = 0.25;
+static const float FRAME_NEAR = 0.3;
+static const float FRAME_BEYOND = 0.15;
+bool in_an_opening(uint k, float3 s) {
+    float3 e = eye();
+    float4 c0 = asfloat(portals.Load4(k * 64));
+    float3 c[4];
+    c[0] = c0.xyz - e;
+    c[1] = asfloat(portals.Load3(k * 64 + 16)) - e;
+    c[2] = asfloat(portals.Load3(k * 64 + 32)) - e;
+    c[3] = c0.w >= 4 ? asfloat(portals.Load3(k * 64 + 48)) - e : c[0];
+    float3 n = cross(c[1] - c[0], c[2] - c[0]);
+    float l = length(n);
+    if (!(l > 1e-6)) return false;
+    n /= l;
+    float to_eye = -dot(c[0], n), off = dot(s - c[0], n) * (to_eye < 0 ? -1 : 1);
+    bool in_it = off > -FRAME_BEYOND && off < FRAME_NEAR && abs(to_eye) > 0.05;
+    [unroll] for (uint i = 0; i < 4; i++) {
+        float3 edge = c[(i + 1) & 3] - c[i];
+        float long_ = length(edge);
+        if (long_ > 1e-4) in_it = in_it && dot(cross(edge, s - c[i]), n) > -FRAME_ROUND * long_;
+    }
+    return in_it;
+}
+#endif
+
 // A group a probe slot, a thread a texel. By full day outside each four threads look one way, somewhere else within it each
 // frame; otherwise the light of the air about the surface.
 [numthreads(8, 8, 1)]
@@ -53,7 +87,7 @@ void simple_probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi
 {
     // No return before the group's barriers.
     uint p = probe_of(gid);
-    uint3 w = p < probes ? records.Load3(p * 12) : uint3(0, asuint(-1.0), 0);
+    uint3 w = p < probes ? records.Load3(min(p, probes - 1) * 12) : uint3(0, asuint(-1.0), 0);
     float z = asfloat(w.y);
     bool active = z >= 0;
     float2 size = render_size();
@@ -61,6 +95,19 @@ void simple_probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi
     float3 n = unpack_normal(w.z);
     bool inside = has_stencil != 0 && (stencil[clamp(pixel, 0, int2(size) - 1)].g & stencil_bits) != 0;
     float day = !inside ? asfloat(sky.Load(KEPT_CUBE + 16)) : 0;
+#ifdef SIMPLE_GLARE
+    // (What stands in an opening, seen from the room: lit as the room is.)
+    if (gi == 0) simple_framed = 0;
+    GroupMemoryBarrierWithGroupSync();
+    if ((hygiene & HY_ROOM) != 0 && active && day > 0 && z < 20 && (g4_flags & G4_OPENINGS) != 0 && gi < min(portal_count, 64u)
+        && in_an_opening(gi, position(basis(), pixel, z, size)))
+        InterlockedOr(simple_framed, 1);
+    GroupMemoryBarrierWithGroupSync();
+    if (simple_framed != 0) {
+        inside = true;
+        day = 0;
+    }
+#endif
     CubeLevels levels;
     levels.ground = asfloat(sky.Load3(KEPT_CUBE));
     levels.sky = asfloat(sky.Load(KEPT_CUBE + 12));
@@ -128,6 +175,10 @@ void simple_probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi
         levels_count(level, level, inside, surface, n, material);
 #endif
     }
+#endif
+#ifdef SIMPLE_GLARE
+    uint kind = has_stencil != 0 ? stencil[clamp(pixel, 0, int2(size) - 1)].g : 0;
+    told_near = active && has_stencil != 0 && length(surface) < NEAR_IT && simple_framed == 0 && (kind & 3) != 1 && (kind & 7) != 2;
 #endif
     air_told(p, active, inside);
     if (active) {

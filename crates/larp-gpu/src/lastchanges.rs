@@ -8,7 +8,8 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 
-/// The kinds, with what the report calls each and what its number counts.
+/// The kinds, with what the report calls each and what its number counts ("#": it is a number, by
+/// which the runtime's data names a command allocator, `crate::allocators`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(usize)]
 pub(crate) enum Kind {
@@ -18,10 +19,14 @@ pub(crate) enum Kind {
     TextureHeapBegun,
     TextureHeapGone,
     CopyHeapMade,
+    CopyHeapGone,
+    OtherHeapMade,
+    OtherHeapGone,
     AllocatorMade,
     AllocatorGone,
     BufferMade,
     TextureMade,
+    OwnGone,
     TilesNew,
     TilesMapped,
     TilesTaken,
@@ -35,12 +40,16 @@ const NAMES: [(&str, &str); KINDS] = [
     ("heap of buffers let go", "KB"),
     ("heap of textures made ahead", "KB"),
     ("heap of textures begun", "KB in it"),
-    ("heap of textures let go", ""),
+    ("heap of textures let go", "KB"),
     ("heap of uploaded copies made", "KB"),
-    ("command allocator made", ""),
-    ("command allocator let go", ""),
+    ("heap of copies let go", "KB"),
+    ("other heap made", "KB"),
+    ("other heap let go", "KB"),
+    ("command allocator made", "#"),
+    ("command allocator let go", "#"),
     ("buffer made on its own", "KB"),
     ("texture made on its own", "KB"),
+    ("buffer or texture on its own let go", "KB"),
     ("tiles of new buffers set", "ranges"),
     ("tiles mapped", "ranges"),
     ("tiles taken away", "ranges"),
@@ -123,7 +132,11 @@ impl Changes {
         for ((at, thread, amount), k) in notes {
             let (name, unit) = NAMES[k];
             let ms = now.saturating_sub(at) as f64 / 1000.0;
-            let much = if unit.is_empty() { String::new() } else { format!(", {amount} {unit}") };
+            let much = match unit {
+                "" => String::new(),
+                "#" => format!(", number {amount}"),
+                _ => format!(", {amount} {unit}"),
+            };
             let said = format!("{ms:.1} ms before: {name}{much} (thread {thread})");
             if line.len() + said.len() + 2 > LINE {
                 lines.push(std::mem::take(&mut line));
@@ -173,7 +186,7 @@ mod tests {
             }
         }
         let lines = changes.lines(3_600_000_000);
-        assert!(lines.len() <= 40, "{}", lines.len());
+        assert!(lines.len() <= 50, "{}", lines.len());
         assert!(lines.iter().all(|l| l.len() <= 1_500));
     }
 

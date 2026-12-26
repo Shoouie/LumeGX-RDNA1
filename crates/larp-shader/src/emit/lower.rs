@@ -33,6 +33,9 @@ mod halves;
 /// `v_perm_b32` and `v_movrels_b32` lowering, a child module likewise.
 #[path = "lower/perm.rs"]
 mod perm;
+/// Quad reads of a lane that left at a kill (`LARP_QUAD_GONE`), a child module likewise.
+#[path = "lower/quad_gone.rs"]
+pub(super) mod quad_gone;
 
 type Why = &'static str;
 
@@ -750,10 +753,16 @@ struct Lower<'a> {
     /// programs of `by_hash::FIRE_LISTS` alone: [`Self::round_limit`] gives them a compute
     /// program's rounds.
     wave_loops: HashSet<usize>,
+    /// The tiled light's loops with bounds of their own ([`super::lightwalk`]), in the programs of
+    /// `parts::Part::LightWalk` alone.
+    walk: super::lightwalk::Walk,
     /// The rounds of whole nests of loops, where they are counted ([`NestRounds`]).
     nests: NestRounds,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
+    /// Loops whose lanes past the limit leave by the loop's own exit ([`super::loop_exits`]):
+    /// by the block that has it, the loop's header and where the exit goes.
+    loop_ends: HashMap<usize, (usize, usize)>,
     /// What is overridden for this one program ([`super::by_hash`]).
     rules: super::by_hash::Rules,
     /// IR blocks in which the lowering put a group barrier.
@@ -797,6 +806,8 @@ struct Lower<'a> {
     /// [`all_lane_blocks`], made at a compute program's first sample with derivatives
     /// ([`Self::quad_lanes`]).
     quad_every: Option<Option<Vec<bool>>>,
+    /// The kills ahead of quad reads, where those are not to ask a lane that left there.
+    quad_gone: quad_gone::QuadGone,
     /// Loads being lowered behind `gone`: see [`Span`].
     span: Option<Span>,
     /// A guard and "the wave is not gone" together, by DXIL block and guard.
@@ -2997,6 +3008,18 @@ fn quad_swizzle(offset: u32) -> bool {
     offset & 0x8000 != 0 || offset & 0x1C == 0x1C && offset & 0x380 == 0 && offset >> 10 & 0x1F < 4
 }
 
+/// Whether a pixel program's instruction reads within its quad: `ds_swizzle` and DPP quad
+/// permutations ([`Lower::quad_read`]).
+fn reads_quad(inst: &Inst) -> bool {
+    match &inst.fields {
+        Fields::Ds { offset0, offset1, .. } if inst.name() == "ds_swizzle_b32" => {
+            quad_swizzle(u32::from(*offset0) | u32::from(*offset1) << 8)
+        }
+        Fields::Valu(v) => matches!(v.dpp, Some(Dpp::Row { ctrl: 0..=0xFF, .. })),
+        _ => false,
+    }
+}
+
 /// The instructions of `p` (a program of `stage`) that read other lanes as the console's
 /// lanes, by kind: a pixel program's reads within its quads (`ds_swizzle` and DPP quad
 /// permutations: [`Lower::quad_read`]); a compute program's samples with implicit derivatives
@@ -3006,12 +3029,7 @@ pub(super) fn lane_reads(p: &Program, stage: HwStage, wave64: bool) -> [usize; 3
     for inst in p.blocks.iter().flat_map(|b| &b.insts) {
         let name = inst.name();
         match (stage, &inst.fields) {
-            (HwStage::Ps, Fields::Ds { offset0, offset1, .. }) if name == "ds_swizzle_b32" => {
-                n[0] += usize::from(quad_swizzle(u32::from(*offset0) | u32::from(*offset1) << 8));
-            }
-            (HwStage::Ps, Fields::Valu(v)) => {
-                n[0] += usize::from(matches!(v.dpp, Some(Dpp::Row { ctrl: 0..=0xFF, .. })));
-            }
+            (HwStage::Ps, _) => n[0] += usize::from(reads_quad(inst)),
             (HwStage::Cs, _) if implicit_derivatives(name) => n[1] += 1,
             (HwStage::Cs, _) if wave64 && name == "ds_bpermute_b32" => n[2] += 1,
             _ => {}
@@ -3838,8 +3856,10 @@ impl<'a> Lower<'a> {
             code_table: None,
             counters: HashMap::new(),
             wave_loops: HashSet::new(),
+            walk: super::lightwalk::Walk::default(),
             nests: NestRounds::default(),
             abort: None,
+            loop_ends: HashMap::new(),
             rules: super::by_hash::current(),
             meets: Vec::new(),
             every: if crate::ir::left(p).is_empty() { None } else { all_lane_blocks(x.st) },
@@ -3848,6 +3868,7 @@ impl<'a> Lower<'a> {
             quad_whole: None,
             quad_pos: None,
             quad_every: None,
+            quad_gone: quad_gone::QuadGone::default(),
             left: if crate::ir::gone_on() { crate::ir::left(p) } else { Vec::new() },
             inner: vec![None; p.blocks.len()],
             ways: Vec::new(),
@@ -4479,6 +4500,11 @@ impl<'a> Lower<'a> {
                 self.s.m.new_block()
             });
         }
+        if matches!(super::parts::here(), Some(super::parts::Part::LightWalk | super::parts::Part::LightWalks)) {
+            let back = |h: usize, q: usize| self.block[q].is_some() && self.rpo[h] <= self.rpo[q];
+            let headers: Vec<usize> = order.iter().copied().filter(|&b| p.blocks[b].preds.iter().any(|&q| back(b, q))).collect();
+            self.walk = super::lightwalk::find(p, &headers, back).unwrap_or_default();
+        }
         // Loop headers count iterations (`LOOP_LIMIT`), but those of loops
         // that count to a literal (`super::counted`): they end by what
         // the code states.
@@ -4490,6 +4516,7 @@ impl<'a> Lower<'a> {
                 continue;
             }
             let passes = counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back);
+            let passes = passes.or_else(|| self.walk.passes.get(&b).copied());
             loops.push((b, passes));
             if passes.is_none() {
                 let blk = self.block[b].expect("reachable");
@@ -4522,6 +4549,9 @@ impl<'a> Lower<'a> {
             }
             self.ways = crate::ir::ways(p);
         }
+        if self.s.pixel && super::loop_exits() && !super::loop_report() {
+            self.find_loop_ends(&order, &loops);
+        }
         if super::unseen_old::trim_guards() && self.exchange.is_none() && !self.split_lds && self.halves.is_none() {
             let gone: Vec<bool> = self.inner.iter().map(Option::is_some).collect();
             // The same program, structure and resources in every attempt of one `lower`:
@@ -4551,6 +4581,7 @@ impl<'a> Lower<'a> {
             self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
             self.block[order[0]] = Some(self.cur);
         }
+        self.find_quad_kills();
         for &b in &order {
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
@@ -7817,7 +7848,8 @@ impl<'a> Lower<'a> {
         let i32t = self.s.t.i32;
         if pick.iter().all(|&q| q == pick[0]) {
             let k = self.s.m.i32(pick[0]);
-            return self.s.op(c, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[x, k]);
+            let read = self.s.op(c, "quadReadLaneAt.i32", Attr::NoUnwind, i32t, 122, &[x, k]);
+            return self.quad_or_own(x, read, quad_gone::From::Lane(pick[0]));
         }
         // the exchange each position reads through: 0 its own lane, 1 across x, 2 across y,
         // 3 the diagonal
@@ -7827,7 +7859,8 @@ impl<'a> Lower<'a> {
         for &d in &by {
             if across[d as usize].is_none() {
                 let op = self.s.m.i8(d as u8 - 1);
-                across[d as usize] = Some(self.s.op(c, "quadOp.i32", Attr::NoUnwind, i32t, 123, &[x, op]));
+                let read = self.s.op(c, "quadOp.i32", Attr::NoUnwind, i32t, 123, &[x, op]);
+                across[d as usize] = Some(self.quad_or_own(x, read, quad_gone::From::Across(d)));
             }
         }
         let read = |d: u32| across[d as usize].expect("made above");
@@ -9184,7 +9217,17 @@ impl<'a> Lower<'a> {
                 return l.operand(inst, d);
             }
             let op = src.get(k).ok_or("a missing operand")?;
-            l.operand(inst, op)
+            let x = l.operand(inst, op)?;
+            // (`lightwalk`: a count from memory, held to what there can be.)
+            if !l.walk.most.is_empty()
+                && let &Operand::Scalar { code, dwords: 1 } = op
+                && let Some(&most) = inst.read(Reg::S(code)).and_then(|v| l.walk.most.get(&v))
+            {
+                let most = l.s.m.i32(most);
+                let under = l.s.m.cmp(c, pred::IULT, x, most);
+                return Ok(l.s.m.select(c, under, x, most));
+            }
+            Ok(x)
         };
         let sext16 = |l: &mut Self| l.s.m.i32(i32::from(imm.unwrap_or(0) as i16) as u32);
         // Dword `h` of 64-bit source `k` (inline integers sign-extend, inline
@@ -16078,6 +16121,28 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        if typed && let Some((slot, dword)) = self.place_by_dwords(src, name, uav) {
+            if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
+                return Err("a typed buffer load at an offset");
+            }
+            let Some(Operand::Vector { reg, .. }) = *data else {
+                return Err("a buffer result");
+            };
+            self.half_views.insert((slot, dword | super::BY_DWORDS));
+            self.half_accesses += 1;
+            let h = self.handle(site, src, false, (10, 0x409))?;
+            let (index, three) = (index.unwrap_or(self.s.m.i32(0)), self.s.m.i32(3));
+            let first = self.s.m.bin(c, Bin::Mul, index, three);
+            for k in 0..3u8 {
+                let at = self.s.m.i32(u32::from(k));
+                let at = self.s.m.bin(c, Bin::Add, first, at);
+                let r = self.s.op(c, "bufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 68, &[h, at, iu]);
+                let x = self.s.m.extract(c, r, 0);
+                let x = self.as_int(x);
+                self.write(inst, Reg::V(reg + k), x, guard);
+            }
+            return Ok(());
+        }
         let r = if typed {
             if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
                 return Err("a typed buffer load at an offset");
@@ -16575,6 +16640,10 @@ impl<'a> Lower<'a> {
             .last()
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
+            LaneExit::Jump(t) if self.loop_ends.values().any(|&(h, _)| h == t) && self.rpo[t] <= self.rpo[b] => {
+                self.count_iteration(t, pred::IULT);
+                Term::Br(self.block[t].expect("reachable"))
+            }
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
                 let abort = self.abort_block();
@@ -16693,6 +16762,21 @@ impl<'a> Lower<'a> {
                 } else {
                     cond
                 };
+                // The way out of a loop that goes round without a test: past the limit too.
+                let cond = match self.loop_ends.get(&b).copied() {
+                    Some((header, out)) => {
+                        let (rounds, limit) = (self.counters[&header].0, self.s.m.i32(self.round_limit(header)));
+                        if out == taken {
+                            let over = self.s.m.cmp(self.cur, pred::IUGE, rounds, limit);
+                            self.s.m.bin(self.cur, Bin::Or, cond, over)
+                        } else {
+                            let below = self.s.m.cmp(self.cur, pred::IULT, rounds, limit);
+                            self.s.m.bin(self.cur, Bin::And, cond, below)
+                        }
+                    }
+                    None => cond,
+                };
+                let cond = self.helpers_stay(b, cond, taken);
                 // Critical edges get a block of their own, so loops have
                 // dedicated exits and preheaders as DXC emits them.
                 let (t, f) = (self.edge(b, taken), self.edge(b, not_taken));
@@ -16911,6 +16995,47 @@ impl<'a> Lower<'a> {
                 incoming.push((v.unwrap_or_else(|| self.s.m.i32(0)), qb));
             }
             self.s.m.set_phi(phi, incoming);
+        }
+    }
+
+    /// [`Self::loop_ends`], once the counted loops are known: of each loop with an unconditional
+    /// back edge the first branch out of it that every such round passes.
+    fn find_loop_ends(&mut self, order: &[usize], loops: &[(usize, Option<u32>)]) {
+        let blocks = &self.x.p.blocks;
+        let idom = crate::ir::idoms(blocks, order, &self.rpo);
+        let dominates = |a: usize, mut b: usize| loop {
+            if a == b {
+                break true;
+            }
+            if idom[b] == b || idom[b] == usize::MAX {
+                break false;
+            }
+            b = idom[b];
+        };
+        // A loop inside another keeps the discard: a lane that only left it past the limit would go
+        // round the outer one and come back to it, and the limits multiply.
+        let bodies: Vec<(usize, Vec<bool>)> = loops.iter().map(|l| (l.0, self.loop_body(l.0))).collect();
+        let nested = |h: usize| bodies.iter().any(|(o, body)| *o != h && body[h]);
+        for &header in order.iter().filter(|&&h| self.counters.contains_key(&h) && !self.nests.held.contains(&h) && !nested(h)) {
+            let back: Vec<usize> = blocks[header].preds.iter().copied().filter(|&q| self.block[q].is_some() && self.rpo[header] <= self.rpo[q]).collect();
+            let plain: Vec<usize> = back.iter().copied().filter(|&q| self.x.st.exits[q] == LaneExit::Jump(header)).collect();
+            if plain.is_empty() {
+                continue;
+            }
+            let inside = self.loop_body(header);
+            let end = order.iter().copied().filter(|&b| inside[b] && !back.contains(&b)).find_map(|b| {
+                let LaneExit::Branch { taken, not_taken, .. } = self.x.st.exits[b] else { return None };
+                let out = match (inside[taken], inside[not_taken]) {
+                    (true, false) => not_taken,
+                    (false, true) => taken,
+                    _ => return None,
+                };
+                let whole = self.x.st.wide.contains(&b) || self.ways.get(b).copied().flatten().is_some();
+                (!whole && !self.loop_ends.contains_key(&b) && plain.iter().all(|&q| dominates(b, q))).then_some((b, out))
+            });
+            if let Some((b, out)) = end {
+                self.loop_ends.insert(b, (header, out));
+            }
         }
     }
 

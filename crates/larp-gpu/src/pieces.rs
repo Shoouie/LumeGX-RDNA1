@@ -347,6 +347,8 @@ struct State {
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+/// The number of the piece made last ([`latest`]).
+static LATEST: AtomicU64 = AtomicU64::new(0);
 /// Lock-free mirrors of `State::copies` non-empty and the earliest
 /// `State::resting` submission number so [`take`] skips `STATE` when idle.
 static HAS_COPIES: AtomicBool = AtomicBool::new(false);
@@ -791,6 +793,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         let address = slot_address(slot) + offset;
         s.next_id += 1;
         let id = s.next_id;
+        LATEST.store(id, Relaxed);
         s.pieces.insert(
             address,
             Piece {
@@ -1226,7 +1229,23 @@ pub(crate) fn source(at: u64, reader: Reader, unwritten: bool) -> Option<Source>
     })
 }
 
+/// The number of the piece made last, without the table's lock: a [`Source`] with a higher one is of a piece made since.
+pub(crate) fn latest() -> u64 {
+    LATEST.load(Relaxed)
+}
+
+/// Whether the pieces of all `sources` are there still.
+pub(crate) fn all_there<'a>(mut sources: impl Iterator<Item = &'a Source>) -> bool {
+    let g = state();
+    g.as_ref().is_some_and(|s| sources.all(|p| s.pieces.get(&p.address).is_some_and(|now| now.id == p.id)))
+}
+
 impl Source {
+    /// Whether its piece was the last one made at `latest` or an older one ([`latest`]).
+    pub(crate) fn by(&self, latest: u64) -> bool {
+        self.id <= latest
+    }
+
     /// Fills `into` from the system copy, with zeros past the piece's end.
     /// False, and all zeros, if a byte cannot be read or the piece is gone.
     ///
@@ -1814,12 +1833,12 @@ mod chunk_tests {
 }
 
 #[cfg(test)]
-mod source_tests {
+pub(crate) mod source_tests {
     use super::{Kind, LARGE, Piece, RANGE, REACH, Reader, State, UNIT, fill, released, source, state};
     use std::sync::atomic::Ordering::Relaxed;
 
     /// A piece at `address` whose system copy is `memory`.
-    fn place(address: u64, id: u64, memory: &[u8]) {
+    pub(crate) fn place(address: u64, id: u64, memory: &[u8]) {
         let system = memory.as_ptr() as usize;
         let mut g = state();
         let s = g.get_or_insert_with(State::default);
@@ -1846,11 +1865,18 @@ mod source_tests {
         }
     }
 
-    #[test]
-    fn a_read_never_gets_the_bytes_of_the_memorys_next_owner() {
+    /// Where the tests' pieces lie: the one below takes the first address, others are to stay [`UNIT`]s behind it.
+    pub(crate) fn range() -> u64 {
         const BASE: u64 = 0x6000_0000_0000;
         RANGE[0].store(BASE, Relaxed);
         RANGE[1].store(LARGE, Relaxed);
+        BASE
+    }
+
+    #[test]
+    fn a_read_never_gets_the_bytes_of_the_memorys_next_owner() {
+        const BASE: u64 = 0x6000_0000_0000;
+        range();
         let mut memory = vec![0x33u8; UNIT as usize];
         let (start, len) = (memory.as_ptr() as usize, memory.len());
         let mut into = [0xaau8; 64];

@@ -41,6 +41,48 @@ pub(super) fn on() -> bool {
     simple::on() || traced()
 }
 
+/// The shader's name of [`glow_held`].
+pub(super) const GLOW_HELD: &str = "GLOW_HELD";
+/// Whether what glows is kept for as much as it fills of the half metre it stands in, in a street and in a room, by the traced
+/// light and the simple one. A lamp's head or glass is up to thousands of times brighter than what is about it: kept as it is in
+/// the picture for all of that half metre, each place in the air within 16 m was lit by it or not as its ways happened to meet
+/// it, and the light came and went in patches of metres. What is wider than that (a neon sign, a patch of sun) keeps its light.
+pub(super) fn glow_held() -> bool {
+    static ON: PerLight<bool> = PerLight::new();
+    *ON.get_or_init(|| {
+        let on = on() && asked(std::env::var("LARP_PROBE_GLOW_HELD").ok().as_deref());
+        if on {
+            tracing::info!("screen probes, the light kept: what glows counts for as much as it fills of its half metre (LARP_PROBE_GLOW_HELD=0 leaves it out)");
+        }
+        on
+    })
+}
+
+/// Whether `value` of a switch on trial turns it on: `1` alone.
+fn trial_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+/// The parts of the text on trial, off unless their switch is `1`: its name, the shader's and what it does, for the log. Both
+/// lights read the same store and the same air.
+const TRIALS: [(&str, &str, &str); 2] = [
+    ("LARP_KEPT_REST", "KEPT_REST", "the light in the air rests while nothing changes"),
+    ("LARP_KEPT_OWN", "KEPT_OWN", "a place that knows its own room does not take the light of the one in view"),
+];
+/// The shader's names of those asked for.
+pub(super) fn trials() -> impl Iterator<Item = &'static str> {
+    static ON: OnceLock<[bool; TRIALS.len()]> = OnceLock::new();
+    let on = ON.get_or_init(|| {
+        TRIALS.map(|(name, _, what)| {
+            let on = trial_asked(std::env::var(name).ok().as_deref());
+            if on {
+                tracing::info!("screen probes, the light kept: {what} ({name})");
+            }
+            on
+        })
+    });
+    TRIALS.iter().zip(on).filter_map(|((_, define, _), on)| on.then_some(*define))
+}
+
 /// The pass's text with this part at its end.
 pub(super) fn with(text: &mut String) {
     text.push_str(SOURCE);
@@ -61,8 +103,9 @@ impl Kept {
 
     /// The passes, after the placement and the occupancy grid and before the probes, with the trace's bindings set; a
     /// barrier after each.
-    pub(super) fn record(&self, l: &ID3D12GraphicsCommandList, size: (u32, u32), cut: bool, barrier: impl Fn()) {
-        for (step, (x, y)) in self.0.iter().zip(Self::groups(size, cut)) {
+    pub(super) fn record(&self, l: &ID3D12GraphicsCommandList, size: (u32, u32), cut: bool, air: bool, barrier: impl Fn()) {
+        // (The picture's light and the means go on without the air: they tell a light switched, and the clock of all that is kept.)
+        for (step, (x, y)) in self.0.iter().zip(Self::groups(size, cut)).take(if air { 3 } else { 2 }) {
             // SAFETY: an open list with our root signature and views bound; our live pipelines.
             unsafe {
                 l.SetPipelineState(step);
@@ -119,6 +162,85 @@ pub(super) mod tests {
         }
         // The trace with every other part beside it.
         code(&source_with(true, true, &["WORLD_CACHE", "PROBE_TERMS", "OCC_OWN", "OCC_START", "OCC_THIN", "OCC_NO_BODIES", "CAR_SHADE", "KEPT_LIGHT", "STREET_LIGHT"]), windows::core::s!("trace"));
+    }
+
+    /// `text` without what stands under `#ifdef` of one of [`TRIALS`], with what its `#else` holds.
+    fn without_trials(text: &str) -> String {
+        // An open `#if` each: whether it is one of these, and whether its lines are left out now.
+        let (mut out, mut open) = (String::new(), Vec::new());
+        for line in text.lines() {
+            let word = line.trim();
+            let last = open.last().copied().unwrap_or((false, false));
+            if word.starts_with("#if") {
+                let own = TRIALS.iter().any(|(_, define, _)| word.strip_prefix("#ifdef ") == Some(define));
+                open.push((own, own));
+                if own {
+                    continue;
+                }
+            } else if word.starts_with("#else") && last.0 {
+                *open.last_mut().expect("one is open") = (true, false);
+                continue;
+            } else if word.starts_with("#endif") && open.pop().expect("one is open").0 {
+                continue;
+            }
+            if !open.iter().any(|o| o.1) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        assert!(open.is_empty());
+        out
+    }
+
+    /// Off unless asked for; without them each program is, to the byte, that of the text without their lines, in the normal
+    /// light's text and in the simple light's; with them the light is found and its means are taken as before.
+    #[test]
+    fn the_airs_trials_are_only_where_asked() {
+        assert!(trial_asked(Some(" 1 ")) && [None, Some(""), Some("0"), Some("on")].into_iter().all(|v| !trial_asked(v)));
+        let code = |text: &str, entry| crate::host::compile(text, entry, windows::core::s!("cs_5_1")).unwrap_or_else(|e| panic!("{e}"));
+        let normal = source_with(true, false, &["WORLD_CACHE", "KEPT_LIGHT", "STREET_LIGHT"]);
+        let simple = format!("#define SIMPLE_FORGET 1\r\n#define SIMPLE_SIGNS 1\r\n{normal}\r\n{}", include_str!("../screenprobes_simple.hlsl"));
+        for (text, probes) in [(normal, windows::core::s!("trace")), (simple, windows::core::s!("simple_probes"))] {
+            let bare = without_trials(&text);
+            assert!(TRIALS.iter().all(|(_, define, _)| !bare.contains(&format!("#ifdef {define}"))) && bare.contains("float2 u = ray_offset(id);") && bare.contains("lerp(0.35, 1,"));
+            let entries = [ENTRIES[0], ENTRIES[1], ENTRIES[2], probes];
+            let off = entries.map(|e| code(&text, e));
+            for (entry, off) in entries.into_iter().zip(&off) {
+                assert!(*off == code(&bare, entry), "it shows without its switch");
+            }
+            // What it changes of the light's finding, its means and the air; then with the probes.
+            let on = |names: &[&str]| names.iter().map(|n| format!("#define {n} 1\r\n")).collect::<String>() + &text;
+            for (name, changes) in [("KEPT_REST", [false, false, true]), ("KEPT_OWN", [false, false, true])] {
+                let with = on(&[name]);
+                assert_eq!([0, 1, 2].map(|i| code(&with, ENTRIES[i]) != off[i]), changes, "{name}");
+            }
+            let all = on(&TRIALS.map(|(_, define, _)| define));
+            for entry in entries {
+                code(&all, entry);
+            }
+        }
+        assert!(TRIALS.iter().all(|(_, define, _)| !source().contains(&format!("#define {define} "))));
+    }
+
+    /// What glows is held where the light is found and nowhere else, in both lights; the simple light's own
+    /// hold on what glows outside comes on top.
+    #[test]
+    fn what_glows_is_held_where_the_light_is_found() {
+        let code = |text: &str, entry| crate::host::compile(text, entry, windows::core::s!("cs_5_1")).unwrap_or_else(|e| panic!("{e}"));
+        let of = |more: &[&str]| source_with(true, false, &[&["WORLD_CACHE", "KEPT_LIGHT", "STREET_LIGHT"], more].concat());
+        let (off, on) = (of(&[]), of(&[GLOW_HELD]));
+        assert_eq!(ENTRIES.map(|e| code(&off, e) != code(&on, e)), [true, false, false]);
+        assert!(code(&on, ENTRIES[0]) != code(&format!("#define SIMPLE_SIGNS 1\r\n{on}"), ENTRIES[0]), "the simple light's hold is lost");
+    }
+
+    /// What the sets of ways saw fits its word, whatever it was.
+    #[test]
+    fn the_sets_light_fits_its_word() {
+        let number = |name: &str| -> u64 { SOURCE.split(&format!("static const uint {name} = ")).nth(1).and_then(|t| t.split(';').next()).and_then(|t| t.parse().ok()).expect("a number") };
+        let (sets, levels) = (number("REST_SETS"), number("REST_LEVELS"));
+        assert_eq!((sets, levels), (4, 194));
+        assert!(2 * levels.pow(4) + (levels - 1) * (1 + levels + levels.pow(2) + levels.pow(3)) <= u64::from(u32::MAX));
+        assert!(SOURCE.contains("REST_POWERS[5] = { 1, 194, 194 * 194, 194 * 194 * 194, 194u * 194 * 194 * 194 };"));
     }
 
     /// Its words lie past the light store's in `sky` and below the lamps' level, and the store past that.

@@ -31,6 +31,7 @@ game the problem happened — those lines are what turn a log into a fix.
 | `logs\play.log` | The last session's main log: settings applied, card memory, warnings, the error at the end |
 | `logs\play-out.log` | The same session's standard output (launcher runs) |
 | any other `logs\*.log` | The logs kept of runs that ended badly (`play-<date>-<time>.log`), and e.g. a debug log, if one was made |
+| `logs\rdnative.log`, `logs\rdnative-lost.log`, `logs\rdnative-check.log` | Only after a session with [RDNative](rdnative.md): its own log, what it noted of a lost graphics card, and the log of its check |
 | `options.ini`, `controls.ini` | Launcher-level options, if present |
 | `data\<title id>\settings.ini` | Your current in-game/F10 settings |
 | `data\<title id>\crashes.log` | Crash history (appended over many sessions, newest last) |

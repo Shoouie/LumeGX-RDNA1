@@ -1488,15 +1488,18 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
+    // (and to the threads of the layer's that record the lists it writes down)
+    let named = larp_gpu::phases::begin(id);
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
     let counted = larp_gpu::phases::on().then(|| larp_gpu::phases::enter(id));
-    let ran = larp_gpu::phases::ran();
+    let ran = larp_gpu::phases::ran(id);
     let result = original(phase);
     drop(ran);
     if let Some(entered) = counted {
         larp_gpu::phases::leave(entered);
     }
     larp_hle::cardzones::title_records(before);
+    drop(named);
     result
 }
 
@@ -1505,7 +1508,7 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
 /// so the zones of the card's time are grouped by the phase whose work
 /// they are. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    // (and for the counts by phase, `LARP_PHASE_COUNTS`, and the late frames', `LARP_STUTTER`:
+    // (and for the counts by phase, `LARP_PHASE_COUNTS`, and the late frames', `LARP_STUTTER` and `LARP_SLOW_FRAMES`:
     // larp_gpu `phases`)
     if !larp_tracy::ON && !larp_gpu::phases::on() && !larp_gpu::phases::timed() {
         return;
@@ -1607,7 +1610,9 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     #[cfg(windows)]
     larp_hle::antilag::tick_start();
     larp_hle::reflex::tick_begin();
+    larp_hle::inputage::tick_begins();
     let result = original(state);
+    larp_hle::inputage::tick_ends();
     larp_hle::reflex::tick_end();
     result
 }
@@ -1625,6 +1630,7 @@ extern "system" fn frame_token_posting(token: u64) -> u64 {
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     larp_gpu::threadpol::tag(larp_gpu::threadpol::Role::Render);
     larp_hle::reflex::frame_posted(token);
+    larp_hle::inputage::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
     // (Whole rounds of the 9 and the 64 steps the title's shaders take of it.)
     FRAME_NUMBER.store((FRAME_NUMBER.load(Ordering::Relaxed) + 1) % 576, Ordering::Relaxed);
@@ -1753,7 +1759,10 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
                     GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
                 );
             }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+            let since = larp_gpu::timeline::since();
+            let held = GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            larp_gpu::timeline::long(since, larp_gpu::timeline::TABLES_WAITED, block);
+            held
         }
     };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
@@ -2542,6 +2551,8 @@ pub fn bvh_memory(blake3_hex: &str, base: usize) -> bool {
 /// `rt_scene_fill` as it was, and the image's addresses of its two lists' counts.
 static SCENE_FILL: AtomicUsize = AtomicUsize::new(0);
 static SCENE_LISTS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+/// What the pass would build from, for our own rays (`larp_gpu::swrt`).
+static SCENE_AT: std::sync::OnceLock<larp_hle::swrt::SceneAt> = std::sync::OnceLock::new();
 
 /// In place of `rt_scene_fill(context, a, b, c, d)`: nothing when the pass is left out
 /// (`larp_gpu::scenepass`), counted with the objects its lists hold; else the function as it was.
@@ -2551,11 +2562,21 @@ extern "system" fn scene_filled(context: u64, a: u64, b: u64, c: u64, d: u64) ->
         // SAFETY: the dwords at +4 of two list heads in the title's mapped image.
         let listed = SCENE_LISTS.iter().map(|at| u64::from(unsafe { ((at.load(Ordering::Relaxed) + 4) as *const u32).read_volatile() })).sum();
         larp_hle::scenepass::counted(listed);
+        if let Some(at) = SCENE_AT.get() {
+            larp_hle::swrt::scene(at, a);
+        }
+        larp_hle::rtbooks::phase_over();
         return 0;
     }
+    larp_hle::rtbooks::phase_over();
     // SAFETY: the function as it was, with the five arguments its callers pass.
     let original: extern "system" fn(u64, u64, u64, u64, u64) -> u64 = unsafe { std::mem::transmute(SCENE_FILL.load(Ordering::Acquire)) };
     original(context, a, b, c, d)
+}
+
+/// Whether [`rt_scene_pass`] placed its hook.
+pub fn rt_scene_pass_placed() -> bool {
+    SCENE_FILL.load(Ordering::Acquire) != 0
 }
 
 /// Detours the ray-tracing scene's GPU pass in the image at `base` (`larp_gpu::scenepass`), with
@@ -2581,6 +2602,27 @@ pub fn rt_scene_pass(blake3_hex: &str, base: usize) {
     }
     for (slot, rva) in SCENE_LISTS.iter().zip(p.lists) {
         slot.store(base + rva, Ordering::Relaxed);
+    }
+    let s = &p.scene;
+    if s.find.iter().all(|f| read(f.rva, f.entry.len()).as_deref() == Some(f.entry)) {
+        let _ = SCENE_AT.set(larp_hle::swrt::SceneAt {
+            tables: s.tables.map(|t| base + t),
+            set: base + s.set,
+            find: s.find.map(|f| base + f.rva),
+            list: base + p.lists[0],
+            camera: s.camera.map(|c| base + c),
+            materials: s.materials.map(|m| base + m),
+            objects: s.objects.map(|o| base + o),
+            paint: larp_hle::swrt::PaintAt {
+                constants: base + s.paint.constants,
+                pictures: base + s.paint.pictures,
+                kinds: base + s.paint.kinds,
+                names: base + s.paint.names,
+                from: base + s.paint.from,
+                clock: base + s.paint.clock,
+            },
+            bones: base + s.bones,
+        });
     }
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, its entry and
     // calls compared above, and no title code runs yet.
@@ -3069,6 +3111,15 @@ pub fn population(blake3_hex: &str, base: usize) {
     larp_hle::population::mark_hooked(ok);
 }
 
+/// Tells the rows of `LARP_STUTTER` where the title keeps its frame number and game clock; nothing is hooked.
+pub fn frame_counters(blake3_hex: &str, base: usize) {
+    let Some(t) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.frame_counters) else { return };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base` for the whole run: two u32 of its data.
+    if unsafe { larp_hle::stutter::title_counters_at(base + t.frame, base + t.clock_ms) } {
+        tracing::info!("stutter: the rows hold the title's frame number and game clock (title_frame, game_ms)");
+    }
+}
+
 /// The image's base and the shadow choice's table, for [`local_shadows_task`].
 static LOCAL_SHADOWS: std::sync::OnceLock<(usize, larp_game::hooks::LocalShadows)> = std::sync::OnceLock::new();
 
@@ -3090,7 +3141,7 @@ extern "system" fn local_shadows_task() -> u8 {
             ((base + t.cap) as *mut u8).write_volatile(cap);
         }
         let update: extern "system" fn() = std::mem::transmute(base + t.update);
-        update();
+        crate::lampmaps::around(update);
     }
     if !ss::on() && ss::hold().is_none() {
         return 1;
@@ -3177,7 +3228,7 @@ extern "system" fn local_shadow_score(
 pub fn local_shadows(blake3_hex: &str, base: usize) {
     use larp_hle::shadowslots as ss;
     let scores = ss::hold().is_some();
-    if !ss::on() && ss::cap().is_none() && !scores {
+    if !ss::on() && ss::cap().is_none() && !scores && larp_hle::lampmaps::wait().is_none() {
         return;
     }
     let Some(t) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.local_shadows) else {
@@ -3201,6 +3252,7 @@ pub fn local_shadows(blake3_hex: &str, base: usize) {
             return;
         }
     }
+    crate::lampmaps::install(blake3_hex, base);
     if scores {
         let s = t.score;
         // SAFETY: exact verified prologue (eight pushes) in the mapped image before title execution.

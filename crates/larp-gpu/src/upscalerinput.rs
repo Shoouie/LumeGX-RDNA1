@@ -105,7 +105,7 @@ impl Pass {
                     .ok()?,
                 step: device.GetDescriptorHandleIncrementSize(kind),
                 zeros: zeros.0,
-                counts: host.uav_buffer(Pool::Bind, BYTES)?,
+                counts: host.uav_buffer(Pool::Bind, BYTES).inspect(|b| crate::host::name(b, || "counts of the upscaler's inputs".to_owned()))?,
                 back,
                 data: data as usize,
                 busy: AtomicBool::new(false),

@@ -211,22 +211,9 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
     let place = place_of(heap);
     let round = if place == Place::Card && bytes >= 64 << 10 { bytes.next_multiple_of(256 << 10) - bytes } else { 0 };
     let target = desc.Flags.0 & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0 | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0) != 0;
-    tag_rounded(resource, pool, place, bytes, round, target);
+    tag_rounded(resource, pool, place, bytes, round, target, false);
+    crate::bufferbook::made(resource, || format!("{pool:?}"));
     crate::host::name_kind(resource, || format!("{pool:?}, {bytes} bytes"));
-}
-
-/// A committed resource of `bytes` in `pool` leaves the card's memory while it lives (`away`,
-/// `crate::twinaway`), or is back. Back before its end, which takes out what [`committed`] put in.
-pub(crate) fn away(pool: Pool, bytes: u64, away: bool) {
-    let round = if bytes >= 64 << 10 { bytes.next_multiple_of(256 << 10) - bytes } else { 0 };
-    let counts = [(&BYTES[pool as usize][Place::Card as usize], bytes), (&ROUNDED[1], round), (&ROUNDED_BY[pool as usize], round)];
-    for (count, bytes) in counts {
-        if away {
-            count.fetch_sub(bytes, Ordering::Relaxed);
-        } else {
-            count.fetch_add(bytes, Ordering::Relaxed);
-        }
-    }
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
@@ -234,7 +221,7 @@ pub(crate) fn away(pool: Pool, bytes: u64, away: bool) {
 pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
-    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
+    tag_rounded(heap, pool, place_of(&desc.Properties), desc.SizeInBytes, 0, false, true);
 }
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
@@ -261,13 +248,9 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
     IN_HEAPS[place as usize].fetch_sub(bytes, Ordering::Relaxed);
 }
 
-/// Counts `bytes` at `place` into `pool` until the host destroys `object`.
-fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    tag_rounded(object, pool, place, bytes, 0, false);
-}
-
-fn tag_rounded(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64, round: u64, target: bool) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes, round, target }));
+/// Counts `bytes` at `place` into `pool` until the host destroys `object`, a heap or a resource on its own.
+fn tag_rounded(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64, round: u64, target: bool, heap: bool) {
+    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes, round, target, heap }));
     if round > 0 {
         ROUNDED[0].fetch_add(1, Ordering::Relaxed);
         ROUNDED[1].fetch_add(round, Ordering::Relaxed);
@@ -306,6 +289,8 @@ struct Tag {
     round: u64,
     /// A render target or depth texture ([`ROUNDED_TARGETS`]).
     target: bool,
+    /// The object is a heap, not a resource on its own.
+    heap: bool,
 }
 
 #[repr(C)]
@@ -349,6 +334,14 @@ impl Tag {
             // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
             sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            // (The moment the host destroys it, not the one the layer let go of it.)
+            use crate::lastchanges::Kind;
+            let kind = match (tag.heap, tag.pool) {
+                (true, Pool::Copies) => Kind::CopyHeapGone,
+                (true, _) => Kind::OtherHeapGone,
+                (false, _) => Kind::OwnGone,
+            };
+            crate::lastchanges::note(kind, tag.bytes >> 10);
             if tag.round > 0 {
                 ROUNDED[0].fetch_sub(1, Ordering::Relaxed);
                 ROUNDED[1].fetch_sub(tag.round, Ordering::Relaxed);
@@ -490,6 +483,7 @@ pub(crate) fn second() {
     crate::host::trim_scratch();
     crate::heaps::second();
     crate::commitmem::second();
+    crate::smallkeep::second(over);
     crate::ownheap::second();
     crate::missing::second();
     crate::sparse::second();
@@ -587,14 +581,21 @@ fn card_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         upload >> 10
     );
     tracing::info!("card memory, small buffers on 64 KiB: {}", crate::truebytes::line());
-    if let Some(twins) = crate::twinaway::line() {
-        tracing::info!("card memory, {twins}");
+    if let Some(written) = crate::ownedslab::line() {
+        tracing::info!("card memory, {written}");
     }
     if let Some(small) = crate::smallpool::line() {
         tracing::info!("card memory, {small}");
     }
+    if let Some(kept) = crate::smallkeep::line() {
+        tracing::info!("card memory, {kept}");
+    }
     if let Some(fill) = crate::texheap::fill() {
         tracing::info!("card memory, streamed textures' heaps: {}", crate::texheap::fill_line(&fill));
+        // (Said here too: the compaction's own line comes only once it moved something.)
+        if let Some(lean) = crate::texheap::lean_line() {
+            tracing::info!("card memory, {lean}");
+        }
     }
 }
 
@@ -637,7 +638,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     );
     tracing::debug!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
-         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}{}{}; commit left {} of a limit of {}",
+         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}{}; commit left {} of a limit of {}",
         if passed { ", as the card's use passes its budget" } else { "" },
         mb(card),
         list(Place::Card),
@@ -682,7 +683,6 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
                 mb(emptied)
             ),
         },
-        crate::heapdemand::line(),
         mb(commit_left),
         mb(commit_limit)
     );

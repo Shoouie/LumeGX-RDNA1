@@ -1037,6 +1037,7 @@ pub fn prepare() -> Result<String, String> {
         ));
     }
     HELIX_CORE.store(helix_named(&core), Relaxed);
+    crate::upscalerlib::say(vec![(&core).into()]);
     let preset = preset();
     let negate_jitter = std::env::var("LARP_DLSS_JITTER").as_deref() == Ok("negate");
     let _ = NGX.set(Ngx { preset, negate_jitter, ..ngx });

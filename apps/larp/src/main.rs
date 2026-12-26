@@ -21,6 +21,8 @@ mod nvprofile;
 mod phaseorder;
 mod pieces;
 mod record_sets;
+mod rtbooks;
+mod lampmaps;
 mod run;
 mod shader;
 mod stuck;

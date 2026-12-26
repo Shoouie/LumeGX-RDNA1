@@ -23,6 +23,10 @@ pub(crate) mod links;
 
 #[inline]
 pub(crate) fn on() -> bool {
+    #[cfg(test)]
+    if tests::HERE.get() {
+        return true;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_FRAME_TIMELINE").is_ok_and(|v| v.trim() == "1"))
 }
@@ -161,11 +165,17 @@ impl Drop for Span {
     }
 }
 
+/// Whether [`mark`]s are taken: for the timeline, or for `crate::slowframes`' sums.
+#[inline]
+pub(crate) fn marks() -> bool {
+    on() || crate::slowframes::on()
+}
+
 /// A place, stage or wait of the submit side, `arg` its number; ends when dropped.
 pub struct Mark(Option<(u8, u32, u64, u64)>);
 
 pub fn mark(kind: u8, arg: u32) -> Mark {
-    if !on() {
+    if !marks() {
         return Mark(None);
     }
     Mark(Some((kind, arg, now(), tag())))
@@ -180,8 +190,36 @@ impl Mark {
 impl Drop for Mark {
     fn drop(&mut self) {
         if let Some((kind, arg, t0, tag)) = self.0 {
-            push(kind, t0, tag, arg, 0);
+            if crate::slowframes::on() && matches!(kind, PLACE | STAGE) {
+                crate::slowframes::place(arg, now().saturating_sub(t0));
+            }
+            if on() {
+                push(kind, t0, tag, arg, 0);
+            }
         }
+    }
+}
+
+/// What a [`long`] row is: a hold of the fed heap's lock and a wait for it (each with the
+/// announcement's number added), a wait at the global tables' lock, the whole of the narrowed pool region's write-back.
+pub const FEED_HELD: u32 = 200;
+pub const FEED_WAITED: u32 = 210;
+pub const TABLES_WAITED: u32 = 220;
+pub const POOL_REGION: u32 = 230;
+
+/// The time now where a hold or a wait begins that may be told by [`long`]; `None` with the
+/// timeline off.
+pub fn since() -> Option<u64> {
+    on().then(now)
+}
+
+/// A hold or a wait that began at `since`, if it lasted 0.3 ms or more: a row of kind
+/// [`WITHIN`] with `arg` and `extra` (bytes, or the block).
+pub fn long(since: Option<u64>, arg: u32, extra: u64) {
+    if let Some(t0) = since
+        && now().saturating_sub(t0) >= 300_000
+    {
+        push(WITHIN, t0, tag(), arg, extra);
     }
 }
 
@@ -208,17 +246,52 @@ pub(crate) fn window() {
     if !on() {
         return;
     }
-    links::window();
-    let mut events = EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+    // On a thread of its own: the rows of five seconds took 0.1 to 0.3 s to write, which made of
+    // the frame presented just now the longest of all.
+    static WRITER: OnceLock<Option<std::sync::mpsc::Sender<Vec<Ev>>>> = OnceLock::new();
+    let writer = WRITER.get_or_init(|| {
+        let (to, from) = std::sync::mpsc::channel::<Vec<Ev>>();
+        let spawned = std::thread::Builder::new().name("larp-timeline".into()).spawn(move || {
+            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+            larp_core::stack::commit();
+            // SAFETY: the calling thread's own priority; nobody waits for it.
+            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
+            let mut events = Vec::new();
+            for more in from {
+                events.extend(more);
+                links::window();
+                report(&mut events);
+            }
+        });
+        spawned.inspect_err(|e| tracing::warn!(error = %e, "frame timeline: no thread to write it")).ok().map(|_| to)
+    });
+    let events = std::mem::take(&mut *EVENTS.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(writer) = writer {
+        let _ = writer.send(events);
+    }
+}
+
+/// The frames of `events` that are whole: those before the last two.
+fn whole(events: &mut Vec<Ev>) -> Vec<Ev> {
     let last = events.iter().map(|e| e.tag).max().unwrap_or(0);
     if last < 3 {
+        return Vec::new();
+    }
+    let (done, kept) = events.iter().partition(|e| e.tag < last - 1);
+    *events = kept;
+    done
+}
+
+fn report(events: &mut Vec<Ev>) {
+    let done = whole(events);
+    if done.is_empty() {
         return;
     }
-    let limit = last - 1;
-    let (done, kept): (Vec<Ev>, Vec<Ev>) = events.iter().partition(|e| e.tag < limit);
-    *events = kept;
-    drop(events);
     write_file(&done);
+    let mut by_tag: std::collections::HashMap<u64, Vec<&Ev>> = std::collections::HashMap::new();
+    for e in &done {
+        by_tag.entry(e.tag).or_default().push(e);
+    }
     let ms = |ns: u64| ns as f64 / 1e6;
     // Per frame k: [frame, tick, flip, flip->first list, record phase, busy sum, concurrency, max concurrency,
     //   lists, longest list, tail (last close -> next flip), submit places, submit waits, present, lists-per-ms]
@@ -231,13 +304,14 @@ pub(crate) fn window() {
             continue;
         }
         let k = a.tag;
-        let mine = |kind: u8| done.iter().filter(move |e| e.kind == kind && e.tag == k);
+        let of_frame = by_tag.get(&k).map_or(&[][..], |v| v);
+        let mine = |kind: u8| of_frame.iter().copied().filter(move |e| e.kind == kind);
         let lists: Vec<&Ev> = mine(LIST).collect();
         let (first, close) = lists.iter().fold((u64::MAX, 0), |(f, c), e| (f.min(e.t0), c.max(e.t1)));
         let phase = if lists.is_empty() { 0 } else { close - first };
         let busy: u64 = lists.iter().map(|e| e.extra).sum();
         let longest = lists.iter().map(|e| e.t1 - e.t0).max().unwrap_or(0);
-        let tick: u64 = done.iter().filter(|e| e.kind == TICK && e.tag == k).map(|e| e.t1 - e.t0).sum();
+        let tick: u64 = mine(TICK).map(|e| e.t1 - e.t0).sum();
         let queue = crate::submitzones::QUEUE as u32;
         let place_sum = |f: &dyn Fn(u32) -> bool| -> u64 {
             mine(PLACE).filter(|e| f(e.arg)).map(|e| e.t1 - e.t0).sum()
@@ -281,10 +355,17 @@ pub(crate) fn window() {
 }
 
 fn file_path() -> std::path::PathBuf {
+    #[cfg(test)]
+    if let Some(path) = tests::FILE_AT.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return path;
+    }
     std::env::var_os("LARP_FRAME_TIMELINE_FILE").map(std::path::PathBuf::from).unwrap_or_else(|| {
         std::env::var_os("LARP_DATA_DIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("frame-timeline.csv")
     })
 }
+
+/// Whether the log says that the file could not be made.
+static NOT_MADE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn write_file(events: &[Ev]) {
     use std::io::Write;
@@ -292,11 +373,19 @@ fn write_file(events: &[Ev]) {
     let mut file = FILE.lock().unwrap_or_else(|e| e.into_inner());
     if file.is_none() {
         let path = file_path();
-        *file = std::fs::File::create(&path).ok().map(|mut f| {
-            let _ = writeln!(f, "kind,tag,tid,t0_ns,t1_ns,arg,extra");
-            tracing::info!(path = %path.display(), "frame timeline: events written here (LARP_FRAME_TIMELINE)");
-            f
-        });
+        // Tried again at the next window; said once.
+        *file = std::fs::File::create(&path)
+            .inspect_err(|e| {
+                if !NOT_MADE.swap(true, Relaxed) {
+                    tracing::warn!(path = %path.display(), error = %e, "frame timeline: its file cannot be made, the events are lost (LARP_FRAME_TIMELINE_FILE)");
+                }
+            })
+            .ok()
+            .map(|mut f| {
+                let _ = writeln!(f, "kind,tag,tid,t0_ns,t1_ns,arg,extra");
+                tracing::info!(path = %path.display(), "frame timeline: events written here (LARP_FRAME_TIMELINE)");
+                f
+            });
     }
     if let Some(f) = file.as_mut() {
         let mut out = String::with_capacity(events.len() * 48);
@@ -304,5 +393,73 @@ fn write_file(events: &[Ev]) {
             out.push_str(&format!("{},{},{},{},{},{},{}\n", e.kind, e.tag, e.tid, e.t0, e.t1, e.arg, e.extra));
         }
         let _ = f.write_all(out.as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    thread_local! {
+        /// The timeline is on for this thread alone, a test's.
+        pub(super) static HERE: Cell<bool> = const { Cell::new(false) };
+    }
+    pub(super) static FILE_AT: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+    #[test]
+    fn the_events_of_a_window_reach_the_file_by_the_thread() {
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let began = Instant::now();
+            while !done() {
+                assert!(began.elapsed().as_secs() < 20, "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        let frames = |n: u64| {
+            for _ in 0..n {
+                drop(span(FLIP));
+                list_begin();
+                list_close();
+            }
+            window();
+        };
+        let folder = std::env::temp_dir().join(format!("larp-timeline-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let path = folder.join("frame-timeline.csv");
+        *FILE_AT.lock().unwrap() = Some(path.clone());
+        HERE.set(true);
+        // No such folder: said, and tried again at the next window.
+        frames(5);
+        until("a file that cannot be made is said", &|| NOT_MADE.load(Relaxed));
+        std::fs::create_dir_all(&folder).unwrap();
+        let first = tag() + 1;
+        frames(5);
+        HERE.set(false);
+        // (The last two frames wait for the next window.)
+        let row = |kind: u8, tag: u64| format!("\n{kind},{tag},");
+        let text = || std::fs::read_to_string(&path).unwrap_or_default();
+        until("the rows are in the file", &|| text().contains(&row(LIST, first + 2)));
+        let text = text();
+        assert!(text.starts_with("kind,tag,tid,t0_ns,t1_ns,arg,extra\n"));
+        for tag in first..first + 3 {
+            assert!(text.contains(&row(FLIP, tag)) && text.contains(&row(LIST, tag)), "frame {tag}: {text}");
+        }
+        assert!(!text.contains(&row(FLIP, first + 3)));
+        *FILE_AT.lock().unwrap() = None;
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_frame_is_told_once_and_only_when_it_is_whole() {
+        let ev = |tag| Ev { t0: 0, t1: 1, tag, tid: 1, kind: LIST, arg: 0, extra: 0 };
+        let mut events: Vec<Ev> = [1, 2, 2].map(ev).into();
+        assert!(whole(&mut events).is_empty() && events.len() == 3);
+        events.extend([3, 4, 5].map(ev));
+        let tags = |v: &[Ev]| v.iter().map(|e| e.tag).collect::<Vec<_>>();
+        assert_eq!(tags(&whole(&mut events)), [1, 2, 2, 3]);
+        assert_eq!(tags(&events), [4, 5]);
+        // A row that ended late belongs to its own frame all the same.
+        events.extend([5, 6, 7].map(ev));
+        assert_eq!(tags(&whole(&mut events)), [4, 5, 5]);
     }
 }

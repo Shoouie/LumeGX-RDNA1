@@ -103,6 +103,8 @@ pub(crate) struct Pending {
     needed: AtomicBool,
     /// Not made because it has a blob ([`super::lost`]).
     passed: AtomicBool,
+    /// By the list of what earlier starts made ([`super::madelist`]).
+    by_list: AtomicBool,
     /// How it was made last, for the lines of waits ([`Making`]).
     making: Making,
     /// The host had no memory for it ([`Lack`]).
@@ -261,6 +263,7 @@ impl Pending {
             left: AtomicU64::new(0),
             needed: AtomicBool::new(false),
             passed: AtomicBool::new(false),
+            by_list: AtomicBool::new(false),
             making: Making::default(),
             lack: Lack::default(),
         }
@@ -295,6 +298,7 @@ impl Pending {
             left: AtomicU64::new(0),
             needed: AtomicBool::new(false),
             passed: AtomicBool::new(false),
+            by_list: AtomicBool::new(false),
             making: Making::default(),
             lack: Lack::default(),
         }
@@ -423,7 +427,8 @@ impl Pending {
         super::dynbias::take_refused();
         let passes = warming && super::lost::passes_over();
         // (known by an earlier start's list, or by working out its blob's name)
-        let (mut made, passed) = if passes && super::madelist::passes(&self.key) {
+        let by_list = passes && super::madelist::passes(&self.key);
+        let (mut made, passed) = if by_list {
             (None, true)
         } else {
             super::madelist::watch();
@@ -438,6 +443,7 @@ impl Pending {
                 if !asked {
                     self.warmed.store(true, Ordering::Relaxed);
                     self.passed.store(true, Ordering::Relaxed);
+                    self.by_list.store(by_list, Ordering::Relaxed);
                     leaves(self);
                     self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
                     PASSED.fetch_add(1, Ordering::Relaxed);
@@ -445,7 +451,9 @@ impl Pending {
                 !asked
             };
             if released {
-                super::madelist::passed();
+                if by_list {
+                    super::madelist::passed();
+                }
                 let (lock, done) = &DONE;
                 let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
                 done.notify_all();
@@ -1677,6 +1685,15 @@ pub(crate) fn feed_watchdog_at(at: usize) {
     feeder();
 }
 
+/// The title's code runs ([`title_begins`]).
+static TITLE_RUNS: AtomicBool = AtomicBool::new(false);
+
+/// The title's code is about to run: its watchdog is fed until its first picture
+/// ([`crate::stall::TitleStart`]).
+pub(crate) fn title_begins() {
+    TITLE_RUNS.store(true, Ordering::Relaxed);
+}
+
 /// Whether the watchdog is fed for the whole run and not only while a title
 /// thread waits for a pipeline: with GPU-based validation on
 /// (`LARP_D3D12_GBV` with the debug layer; `crate::host`). Validation
@@ -2012,9 +2029,20 @@ fn feeder() {
             larp_core::stack::commit();
             let mut fed = false;
             let mut slow = crate::stall::SlowFrame::new(Instant::now());
+            let mut start = crate::stall::TitleStart::new();
+            // Times the watchdog was fed for the title's start.
+            let mut start_fed = 0;
             loop {
                 std::thread::sleep(Duration::from_millis(500));
-                let slow_frame = slow.feeds(Instant::now()) && slow_frame_feeds();
+                let now = Instant::now();
+                let (new, starts) = start.look(now, TITLE_RUNS.load(Ordering::Relaxed), crate::queue::presented());
+                crate::stall::say_start(new, start_fed);
+                if new == crate::stall::Began::Title {
+                    // (The first frame is no older than the title: our own setup is not its time.)
+                    slow = crate::stall::SlowFrame::new(now);
+                }
+                let title_start = starts && slow_frame_feeds() && !crate::lastword::unanswered();
+                let slow_frame = slow.feeds(now) && slow_frame_feeds();
                 let at = HEARTBEAT.load(Ordering::Relaxed);
                 if at != 0
                     && (queue_feeds()
@@ -2022,6 +2050,7 @@ fn feeder() {
                         || AT_PHASES.load(Ordering::Relaxed)
                         || CARD_WAITS.load(Ordering::Relaxed) != 0
                         || slow_frame
+                        || title_start
                         || feeds_always())
                 {
                     // SAFETY: the heartbeat of this build of the title
@@ -2030,7 +2059,8 @@ fn feeder() {
                     // stores times there and compares them.
                     unsafe { (*(at as *const AtomicU64)).fetch_add(1, Ordering::Relaxed) };
                     FEEDS.fetch_add(1, Ordering::Relaxed);
-                    if !fed {
+                    start_fed += u64::from(title_start);
+                    if !fed && !title_start {
                         fed = true;
                         if feeds_always() {
                             tracing::info!("title's watchdog: fed for the whole run (GPU-based validation is on)");
@@ -2623,17 +2653,19 @@ fn probe_driver(list: &[super::created::Listed], stored: &mut super::created::Li
 /// Pipelines passed over since [`make_passed_over`] last looked for them.
 static PASSED: AtomicU64 = AtomicU64::new(0);
 
-/// Queues what was passed over, to be made after all (`super::lost`): how many.
-fn make_passed_over() -> usize {
-    if PASSED.swap(0, Ordering::Relaxed) == 0 {
+/// Queues what was passed over, to be made after all (`super::lost`), or only what was by the list of earlier starts, to be looked at
+/// the long way (`super::madelist`): how many.
+fn make_passed_over(by_list: bool) -> usize {
+    if !by_list && PASSED.swap(0, Ordering::Relaxed) == 0 {
         return 0;
     }
     let passed: Vec<Arc<Pending>> = {
         let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-        shared.iter().flat_map(|s| s.values()).filter(|p| p.passed.load(Ordering::Relaxed)).cloned().collect()
+        shared.iter().flat_map(|s| s.values()).filter(|p| p.passed.load(Ordering::Relaxed) && (!by_list || p.by_list.load(Ordering::Relaxed))).cloned().collect()
     };
     for p in &passed {
         p.passed.store(false, Ordering::Relaxed);
+        p.by_list.store(false, Ordering::Relaxed);
         p.warmed.store(false, Ordering::Relaxed);
         queue(p);
     }
@@ -2868,6 +2900,7 @@ pub fn wait_until_all_made() {
     }
     AT_PHASES.store(false, Ordering::Relaxed);
     if !PHASES_DONE.swap(true, Ordering::Relaxed) {
+        crate::losslearned::world();
         summary("the world's start");
     }
     if drawn {
@@ -3102,11 +3135,12 @@ fn progress() {
                 }
             }
             if super::madelist::voided() {
-                make_passed_over();
+                let again = make_passed_over(true);
+                tracing::info!(again, "pipelines: looked at again the long way, after a list of earlier starts that does not hold");
             }
             // Before the hold can end: with an `all` hold what the driver lost is waited for too.
             let settled = WAITING.load(Ordering::Relaxed) == 0 && LISTED_QUEUED.load(Ordering::Relaxed);
-            if (!super::lost::makes_all() || make_passed_over() == 0) && settled {
+            if (!super::lost::makes_all() || make_passed_over(false) == 0) && settled {
                 super::lost::all_made();
             }
             if let Some((since, from)) = background
@@ -3186,6 +3220,7 @@ fn progress() {
                         summary("the title's input");
                     }
                     crate::shader_cache::drain_soon("the pipeline hold ended");
+                    crate::shaderparts::said("the pipeline hold ended");
                 }
                 let [more, of_more] = [0, 1].map(|i| MORE_MS[i].load(Ordering::Relaxed));
                 if more != 0 {

@@ -158,7 +158,7 @@ pub(super) fn occ_grid(device: &ID3D12Device) -> windows::core::Result<(ID3D12Re
         occ_bytes()
     });
     let bytes = bytes[0].max(bytes[1]);
-    let made = (buffer(device, bytes)?, bytes);
+    let made = (buffer_for(device, "occupancy grid", bytes)?, bytes);
     *grid = Some(made.clone());
     Ok(made)
 }
@@ -194,6 +194,11 @@ pub(super) fn warm(device: &ID3D12Device, pass: &Pass) {
     if occ_wanted() || (refl_share() > 0.0 && trace()) {
         let _ = pipes(device, pass);
     }
+}
+
+/// The occupancy grid, where this light has one.
+pub(super) fn grid(device: &ID3D12Device, pass: &Pass) -> Option<&'static ID3D12Resource> {
+    pipes(device, pass).map(|p| &p.occ)
 }
 
 fn pipes(device: &ID3D12Device, pass: &Pass) -> Option<&'static Pipes> {
@@ -522,9 +527,9 @@ pub(crate) fn reflections_filled(list: &HostList, state: &mut crate::draw::State
     let mut g4 = [0u32; G4_CONSTANTS as usize];
     g4[0] = G4_CUBE | if exits.is_some() { G4_EXITS } else { 0 };
     g4[1] = share.to_bits();
-    g4[2] = exits.map_or(0, |(_, across, down)| across | down << 16);
+    g4[2] = exits.as_ref().map_or(0, |(_, across, down)| across | down << 16);
     let mut views = Vec::new();
-    if let Some((e, _, _)) = exits {
+    if let Some((e, _, _)) = &exits {
         // SAFETY: our live buffer.
         views.push((P_WORDS, unsafe { e.GetGPUVirtualAddress() }));
         list.keep(e);

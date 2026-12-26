@@ -775,10 +775,9 @@ impl Locked {
         }
     }
 
-    /// The budget, the count of loans and what is lent for the processor's part now, for
-    /// [`Locked::unlend`].
-    fn loans(&self) -> (u64, u64, u64) {
-        (self.budget(), LOANS.load(Relaxed), needed::processors::lent_so_far())
+    /// The budget and the count of loans now, for [`Locked::unlend`].
+    fn loans(&self) -> (u64, u64) {
+        (self.budget(), LOANS.load(Relaxed))
     }
 
     /// A hand-out refused after loans made for it ([`Locked::lend`]) leaves
@@ -788,9 +787,8 @@ impl Locked {
     /// back where it was then, and at most the budget then. The hand-out's
     /// last settle ([`alloc_map`]) then keeps it to the pause as it is by
     /// then.
-    fn unlend(&self, before: (u64, u64, u64)) {
+    fn unlend(&self, before: (u64, u64)) {
         LOANS.store(before.1, Relaxed);
-        needed::processors::lent_again(before.2);
         if self.budget() != before.0 {
             self.set_budget(before.0.max(self.used().saturating_add(0xFFFF) & !0xFFFF));
         }
@@ -1818,7 +1816,6 @@ pub unsafe fn free_map(map: *mut u8) {
         unsafe { (usize::from(map.read()), usize::from(map.add(1).read()), map.add(2).cast::<u16>().read_unaligned()) };
     // SAFETY: the map's chunks.
     let field = |i: usize, f: usize| unsafe { chunk(map, i).add(f).read_unaligned() };
-    let used = t.used();
     let mut g = state();
     let Some(st) = g.as_mut() else {
         breach(format_args!("a resource map's release before the arena was opened; nothing is given back"));
@@ -1857,9 +1854,6 @@ pub unsafe fn free_map(map: *mut u8) {
         if gpu {
             crate::texevents::unmapped(at, bytes as usize);
         }
-    }
-    if physicals == 0 {
-        needed::processors::repaid(used.saturating_sub(t.used()));
     }
     t.settle();
     // Refused threads start their streak again: something may fit now.
@@ -1989,7 +1983,7 @@ fn say_refused(budget: u64, room: u64, no_lock: u64) {
     // without its lock, for the log.
     let (used, now) = unsafe { ((t.used as *const u64).read_volatile(), (t.budget as *const u64).read_volatile()) };
     let [detail_mb, share_mb, ceiling_mb, left_out, naps] = needed::figures();
-    let [processors_mb, processors_lent_mb] = needed::processors::figures();
+    let processors_mb = needed::processors::held() >> 20;
     tracing::info!(
         for_budget,
         for_room,
@@ -2001,7 +1995,6 @@ fn say_refused(budget: u64, room: u64, no_lock: u64) {
         loans = LOANS.load(Relaxed),
         detail_mb,
         processors_mb,
-        processors_lent_mb,
         share_mb,
         ceiling_mb,
         left_out,
@@ -2010,7 +2003,7 @@ fn say_refused(budget: u64, room: u64, no_lock: u64) {
         waited = needed::waited_by_kind(),
         "streamed memory: hand-outs refused since the last such line (tries, said at most once a minute; waited: the \
          kind of load, how many waited, the longest wait in seconds, how many wait now; processors_mb: of the pool, \
-         what the card never reads, and how much of the budget is lent for that)"
+         what the card never reads)"
     );
 }
 

@@ -967,6 +967,7 @@ mod scatter {
     /// in each of several runs.
     #[test]
     fn of_texels_alike_the_same_one_always_wins() {
+        let _one = crate::softdevice::one();
         // SAFETY: plain creation of a software device.
         let device = unsafe {
             let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("a factory");

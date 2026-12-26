@@ -711,12 +711,12 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     uint nth = probe_of(gid);
     uint p = probes;
     [branch] if (probes > LISTED) {
-        uint2 at = nth < probes ? records.Load2(nth * 12) : uint2(0, asuint(-1.0));
+        uint2 at = nth < probes ? records.Load2(min(nth, probes - 1) * 12) : uint2(0, asuint(-1.0));
         if (asfloat(at.y) >= 0 && kind_of(at.x) == TRACE_KIND) p = nth;
     } else if (nth < sky.Load(LISTS_AT + TRACE_KIND * 4)) {
         p = sky.Load(LIST_AT + (TRACE_KIND == KIND_ROOM ? nth : probes - 1 - nth) * 4);
     }
-    uint3 w = p < probes ? records.Load3(p * 12) : uint3(0, asuint(-1.0), 0);
+    uint3 w = p < probes ? records.Load3(min(p, probes - 1) * 12) : uint3(0, asuint(-1.0), 0);
     float z = asfloat(w.y);
     bool active = z >= 0;
     float2 size = render_size();
@@ -1146,7 +1146,7 @@ float near_texel(uint i, uint gi, float3 dir, float3 x, float own_t, out float3 
 void filter(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 {
     uint p = probe_of(gid);
-    uint3 w = p < probes ? records.Load3(p * 12) : uint3(0, asuint(-1.0), 0);
+    uint3 w = p < probes ? records.Load3(min(p, probes - 1) * 12) : uint3(0, asuint(-1.0), 0);
     float z = asfloat(w.y);
     // No return before the group's barriers: an inactive probe's threads write nothing.
     bool active = z >= 0;

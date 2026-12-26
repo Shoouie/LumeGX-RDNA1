@@ -137,6 +137,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 
 ### `0xC00000FD`, `0xC0000374` or `0xC0000409` — Ends Without an Address in the Game
 - **What they are:** a full stack, a damaged heap, and a program's own emergency stop. Newer builds write a record for the first two, and the launcher takes the third from Windows' event log. A line `another program's file: ...` in the record names a mod or overlay the crash happened in: take it out or close that program first.
+- **`the report of it failed itself`** at the end of a record: LumeGX's own report of the crash could not be made on that thread, mostly because its memory was damaged. The record's second line is still the first fault, the one to look at.
 
 ### `+0x2215c35` or `+0x23cf683` — Freeze for 30 Seconds Followed by Crash
 - **Exact Cause:** The title's 30-second hang watchdog fired because the main loop stalled (usually heavy first-time shader compilation or disk I/O stall).

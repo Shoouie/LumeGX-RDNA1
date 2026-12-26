@@ -114,9 +114,10 @@ fn line_time(line: &str) -> Option<i64> {
 /// A session not yet sent: its `play.log` time, newer than `sent` (the last one sent), and why.
 /// A crash counts if it came in that session: after `sent`, and not before the log began. An
 /// older crash is in the zip all the same (`crashes.log` goes with every upload), but the
-/// session sent is not the one it ended.
+/// session sent is not the one it ended. A start on a card that was refused is written down in
+/// `crashes.log` too, and is no crash.
 pub fn unsent(layer: &Layer, sent: i64) -> Option<(i64, Reason)> {
-    let crash = crate::services::last_crash(Some(layer)).map(|c| c.when);
+    let crash = crate::services::last_crash(Some(layer)).filter(|_| !crate::services::card_refused(layer)).map(|c| c.when);
     unsent_by(play_log_time(layer)?, play_log_start(layer), crash, sent)
 }
 
@@ -141,9 +142,13 @@ pub enum Ended {
     Closed,
     /// It wrote a crash down.
     Crashed,
+    /// Windows ended the session it ran in (shut down, restarted, signed out), and it with it.
+    Session,
     /// Neither: its log just stops. The process was killed, the PC went down, or it never got as
     /// far as either.
     Stopped,
+    /// It never began: the graphics card or its driver was refused.
+    Refused,
 }
 
 impl Ended {
@@ -151,14 +156,19 @@ impl Ended {
         match self {
             Ended::Closed => "closed",
             Ended::Crashed => "crashed",
+            Ended::Session => "Windows session ended",
             Ended::Stopped => "stopped",
+            Ended::Refused => "card refused",
         }
     }
 }
 
 /// How the session `play.log` holds ended. `sent` is the last one sent, as for [`unsent`].
 pub fn ended(layer: &Layer, sent: i64) -> Ended {
-    let tail = crate::services::log_tail(&layer.home.join("logs").join("play.log"), 32 << 10).unwrap_or_default();
+    if crate::services::card_refused(layer) {
+        return Ended::Refused;
+    }
+    let tail = crate::services::log_tail(&layer.home.join("logs").join("play.log"), larp_core::runlog::SESSION_TAIL as u64).unwrap_or_default();
     ended_by(&tail, play_log_start(layer), crate::services::written_crash(layer).map(|c| c.when), sent)
 }
 
@@ -177,6 +187,7 @@ fn ended_by(tail: &str, start: Option<i64>, crash: Option<i64>, sent: i64) -> En
         (Some(line), Some(when)) if line_time(line).is_some_and(|at| when > at) => Ended::Crashed,
         (Some(_), _) => Ended::Closed,
         (None, Some(_)) => Ended::Crashed,
+        (None, None) if larp_core::runlog::session_ended(tail) => Ended::Session,
         (None, None) => Ended::Stopped,
     }
 }
@@ -188,6 +199,9 @@ pub struct About {
     pub game: String,
     pub card: String,
     pub system: String,
+    /// What the session's log says of the experimental driver extension (`rdnative::said_in_log`), if it says anything.
+    /// In the zip only.
+    pub extension: Option<String>,
     /// In the zip only.
     pub ended: Ended,
 }
@@ -207,8 +221,10 @@ fn about_text(reason: Reason, about: &About) -> String {
         ("Card", about.card.as_str()),
         ("System", about.system.as_str()),
     ]
+    .into_iter()
+    .chain(about.extension.as_deref().map(|e| ("RDNative", e)))
     .map(|(name, value)| format!("{name}: {}\r\n", header_safe(value)))
-    .concat()
+    .collect()
 }
 
 /// The zip `zip` with one more file, `name`, stored as it is, after those it has, which are not
@@ -265,7 +281,7 @@ fn with_file(zip: &[u8], name: &str, data: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The CRC-32 a zip keeps of each file.
-fn crc32(data: &[u8]) -> u32 {
+pub(crate) fn crc32(data: &[u8]) -> u32 {
     !data.iter().fold(!0u32, |crc, &b| (0..8).fold(crc ^ u32::from(b), |c, _| if c & 1 == 1 { c >> 1 ^ 0xEDB8_8320 } else { c >> 1 }))
 }
 
@@ -319,6 +335,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_refused_card_is_sent_as_a_session_and_not_as_a_crash() {
+        let home = std::env::temp_dir().join(format!("larp-refused-{}", std::process::id()));
+        std::fs::create_dir_all(home.join("logs")).unwrap();
+        std::fs::create_dir_all(home.join("data").join("7952987A")).unwrap();
+        let layer = Layer { exe: home.join("bin").join("larp.exe"), bin: home.join("bin"), replace: None, home: home.clone() };
+        let now = crate::paths::unix_now();
+        std::fs::write(home.join("data").join("7952987A").join("crashes.log"), format!("unix time {now}, process 1\nlarp: LumeGX cannot use this PC's graphics.\n\n")).unwrap();
+        let play = |line: &str| std::fs::write(home.join("logs").join("play.log"), format!("2026-01-01T00:00:00.0Z  INFO start\n{line}\n")).unwrap();
+        play("2026-01-01T00:00:01.0Z ERROR larp_gpu::host: host device: no D3D12 device; command lists will not run error=the host device has no D3D12 enhanced barriers");
+        assert_eq!(unsent(&layer, 1).unwrap().1, Reason::Session);
+        assert_eq!(ended(&layer, 1), Ended::Refused);
+        play("2026-01-01T00:00:01.0Z  INFO larp_gpu::host: host device: selected high-performance adapter");
+        assert_eq!(unsent(&layer, 1).unwrap().1, Reason::Crash, "any other failure stays one");
+        assert_eq!(ended(&layer, 1), Ended::Crashed);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn a_session_is_sent_once_and_a_crash_after_the_last_send_counts() {
         assert_eq!(unsent_by(100, None, None, 0), Some((100, Reason::Session)), "never sent");
         assert_eq!(unsent_by(100, None, None, 100), None, "this log was sent");
@@ -342,6 +376,7 @@ mod tests {
             game: "1.0.11".into(),
             card: "AMD Radeon RX 5700 XT, 8 GB".into(),
             system: "AMD Ryzen 7 5800X, 32 GB,\r\nWindows 10 Pro 21H2 (19044)".into(),
+            extension: None,
             ended: Ended::Stopped,
         }
     }
@@ -363,6 +398,11 @@ mod tests {
         assert_eq!(ended_by(&closing, start, Some(AT - 300), 0), Ended::Closed, "a failure it lived through");
         assert_eq!(ended_by(&closing, start, Some(AT), 0), Ended::Closed, "in the same second");
         assert_eq!(ended_by(&closing, start, Some(AT + 2), 0), Ended::Crashed, "on its way out");
+        // Windows was shut down with the game running; a crash in that session is how it ended all the same.
+        let session = format!("{playing}2026-12-24T19:50:59.187053Z  INFO larp_hle::modules::lifecycle: window: Windows ends the session (shut down, restarted or signed out)\n");
+        assert_eq!(ended_by(&session, start, None, 0), Ended::Session);
+        assert_eq!(ended_by(&session, start, Some(AT - 300), 0), Ended::Crashed);
+        assert_eq!(ended_by(&format!("{session}larp: host GPU failure: host GPU device removed\n"), start, None, 0), Ended::Stopped);
         // F10's restart: the first game ended, and the one after it was killed.
         assert_eq!(ended_by(&(closing + &playing.repeat(40)), start, None, 0), Ended::Stopped);
     }
@@ -374,6 +414,8 @@ mod tests {
             "LumeGX: 1.0.11\r\nLauncher: 3.1.2\r\nReason: crash\r\nEnded: stopped\r\nCard: AMD Radeon RX 5700 XT, 8 GB\r\n\
              System: AMD Ryzen 7 5800X, 32 GB,Windows 10 Pro 21H2 (19044)\r\n"
         );
+        let with = About { extension: Some("on, 0.9.11".into()), ..an_about() };
+        assert!(about_text(Reason::Session, &with).ends_with("(19044)\r\nRDNative: on, 0.9.11\r\n"));
     }
 
     /// An empty zip, then one file, then a second beside it: Windows' own `tar` reads each back.
@@ -394,7 +436,7 @@ mod tests {
         std::fs::write(&path, &two).unwrap();
         let tar = |args: &[&str]| {
             let system = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-            let out = std::process::Command::new(Path::new(&system).join("System32").join("tar.exe")).arg(args[0]).arg(&path).args(&args[1..]).output().unwrap();
+            let out = crate::paths::quiet(Path::new(&system).join("System32").join("tar.exe")).arg(args[0]).arg(&path).args(&args[1..]).output().unwrap();
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
             out.stdout
         };

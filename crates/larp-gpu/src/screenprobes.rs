@@ -2028,6 +2028,9 @@ fn traced_pass(
     let rays_step = if titles.is_some() { rays::run_titles() } else { rays::run(own_rays) };
     let rays_run = rays_step == rays::Step::Rays;
     let titles = titles.filter(|_| rays_run);
+    if !hold {
+        title::traced(titles.is_some(), simple::on());
+    }
     if own_rays {
         title::told(titles.is_some(), state.shade_pipeline().is_some());
     }

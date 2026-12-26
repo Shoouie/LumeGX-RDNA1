@@ -1766,14 +1766,18 @@ pub(super) mod tests {
             let (w, h) = (*w, *h);
             // The left half lies in a room, where the marks are read.
             let marks: Vec<u8> = (0..w * h).flat_map(|i| [0u32, if i % w < w / 2 { INTERIOR_BITS } else { 0 }]).flat_map(u32::to_le_bytes).collect();
-            for reach in 0..3u32 {
-                let run = |lean: bool| history_rounds(&card, w, h, [light, counts, depth], reach, (reach == 2).then_some(&marks), lean);
+            for reach in 0..5u32 {
+                let run = |lean: bool| history_rounds(&card, w, h, [light, counts, depth], reach, (reach >= 2).then_some(&marks), lean);
                 let ((old, _, old_ms), (new, tiles, new_ms)) = (run(false), run(true));
                 let changed = old.chunks_exact(8).zip(light.chunks_exact(4).zip(counts)).filter(|(o, (l, c))| o[..4] != **l || o[4] != **c).count();
                 println!("{name}, reach {reach}: {tiles} of {} tiles listed, {changed} pixels filled, whole {old_ms:.3} ms, listed {new_ms:.3} ms", w.div_ceil(8) * h.div_ceil(8));
                 assert!(old == new, "{name}, reach {reach}: the listed fill leaves other images");
-                if let Some(n) = listed {
-                    assert_eq!(tiles, *n, "{name}");
+                // (3 and 4: what lies in a room keeps its own light and count, `LARP_PROBE_FILL_ROOMS`.)
+                let in_room = |i: usize| reach >= 3 && (i as u32) % w < w / 2;
+                let own = |i: usize, o: &[u8]| o[..4] == light[i * 4..i * 4 + 4] && o[4] == counts[i];
+                assert!(new.chunks_exact(8).enumerate().all(|(i, o)| !in_room(i) || own(i, o)), "{name}, reach {reach}: a room's pixel was filled");
+                if let Some(n) = listed.filter(|n| reach < 3 || *n == 0) {
+                    assert_eq!(tiles, n, "{name}");
                 }
                 assert_eq!(changed > 0, *name != "settled", "{name}, reach {reach}: what the fill is given to do");
             }

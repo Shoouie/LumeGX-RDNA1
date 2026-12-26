@@ -1689,7 +1689,9 @@ mod tests {
         // The left half of the picture is lit with 1, the right one with 3.
         let gives = card.input(&bytes(&(0..PROBES).flat_map(|p| [e5(if p % 64 < 32 { 1.0 } else { 3.0 }), 1f32.to_bits()].repeat(64)).collect::<Vec<u32>>()));
         let later = card.input(&bytes(&[1100f32.to_bits()]));
-        let frames = |kept: &dyn Fn(usize) -> bool| -> Vec<(Vec<f32>, u32)> {
+        // (The clock a step on, and nothing from before it to be read: a light seems to be switched, `kept_means`.)
+        let switched = card.input(&bytes(&[1108f32.to_bits(), 139]));
+        let frames = |kept: &dyn Fn(usize) -> bool, switch: u32| -> Vec<(Vec<f32>, u32)> {
             let records: Vec<u32> = (0..PROBES).flat_map(|p| [p % 64 | (p / 64) << 13, 2.5f32.to_bits(), 128 | 128 << 8 | 255 << 16]).collect();
             let mut tree = vec![0u32; BYTES / 4];
             for s in 0..32768 {
@@ -1715,6 +1717,9 @@ mod tests {
                         card.list.CopyBufferRegion(&target, 0, &gives, 0, u64::from(PROBES) * 512);
                         if frame == 3 {
                             card.list.CopyBufferRegion(&sky, 2048 + 52, &later, 0, 4);
+                        }
+                        if frame == switch {
+                            card.list.CopyBufferRegion(&sky, 2048 + 52, &switched, 0, 8);
                         }
                     }
                     card.run();
@@ -1743,7 +1748,7 @@ mod tests {
         let own = |p: usize| if p % 64 < 32 { 1.0 } else { 3.0 };
         let right = |has: &[f32]| (0..PROBES as usize).filter(|p| (p % 64 < 28 || p % 64 > 36) && (has[*p] / own(*p) - 1.0).abs() < 0.15).count();
 
-        let all = frames(&|_| false);
+        let all = frames(&|_| false, 14);
         for (k, (has, lost)) in all.iter().enumerate() {
             let (least, most) = has.iter().fold((f32::MAX, 0f32), |a, v| (a.0.min(*v), a.1.max(*v)));
             println!("frame {k}: {least:.2} to {most:.2}, {} have their own light, {lost} without a place so far", right(has));
@@ -1752,12 +1757,242 @@ mod tests {
         assert!(all[2].1 > 1000, "the table was full: {}", all[2].1);
         assert_eq!(all[19].1, all[2].1, "then all have their place");
         assert_eq!(right(&all[19].0), 64 * (28 + 27), "and their own light");
+        for (k, (has, _)) in all.iter().enumerate().skip(13) {
+            assert_eq!(right(has), right(&all[13].0), "frame {k}: none loses its light where the picture says that a light was switched");
+        }
 
-        let most = frames(&|s| s.wrapping_mul(2_654_435_761) >> 7 & 15 != 0);
+        let most = frames(&|s| s.wrapping_mul(2_654_435_761) >> 7 & 15 != 0, u32::MAX);
         let (has, lost) = &most[19];
         println!("nine in ten taken: {} of {} have their own light or that beside them, {lost} without a place", right(has), 64 * (28 + 27));
         assert!(*lost > most[4].1 + 100 && has.iter().all(|v| (0.8..3.6).contains(v)), "none is black");
         assert!(right(has) > 64 * 55 * 9 / 10, "nearly all have the light about them");
+    }
+
+    /// A lamp goes off for good: the walls in view have the new light within some frames, and those seen again later from the first
+    /// frames on, not the light of before as it fades. And a camera that only turns between a dark and a bright wall loses and changes
+    /// nothing, however uneven the single rays are.
+    #[test]
+    fn a_lamp_goes_off_and_a_turn_is_none() {
+        let _one = crate::softdevice::one();
+        a_lamp_goes_off(super::super::worldcache::tests::Card::software(), 500);
+    }
+    /// The same on the card.
+    #[test]
+    #[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored the_card_sees_a_lamp_go_off"]
+    fn the_card_sees_a_lamp_go_off() {
+        a_lamp_goes_off(super::super::worldcache::tests::Card::new(), 1500);
+    }
+    fn a_lamp_goes_off(card: super::super::worldcache::tests::Card, still: usize) {
+        static TITLE: [&[u8]; 5] = [
+            include_bytes!(concat!(env!("OUT_DIR"), "/cache_pick_title.dxil")),
+            include_bytes!(concat!(env!("OUT_DIR"), "/cache_list.dxil")),
+            include_bytes!(concat!(env!("OUT_DIR"), "/cache_add_title.dxil")),
+            include_bytes!(concat!(env!("OUT_DIR"), "/cache_settle_title.dxil")),
+            include_bytes!(concat!(env!("OUT_DIR"), "/cache_read_title.dxil")),
+        ];
+        if TITLE[0].is_empty() {
+            eprintln!("built without a dxc; skipped");
+            return;
+        }
+        const BYTES: usize = 6 << 20;
+        const SWITCH_AT: u64 = BYTES as u64 - 262_144 - 4;
+        const PROBES: u32 = 48 * 32;
+        let bytes = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        let at = |buffer: &mut [u32], byte: usize, v: &[f32]| v.iter().enumerate().for_each(|(k, v)| buffer[byte / 4 + k] = v.to_bits());
+        let made = TITLE.map(|code| crate::pipeline::ours_compute(&card.device, &card.pass.root, &card.pass.root_bytes, code).expect("the program"));
+        let mut camera = vec![0u32; 72];
+        at(&mut camera, 8, &[0.1, 0.0]);
+        at(&mut camera, 16, &[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0]);
+        at(&mut camera, 68, &[48.0, 32.0]);
+        // Two walls, forty metres apart: the camera looks at one or the other.
+        let eyes = [100.1f32, 140.1].map(|x| {
+            let mut globals = vec![0u32; 256];
+            at(&mut globals, 944, &[x, 50.1, 3.1]);
+            card.buffer(&bytes(&globals))
+        });
+        let (cpu, table) = card.pass.table(&card.device);
+        let stencil = card.texture(48, 32, DXGI_FORMAT_R32G32_UINT, 8, &bytes(&(0..PROBES).flat_map(|_| [0, 8]).collect::<Vec<u32>>()), false);
+        // SAFETY: a slot of the pass's heap; a live texture.
+        unsafe { card.device.CreateShaderResourceView(&stencil, Some(&srv(DXGI_FORMAT_R32G32_UINT, 0)), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + card.pass.step as usize }) };
+        let e5 = |v: f32| -> u32 { (v * 32.0) as u32 * (1 | 1 << 9 | 1 << 18) | 19 << 27 };
+        let light = |w: u32| (w & 511) as f32 * 2f32.powi((w >> 27) as i32 - 24);
+        // What the rays bring from a wall of such light: a probe's as a whole half to one and a half times it, by the frame too.
+        let brings = |level: f32| -> Vec<ID3D12Resource> {
+            (0..7u32)
+                .map(|k| card.input(&bytes(&(0..PROBES).flat_map(|p| [e5(level * (0.5 + ((p * 37 + k * 101) % 64) as f32 / 63.0)), 1f32.to_bits()].repeat(64)).collect::<Vec<u32>>())))
+                .collect()
+        };
+        // (Close by some four probes share a piece; twelve metres off each has its own, and a look at a piece is 64 rays.)
+        let records = |away: f32| -> Vec<u32> { (0..PROBES).flat_map(|p| [p % 48 | (p / 48) << 13, away.to_bits(), 128 | 128 << 8 | 255 << 16]).collect() };
+        // The same with a few bright rays among many dark ones in each probe, for the weight a ray has by the exposure.
+        let fine = |v: f32| -> u32 {
+            let x = v.log2().floor() as i32 + 1;
+            ((v * 2f32.powi(9 - x)).round() as u32).min(511) * (1 | 1 << 9 | 1 << 18) | ((x + 15) as u32) << 27
+        };
+        let uneven = |level: f32| card.input(&bytes(&(0..PROBES * 64).flat_map(|r| [fine(level * if r % 8 == 0 { 5.5 } else { 0.357 }), 1f32.to_bits()]).collect::<Vec<u32>>()));
+        let weighed = crate::pipeline::ours_compute(&card.device, &card.pass.root, &card.pass.root_bytes, rayweight::CODE[0]).expect("the program");
+        // A frame: which wall is in view, whether the lamp is on, the clock (in thirtieths of a second), and for the uneven rays the
+        // exposure and the scale the light is kept in (as `k_now`).
+        type Frame = (usize, bool, f32, Option<(f32, f32)>);
+        struct Has {
+            // The light over what it should be: the median and the worst.
+            mid: f32,
+            worst: f32,
+            // From when on light is of now, in steps of the clock; how often a switch was counted; the probes that were due.
+            from: u32,
+            times: u32,
+            due: u32,
+        }
+        let run = |frames: &[Frame], fill: u32, rays: &[ID3D12Resource]| -> Vec<Has> {
+            let lights = [1.0f32, 4.0];
+            let on = lights.map(brings);
+            let off = lights.map(|l| brings(l * 0.25));
+            let (tree, sky, target) = (card.buffer(&vec![0u8; BYTES]), card.buffer(&vec![0u8; SKY_BYTES as usize]), card.buffer(&vec![0u8; PROBES as usize * 512]));
+            let fixed = [
+                (P_CAMERA, card.buffer(&bytes(&camera))),
+                (P_RECORDS, card.buffer(&bytes(&records(if rays.is_empty() { 2.5 } else { 12.0 })))),
+                (P_SKY, sky.clone()),
+                (worldcache::P_TARGET, tree.clone()),
+                (P_WORDS, target.clone()),
+            ];
+            frames
+                .iter()
+                .enumerate()
+                .map(|(frame, &(wall, lit, clock, eye))| {
+                    let clock = card.input(&bytes(&[clock.to_bits()]));
+                    let k = eye.map_or(1.0, |e| e.1);
+                    let scale = card.buffer(&bytes(&[k, 1.0 / k, 1.0, 1.0].map(f32::to_bits)));
+                    let own = eye.map(|_| uneven(lights[wall] * if lit { 1.0 } else { 0.25 } / k));
+                    let exposure = eye.map(|e| card.texture(1, 1, rayweight::FORMAT, 16, &bytes(&[e.0.to_bits(); 4]), false));
+                    let gives = rays.get(frame % rays.len().max(1)).or(own.as_ref()).unwrap_or(if lit { &on[wall][frame % 7] } else { &off[wall][frame % 7] });
+                    // SAFETY: an open list; live buffers.
+                    unsafe {
+                        card.list.CopyBufferRegion(&target, 0, gives, 0, u64::from(PROBES) * 512);
+                        card.list.CopyBufferRegion(&sky, 2048 + 52, &clock, 0, 4);
+                    }
+                    card.run();
+                    // SAFETY: as above.
+                    unsafe {
+                        let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + (rayweight::SLOT * card.pass.step) as usize };
+                        card.device.CreateShaderResourceView(exposure.as_ref(), Some(&srv(rayweight::FORMAT, 0)), at);
+                        let mut views: Vec<(u32, u64)> = fixed.iter().map(|b| (b.0, b.1.GetGPUVirtualAddress())).collect();
+                        views.push((P_GLOBALS, eyes[wall].GetGPUVirtualAddress()));
+                        views.push((P_K_NOW, scale.GetGPUVirtualAddress()));
+                        bind(&card.list, &card.pass, table, &views);
+                        let mut c = [0u32; CONSTANTS as usize];
+                        (c[0], c[C_LAMPS as usize], c[2], c[3], c[4], c[7], c[12], c[18]) = (frame as u32, 320, 48, 32, PROBES, 1, 8, 1);
+                        c[C_BYTES as usize] = BYTES as u32;
+                        card.list.SetComputeRoot32BitConstants(P_CONSTANTS, CONSTANTS, c.as_ptr().cast(), 0);
+                        card.list.SetComputeRoot32BitConstant(P_G4, fill, G4_FILL);
+                        for (pso, groups) in made.iter().zip([PROBES.div_ceil(64), PROBES.div_ceil(64), 2048, PIECES, PROBES]) {
+                            card.list.SetPipelineState(if eye.is_some() && std::ptr::eq(pso, &made[2]) { &weighed } else { pso });
+                            card.list.Dispatch(groups, 1, 1);
+                            card.uav_barrier();
+                        }
+                    }
+                    card.run();
+                    let has = card.read(&target, 0, u64::from(PROBES) * 512);
+                    let goal = lights[wall] * if lit { 1.0 } else { 0.25 } / k;
+                    let mut over: Vec<f32> = has.chunks_exact(512).map(|p| p.chunks_exact(8).map(|b| light(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))).sum::<f32>() / 64.0 / goal).collect();
+                    over.sort_by(f32::total_cmp);
+                    let mid = over[over.len() / 2];
+                    let ends = [over[over.len() / 20], over[over.len() * 19 / 20]];
+                    let worst = if (ends[1] - 1.0).abs() > (ends[0] - 1.0).abs() { ends[1] } else { ends[0] };
+                    let word = |at: u64| u32::from_le_bytes(card.read(&tree, at, 4).try_into().expect("a word"));
+                    Has { mid, worst, from: word(SWITCH_AT) & 0xf_ffff, times: word(SWITCH_AT - 4) >> 26, due: word(SWITCH_AT - 60 + 40) }
+                })
+                .collect()
+        };
+        let near = |v: f32, by: f32| (v - 1.0).abs() < by;
+        // (Fifty frames a second in thirtieths.)
+        let clock = |f: usize| 1000.0 + f as f32 * 0.6;
+        // A turn, at once and slowly: from the bright wall to the dark one and back, over and over.
+        let turn: Vec<Frame> = (0..240).map(|f| (if f < 120 { f / 60 } else { f / 12 % 2 }, true, clock(f), None)).collect();
+        for (f, h) in run(&turn, 0, &[]).iter().enumerate() {
+            assert!(f < 130 || near(h.mid, 0.1) && near(h.worst, 0.35), "frame {f} of the turn: {:.2}, worst {:.2}", h.mid, h.worst);
+            assert_eq!((h.from, h.times), (0, 0), "frame {f}: a turn is no switch");
+        }
+        // The eye turns with it, from a window to a dark corner: the exposure twenty times as much and back, and the light's scale. A
+        // piece's own light changes by that, for the title's filter weighs its rays so; it is no switch.
+        let eyes_turn: Vec<Frame> = (0..240).map(|f| if f / 40 % 2 == 0 { (f / 80 % 2, true, clock(f), Some((0.05, 1.0))) } else { (f / 80 % 2, true, clock(f), Some((20.0, 4.0))) }).collect();
+        let has = run(&eyes_turn, 0, &[]);
+        println!("the exposure alone: light {:.2} and {:.2}", has[199].mid, has[239].mid);
+        assert!(has[239].mid < 0.7 * has[199].mid, "the exposure does change a piece's light");
+        assert!(has.iter().all(|h| (h.from, h.times) == (0, 0)), "and is no switch");
+        // The lamp goes off while the second wall is in view; the first comes back a second later. Then the clock begins anew, as where
+        // the light is changed while the game runs.
+        let lamp: Vec<Frame> = (0..280).map(|f| (if f < 60 || f >= 170 { 0 } else { 1 }, f < 120, if f < 220 { clock(f) } else { (f - 220) as f32 * 0.6 }, None)).collect();
+        for (fill, name) in [(0, "by the pieces"), (1 << 22, "LARP_SWRT_SWITCH=0")] {
+            let has = run(&lamp, fill, &[]);
+            let line = |from: usize| [0, 1, 2, 4, 8, 12, 20, 30].map(|k| format!("{k}: {:.2} ({:.2})", has[from + k].mid, has[from + k].worst)).join("  ");
+            println!("{name}\n  in view, over what it should be: {}\n  seen again: {}", line(120), line(170));
+            if fill == 0 {
+                assert!(has[..120].iter().all(|h| h.times == 0) && has[169].from != 0 && has[169].times == 1, "the switch is found, once, and not before it is");
+                assert!((140..170).all(|f| near(has[f].mid, 0.15)), "in view the light is right after 20 frames");
+                assert!((174..220).all(|f| near(has[f].mid, 0.15) && near(has[f].worst, 0.6)), "seen again it is right after 4");
+                println!("  probes due: {} at rest, {} as the clock begins anew, {} at the end", has[219].due, has[221].due, has[279].due);
+                assert!(has[220..].iter().all(|h| h.from == 0), "a switch that lies ahead of the clock is dropped");
+                assert!(has[250..].iter().all(|h| h.due < PROBES / 2) && near(has[279].mid, 0.15), "and the light comes to rest");
+            }
+        }
+        // A lamp that flickers for eight seconds, a third of a second on and off, while the first wall is out of view, and stays off.
+        let flicker: Vec<Frame> = (0..620).map(|f| (if f < 60 || f >= 560 { 0 } else { 1 }, f < 100 || f < 500 && (f - 100) / 16 % 2 == 1, clock(f), None)).collect();
+        let has = run(&flicker, 0, &[]);
+        let all_due = has[110..560].iter().filter(|h| h.due > PROBES * 3 / 4).count();
+        println!("flicker: {} switches, all probes due in {all_due} frames of 450, seen again {:.2} at first, {:.2} in the fifth frame", has[619].times, has[560].mid, has[564].mid);
+        assert!(has[559].times > 3, "it is noticed again and again");
+        assert!(all_due <= 20, "but asks for more rays once, not for as long as it goes on: {all_due}");
+        assert!(near(has[564].mid, 0.15), "what comes back has the light of now");
+        // Standing still in a dim room, with rays of their own in each look: a fifth of them end in the dark, the others on surfaces of
+        // uneven light, and few on something small and bright, which most looks at a wall miss. No look is as the one before, and none
+        // of it is a switch. (61 frames' rays in turns: a turn of all pieces is some five frames, so a piece has 61 looks.)
+        let mut seed = 0x9e37_79b9u32;
+        let mut chance = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 8) as f32 / 16_777_216.0
+        };
+        // (How often a ray meets the bright thing, how bright it is over the surfaces, and how often a ray ends in the dark.)
+        let rooms = [
+            ("a small far lamp", 0.005, 300.0, 0.2),
+            ("a lamp", 0.015, 100.0, 0.2),
+            ("a small window by day", 0.05, 60.0, 0.2),
+            ("a window by day", 0.15, 30.0, 0.2),
+            ("a wall of windows", 0.3, 20.0, 0.2),
+            ("half of it bright", 0.5, 10.0, 0.2),
+            ("a lamp, and half of it dark", 0.015, 100.0, 0.55),
+            ("nearly all dark", 0.03, 100.0, 0.85),
+            ("nearly all dark, with a window", 0.05, 300.0, 0.85),
+        ];
+        let mut bad = 0;
+        for (name, often, bright, black) in rooms {
+            let mut looks = |level: f32| -> Vec<ID3D12Resource> {
+                (0..61)
+                    .map(|_| {
+                        let mut one = || if chance() < often { bright } else if chance() < black { 0.0 } else { 0.3 + 1.4 * chance() };
+                        let word = |v: f32| if v > 0.0 { fine(v * level) } else { 0 };
+                        card.input(&bytes(&(0..PROBES * 64).flat_map(|_| [word(one()), 1f32.to_bits()]).collect::<Vec<u32>>()))
+                    })
+                    .collect()
+            };
+            let (lit, dark) = (looks(0.1), looks(0.025));
+            // (The whole time for the two that are asked for by name.)
+            let still = if ["a small far lamp", "a small window by day"].contains(&name) { still } else { 500 };
+            let rest: Vec<Frame> = (0..still).map(|f| (0, true, clock(f), None)).collect();
+            let has = run(&rest, 0, &lit);
+            let first = has.iter().position(|h| h.times != 0);
+            let few = (still / 2..still).map(|f| has[f].due).max();
+            println!("{name}: {} switches in {still} frames at rest, the first in frame {first:?}; at most {few:?} probes due of {PROBES}", has[still - 1].times);
+            bad += usize::from(first.is_some());
+            // And the light of all of it down to a quarter.
+            let off: Vec<Frame> = rest[..200].to_vec();
+            let has = run(&off, 0, &lit.iter().cycle().take(120).chain(dark.iter().cycle().take(80)).cloned().collect::<Vec<_>>());
+            let found = has.iter().position(|h| h.times != 0);
+            println!("{name} goes off in frame 120: found in frame {found:?}, {} switches by frame 200", has[199].times);
+            assert!(found.is_some_and(|f| (121..150).contains(&f)), "{name}: its switch is found");
+        }
+        assert_eq!(bad, 0, "a room at rest has no switch");
     }
 
     /// The pieces keep all the light the title's program gives, however dark the rooms' own mean is: a few bright rays among dark ones

@@ -44,7 +44,7 @@ const RAYS: u64 = PROBES as u64 * 64;
 pub(super) const LIST_AT: u64 = RAYS * 48;
 pub(super) const COUNTS_AT: u64 = LIST_AT + PROBES as u64 * 8;
 /// The words of the counts (`title_count`, `TITLE_SUMS`, `TITLE_STATE`, `TITLE_VIEW`).
-pub(super) const COUNTS: u64 = 31;
+pub(super) const COUNTS: u64 = 32;
 pub(super) const BYTES: u64 = COUNTS_AT + COUNTS * 4;
 /// The picture the program writes: tiles of ten texels, 128 in a row.
 const WIDTH: u32 = 1280;
@@ -326,6 +326,23 @@ pub(crate) fn in_use() -> bool {
 pub(crate) fn used(last: u64, now: u64) -> bool {
     last != 0 && now.saturating_sub(last - 1) <= STAYS
 }
+/// The probes' frames one after another whose rooms were not the title's over our hits; `u32::MAX` before the first that were, and
+/// under Simple lighting. No frame is counted in which no probe is traced (the world map is open).
+static WITHOUT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+/// So many are a short gap (a cut before the tree of the new place stands), over which what the rooms' surfaces hold goes on.
+const GAP: u32 = 30;
+/// A frame of the probes from the main view: whether its rooms are the title's over our hits.
+pub(super) fn traced(titles: bool, simple: bool) {
+    WITHOUT.store(without(WITHOUT.load(Relaxed), titles, simple), Relaxed);
+}
+fn without(before: u32, titles: bool, simple: bool) -> u32 {
+    if titles { 0 } else if simple { u32::MAX } else { before.saturating_add(1) }
+}
+/// Whether the rooms' light is our rays' and stays it over a short gap. (Not by the frame's number, as [`in_use`]: a list recorded
+/// before this frame's probes would find the last ones long ago in the first frame behind the world map.)
+pub(super) fn rooms_ours() -> bool {
+    WITHOUT.load(Relaxed) < GAP
+}
 /// The probes' frames whose rooms were lit as without the title, since the last line.
 static OTHERWISE: AtomicU64 = AtomicU64::new(0);
 /// A frame of the probes in which their own rays were asked for: whether its rooms are the title's.
@@ -479,6 +496,11 @@ impl Drop for Counted {
             // (Few are many here: with a decimal.)
             f64::from(now[25].wrapping_sub(before[25])) / of as f64, f64::from(now[26].wrapping_sub(before[26])) / of as f64,
         );
+        // (Six bits, round and round.)
+        let switches = now[31].wrapping_sub(before[31]) & 63;
+        if switches != 0 {
+            tracing::info!("title light: {switches} times in the last {of} frames the rooms' surfaces said that a light was switched (LARP_SWRT_SWITCH=0: the picture says it)");
+        }
         if crate::swrttitle::summed() {
             tracing::info!("title light: recording our passes, in us a frame: {}", titlelamps::spent(of));
             let sum = |k: usize| f64::from(now[k].wrapping_sub(before[k]));
@@ -658,5 +680,19 @@ mod tests {
     fn a_view_is_all_in_rooms_only_with_next_to_nothing_outside() {
         assert!(super::all_in_rooms(0, 6000) && super::all_in_rooms(119, 6000));
         assert!(!super::all_in_rooms(120, 6000) && !super::all_in_rooms(6000, 6000) && !super::all_in_rooms(0, 0));
+    }
+
+    /// The rooms stay our rays' over the frames of a cut and behind the world map, and are not theirs once they ended.
+    #[test]
+    fn a_short_gap_leaves_the_rooms_to_our_rays() {
+        use super::{GAP, without};
+        let after = |from: u32, frames: &[(bool, bool)]| frames.iter().fold(from, |n, f| without(n, f.0, f.1));
+        assert!(after(u32::MAX, &[(false, false); 5]) >= GAP, "not before the first frame with them");
+        let ran = after(u32::MAX, &[(false, false), (true, false)]);
+        assert_eq!(ran, 0);
+        assert!(after(ran, &[(false, false); 7]) < GAP, "a cut");
+        assert_eq!(after(ran, &[(false, false), (true, false)]), 0, "and they run again");
+        assert!(after(ran, &[(false, false); GAP as usize]) >= GAP, "a real end");
+        assert!(after(ran, &[(false, true)]) >= GAP, "Simple lighting, at once");
     }
 }

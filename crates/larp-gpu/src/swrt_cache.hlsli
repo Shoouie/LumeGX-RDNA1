@@ -40,6 +40,13 @@ static const uint FIGURE_PICKED = 384;
 // (1: day, for the passes that see no light kept, as the last picks found it.)
 #define DAY_THERE (SPARE_AT + 44)
 #define SUN_THERE (SPARE_AT + 48)
+// Whether a light in the rooms was switched, by what the same pieces had before (`switch_found`): the pieces lit in this while and those
+// clearly brighter than before (in the upper half); those clearly darker, with the frames of the while, what the last one said and how
+// many switches there were (six bits, round and round); and from when on what a piece has is of now, in 8 ticks (20 bits), with when the
+// last switch was (its low 8), whether that is not long ago, and whether it waits.
+#define SWITCH_SEEN (SPARE_AT + 52)
+#define SWITCH_DARKER (SPARE_AT + 56)
+#define SWITCH_AT (SPARE_AT + 60)
 // In that head: the last frame's probes without a place; the probes on what moves this frame has come to yet, and those of the last.
 #define FIGURE_ALONE_LAST (FIGURE_AT + 16)
 #define MOVING_SEEN (FIGURE_AT + 20)
@@ -81,6 +88,28 @@ bool cache_lit(uint state, uint2 clock) {
     uint when = state >> 12;
     return when != 0 && when >= clock.y && clock.x - when <= KEPT_LIFE;
 }
+#ifdef TITLE_LIGHT
+// `LARP_SWRT_SWITCH=0`: a switch is what the picture says (`kept_means`), after which a piece takes in its next light by half.
+#define switch_by_pieces ((fill & (1u << 22)) == 0)
+#endif
+// Whether a room's piece may be read. With the title's light what it had before a light was switched still stands until it is lit
+// again, which is then soon: the title's own light forgets nothing there, and a picture that changes because the camera turns must not
+// leave the walls behind it without any.
+bool cache_stands(uint state, uint2 clock) {
+#ifdef TITLE_LIGHT
+    uint when = state >> 12;
+    return when != 0 && clock.x - when <= KEPT_LIFE;
+#else
+    return cache_lit(state, clock);
+#endif
+}
+// Whether what a room's piece has is of now, and not of before a switch.
+bool cache_fresh(uint state, uint2 clock) {
+#ifdef TITLE_LIGHT
+    if (switch_by_pieces) return cache_stands(state, clock) && state >> 12 >= (tree.Load(SWITCH_AT) & 0xfffff);
+#endif
+    return cache_lit(state, clock);
+}
 static const uint CACHE_NONE = 0xffffffffu;
 #ifdef TITLE_LIGHT
 // With the title's light no surface is left black for want of a piece. A full table gives the place of the piece longest unlit, once
@@ -118,6 +147,52 @@ void mean_settle() {
     tree.Store4(CACHE_MEAN, uint4(0, 0, 0, 0));
     tree.Store4(CACHE_MEAN + 16, asuint(held));
     tree.Store(CACHE_MEAN + 32, k_now.Load(4));
+}
+#endif
+#ifdef TITLE_LIGHT
+// A light switched for good, told from a turn of the camera: every piece that is lit again is held against what it had itself, wherever
+// it is, so a view that changes says nothing. When of the pieces lit in one turn of them all two in five more got clearly brighter than
+// darker, or the other way round, and in the turn after it again, then all that was lit before is old: each piece takes its next light
+// whole, also one that comes into view a minute later. A piece's own light goes on at its usual share meanwhile. Once a frame, before
+// any is lit.
+//
+// A lamp that flickers, a television: only the first switch after a while of rest makes what is in view old at once. The ones behind it
+// leave that to its usual share, wait until all in view was lit again, and then make old only what was not: so however often they
+// come, no light grows grainy by them and no more rays are asked for.
+static const float SWITCH_CLEAR = 0.3;      // stops
+static const uint SWITCH_LEAST = 48;        // pieces a while needs, or it goes on
+static const uint SWITCH_RESTS = 8;         // of 8 ticks: two seconds
+static const uint SWITCH_WAITS = 3;
+static const float SWITCH_HOLD = 2;
+static const uint SWITCH_TURNS = 8;
+void switch_found() {
+    uint seen = tree.Load(SWITCH_SEEN), darker = tree.Load(SWITCH_DARKER), pieces_lit = seen & 0xffff, times = darker >> 26;
+    uint frames = min((darker >> 16 & 0xff) + 1, 255), said = darker >> 24 & 3;
+    uint clock = kept_clock().x, held = tree.Load(SWITCH_AT), from = held & 0xfffff, last = held >> 20 & 0xff;
+    bool rests = (held >> 28 & 1) != 0, waits = (held >> 29 & 1) != 0;
+    // (The clock begins anew where the light is changed while the game runs: nothing is of before then.)
+    if (from > clock + 1) { from = 0; rests = false; waits = false; }
+    uint ago = (clock - last) & 0xff;
+    if (waits && ago >= SWITCH_WAITS) { from = clock - min(ago, clock) + 1; waits = false; }
+    if (ago >= SWITCH_RESTS) rests = false;
+    bool goes_on = (frames < max(tree.Load(CACHE_PICKS + 8), 2u) || pieces_lit < SWITCH_LEAST) && frames < 60 && pieces_lit < 0x4000;
+    if ((hygiene & HY_RESET) != 0) tree.Store2(SWITCH_SEEN, uint2(0, times << 26));
+    else if (goes_on) tree.Store(SWITCH_DARKER, (darker & 0xffff) | frames << 16 | said << 24 | times << 26);
+    else {
+        int more = int(seen >> 16) - int(darker & 0xffff);
+        uint says = pieces_lit < SWITCH_LEAST || abs(more) * 5 < int(pieces_lit) * 2 ? 0 : more > 0 ? 1 : 2;
+        if (says != 0 && says == said) {
+            // (What this very step of the clock has lit already is of before too.)
+            if (rests) waits = true;
+            else from = clock + 1;
+            last = clock & 0xff;
+            rests = true;
+            times = (times + 1) & 63;
+            says = 0;
+        }
+        tree.Store2(SWITCH_SEEN, uint2(0, says << 24 | times << 26));
+    }
+    tree.Store(SWITCH_AT, from | last << 20 | (rests ? 1u << 28 : 0) | (waits ? 1u << 29 : 0));
 }
 #endif
 uint cache_find(uint key) {
@@ -306,6 +381,7 @@ void cache_pick(uint3 id : SV_DispatchThreadID)
 #ifdef TITLE_LIGHT
     if (p == 0) {
         mean_settle();
+        switch_found();
         tree.Store(DAY_THERE, kept_night() > 0 ? 0 : 1);
     }
 #endif
@@ -397,7 +473,12 @@ void cache_pick(uint3 id : SV_DispatchThreadID)
             }
         }
 #endif
-        due = !cache_lit(state, kept_clock()) || (uint(c.x + 2 * c.y + 3 * c.z) + side + value) % turn == 0;
+#ifdef STREET_RAYS
+        bool now = kind == KIND_OUTDOORS ? cache_lit(state, kept_clock()) : cache_fresh(state, kept_clock());
+#else
+        bool now = cache_fresh(state, kept_clock());
+#endif
+        due = !now || (uint(c.x + 2 * c.y + 3 * c.z) + side + value) % turn == 0;
     }
     if (!due) return;
 #ifdef TITLE_LIGHT
@@ -560,7 +641,29 @@ void cache_add(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     if (cache_into == CACHE_NONE || gi > 6) return;
     uint at = cache_sum(cache_into), was;
 #endif
-    if (gi == 6) { tree.InterlockedAdd(at + 72, 1, was); return; }
+    if (gi == 6) {
+        tree.InterlockedAdd(at + 72, 1, was);
+#ifdef TITLE_LIGHT
+        // The light by which a switch is told (`switch_found`): every ray counts the same in it, for a ray's weight goes with the exposure,
+        // and so would a piece's light where an eye turns from a window to a dark corner. (A word the sky's rays have where they run.)
+        [branch] if (!sky_on && at < CACHE_SUMS + CACHE_SLOTS * CACHE_SUM && at >= CACHE_SUMS) {
+            // Nor is it a mean: a small far lamp, or a window from across the room, is met by few rays, and by none in most looks at a
+            // wall, which then all were darker than the wall had been. So no ray counts for more than SWITCH_HOLD times the level that
+            // comes out, and those that end in the dark not at all: the level of what most rays with light meet, which one ray more or
+            // less hardly moves, and which goes down with a lamp that goes off as all it lit does.
+            float plain = 1e20, with_light = 0;
+            for (uint d = 0; d < 64; d++) with_light += dot(cache_light[d], LUMA) > 0 ? 1 : 0;
+            [loop] for (uint turn = 0; turn < SWITCH_TURNS; turn++) {
+                float most = SWITCH_HOLD * plain;
+                plain = 0;
+                for (uint r = 0; r < 64; r++) plain += min(dot(cache_light[r], LUMA), most);
+                plain /= max(with_light, 1);
+            }
+            tree.InterlockedAdd(at + 76, uint(clamp(plain / cache_unit(), 0, 2000) * CACHE_UNIT + 0.5), was);
+        }
+#endif
+        return;
+    }
     float3 sum = 0;
     float all_w = 0;
     for (uint i = 0; i < 64; i++) {
@@ -618,6 +721,14 @@ void cache_settle(uint3 id : SV_DispatchThreadID)
         uint state = tree.Load(slot + 28), often = cache_lit(state, clock) ? state & 0xff : 0;
         // A light switched, a cut: quickly.
         bool quick = (hygiene & HY_RESET) != 0 || abs(asfloat(sky.Load(KEPT_CLOCK + 8))) >= 4;
+#ifdef TITLE_LIGHT
+        if (id.x < CACHE_SLOTS) {
+            if (switch_by_pieces) {
+                often = cache_fresh(state, clock) ? state & 0xff : 0;
+                quick = (hygiene & HY_RESET) != 0;
+            } else if (often == 0 && cache_stands(state, clock)) often = min(state & 0xff, 1u);
+        }
+#endif
         float share = max(quick ? 0.5 : fill_share, 1.0 / (often + 1));
 #ifdef STREET_RAYS
         float unit = (id.x >= CACHE_SLOTS ? STREET_UNIT : cache_unit()) / (CACHE_UNIT * lit * max(asfloat(k_now.Load(4)), 1e-20));
@@ -629,6 +740,25 @@ void cache_settle(uint3 id : SV_DispatchThreadID)
             float3 all_sides = 0;
             [unroll] for (uint g = 0; g < 6; g++) all_sides += float3(tree.Load3(at + g * 12));
             mean_add(uint3(all_sides / (6 * MEAN_STEP * lit) + 0.5));
+        }
+#endif
+#ifdef TITLE_LIGHT
+        [branch] if (id.x < CACHE_SLOTS && !sky_on) {
+            // (`unit` takes the exposure out. Against a hundredth of the rooms' mean, so that next to nothing does not count as twice
+            // next to nothing.)
+            float plain = float(tree.Load(at + 76)) * unit, had = asfloat(tree.Load(slot + 32));
+            had = had >= 0 && had < 1e20 ? had : 0;
+            // (And its light itself must say the same: that is steady where a wall sees as much bright as dark, and the level is not.)
+            float2 whole = 0;
+            [unroll] for (uint g = 0; g < 6; g++) whole += float2(dot(float3(tree.Load3(at + g * 12)) * unit, LUMA), dot(un_e5(tree.Load(slot + g * 4)), LUMA)) / 6;
+            float least = max(dot(cache_mean(), LUMA), 0) * 0.01 + 1e-9, by = log2((plain + least) / (had + least)), of_all = log2((whole.x + least) / (whole.y + least));
+            uint was;
+            [branch] if (switch_by_pieces && often >= 4) {
+                tree.InterlockedAdd(SWITCH_SEEN, 1 + (min(by, of_all) > SWITCH_CLEAR ? 0x10000 : 0), was);
+                if (max(by, of_all) < -SWITCH_CLEAR) tree.InterlockedAdd(SWITCH_DARKER, 1, was);
+            }
+            tree.Store(slot + 32, asuint(often != 0 ? lerp(had, plain, share) : plain));
+            tree.Store(at + 76, 0);
         }
 #endif
         [unroll] for (uint f = 0; f < 6; f++) {
@@ -783,7 +913,7 @@ void cache_read(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         float3 r = saturate(1 - abs(q - c));
         float weight = on ? r.x * r.y * r.z + 1e-3 : 0;
         uint s = weight > 0 ? cache_find(cache_key(c, cache_side(n))) : CACHE_NONE, state = s != CACHE_NONE ? tree.Load(cache_slot(s) + 28) : 0;
-        weight *= s != CACHE_NONE && cache_lit(state, kept_clock()) ? min(state & 0xff, 4u) : 0;
+        weight *= s != CACHE_NONE && cache_stands(state, kept_clock()) ? min(state & 0xff, 4u) : 0;
         [unroll] for (uint f = 0; f < 6; f++) cache_near[gi][f] = weight > 0 ? weight * float4(un_e5(tree.Load(cache_slot(s) + f * 4)), 1) : 0;
         [unroll] for (uint g = 0; g < 6; g++) cache_open[gi][g] = sky_on && weight > 0 && (state >> 8 & 15) != 0 ? weight * float3(sky_open(cache_slot(s), g), sky_open(cache_slot(s), g + 6), 1) : 0;
     }
@@ -802,7 +932,7 @@ void cache_read(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         int2 off = int2(gi & 7, gi >> 3) - 4;
         int3 c = cache_cell(cache_place(w, n)) + (axis == 0 ? int3(0, off) : axis == 1 ? int3(off.x, 0, off.y) : int3(off, 0));
         uint s = cache_find(cache_key(c, side)), state = s != CACHE_NONE ? tree.Load(cache_slot(min(s, CACHE_SLOTS - 1)) + 28) : 0;
-        if (s != CACHE_NONE && cache_lit(state, kept_clock()) && (state & 0xff) != 0) cache_wide[gi] = s;
+        if (s != CACHE_NONE && cache_stands(state, kept_clock()) && (state & 0xff) != 0) cache_wide[gi] = s;
     }
     GroupMemoryBarrierWithGroupSync();
 #endif

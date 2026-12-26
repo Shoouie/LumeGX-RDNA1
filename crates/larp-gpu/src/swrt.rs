@@ -1160,6 +1160,19 @@ pub(crate) fn buffer() -> Option<(&'static ID3D12Resource, u64)> {
     TREE.get()?.as_ref().map(|t| (t, pool_bytes()))
 }
 
+/// Where in that buffer the light of the surfaces' pieces lies, the street's before the rooms', and its bytes.
+pub(crate) fn pieces() -> Option<(&'static ID3D12Resource, u64, u64)> {
+    let (buffer, bytes) = buffer().filter(|_| cached())?;
+    let (from, len) = pieces_in(bytes, crate::swrtstreet::bytes());
+    Some((buffer, from, len))
+}
+/// The same in a buffer of `bytes` with `street` bytes of the street's: from there up to `CACHE_PICKS` in `swrt_cache.hlsli`.
+fn pieces_in(bytes: u64, street: u64) -> (u64, u64) {
+    /// The rooms' pieces and their sums.
+    const ROOMS: u64 = 32_768 * (48 + 80);
+    (bytes - KEPT_BYTES - street, street + ROOMS)
+}
+
 /// The camera of the probes' pass (the title's frame constants), by which the scene's own is told apart.
 static EYE: Mutex<Option<(V, Instant)>> = Mutex::new(None);
 pub(crate) fn eye(at: Option<V>) {
@@ -2967,7 +2980,19 @@ pub(crate) fn fill() -> Fill {
 }
 /// What the passes are told of it, and of [`night`] above it.
 pub(crate) fn fill_word() -> u32 {
-    fill().word | night() | u32::from(crate::swrttitle::summed()) << 21
+    fill().word | night() | u32::from(crate::swrttitle::summed()) << 21 | by_picture()
+}
+/// `LARP_SWRT_SWITCH=0`: with the title's light too a lamp counts as switched when the picture says so, not when the surfaces' own light
+/// does (`switch_by_pieces` in `swrt_cache.hlsli`).
+fn by_picture() -> u32 {
+    static WORD: OnceLock<u32> = OnceLock::new();
+    *WORD.get_or_init(|| {
+        let picture = std::env::var("LARP_SWRT_SWITCH").is_ok_and(|v| v.trim() == "0");
+        if picture {
+            tracing::info!("software rays: a lamp counts as switched when the picture changes, and its light then goes by half (LARP_SWRT_SWITCH=0)");
+        }
+        u32::from(picture) << 22
+    })
 }
 /// Where the night's share lies in the fill's word (`swrt.hlsl`, `night_share`): seven bits that nothing else in it takes.
 const NIGHT_AT: u32 = 24;
@@ -3249,6 +3274,30 @@ fn picture(words: &[[u32; 2]], across: usize, down: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a change of light clears ends where the shader's words behind its pieces begin, and begins where its first table does.
+    #[test]
+    fn the_pieces_cleared_are_the_shaders() {
+        let text = include_str!("swrt_cache.hlsli");
+        let number = |before: &str| -> u64 {
+            let mut found = text.match_indices(before).map(|(i, b)| &text[i + b.len()..]);
+            let at = found.next().unwrap_or_else(|| panic!("{before} is not there"));
+            assert!(found.next().is_none(), "{before} is there twice");
+            at.chars().take_while(char::is_ascii_digit).collect::<String>().parse().expect("a number")
+        };
+        let slots = number("static const uint CACHE_SLOTS = ");
+        let (slot, sum) = (number("static const uint CACHE_SLOT = "), number("static const uint CACHE_SUM = "));
+        for line in ["#define CACHE_SUMS (CACHE_AT + CACHE_SLOTS * CACHE_SLOT)", "#define CACHE_PICKS (CACHE_SUMS + CACHE_SLOTS * CACHE_SUM)"] {
+            assert!(text.contains(line), "{line}");
+        }
+        let (whole, rooms, street) = (96 << 20, number("#define CACHE_AT (tree_bytes - "), number("#define STREET_AT (CACHE_AT - "));
+        let picks = whole - rooms + slots * (slot + sum);
+        for (street, first) in [(0, whole - rooms), (street, whole - rooms - street)] {
+            let (from, len) = pieces_in(whole, street);
+            assert_eq!((from, from + len), (first, picks), "with {street} bytes of the street's");
+        }
+        assert!([0, street].contains(&crate::swrtstreet::bytes()), "the street's bytes");
+    }
 
     #[test]
     fn the_rays_a_frame_are_bounded() {

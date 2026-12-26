@@ -63,6 +63,8 @@ static const uint TITLE_MOST = 24;
 static const uint TITLE_PIECES = 25;
 // The street's rays among all, and those of them that left the tree.
 static const uint TITLE_STREET = 29;
+// How often a light was switched, as counted there (`SWITCH_DARKER`, six bits).
+static const uint TITLE_SWITCHES = 31;
 void title_sum(uint k, uint one) {
     uint n = WaveActiveSum(one), was;
     if (WaveIsFirstLane() && n != 0) hits.InterlockedAdd(TITLE_COUNTS + k * 4, n, was);
@@ -203,6 +205,7 @@ void title_take(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         hits.InterlockedMax(TITLE_COUNTS + TITLE_MOST * 4, sky.Load(LISTS_AT + KIND_ROOM * 4), before);
     }
     if (gi == 0 && nth == 0) hits.Store4(TITLE_COUNTS + TITLE_PIECES * 4, tree.Load4(CACHE_LOST));
+    if (gi == 0 && nth == 0) hits.Store(TITLE_COUNTS + TITLE_SWITCHES * 4, tree.Load(SWITCH_DARKER) >> 26);
     if (gi == 0 && nth == 0) hits.Store2(TITLE_COUNTS + TITLE_VIEW * 4, uint2(sky.Load(LISTS_AT + KIND_STREET * 4) + sky.Load(LISTS_AT + KIND_NIGHT * 4), probes));
     if (gi == 0) {
         // (As the trace marks a probe it traced.)

@@ -4,8 +4,8 @@
 //! every case: a constant, or held within the buffer by `min`. Anything else is named below, with why it is good.
 use std::path::Path;
 
-/// Buffers bound by a descriptor's table, whose reads the card checks.
-const CHECKED: [&str; 1] = ["occ"];
+/// Buffers bound by a descriptor's table, whose reads the card checks. (The openings: a view of just those there are, a null one for none.)
+const CHECKED: [&str; 2] = ["occ", "portals"];
 /// Reads whose place is good in every case, though it is no constant and has no `min` in it.
 const GOOD: &[&str] = &[
     // The lists' heads, and the lists themselves: a pass has no more groups than whole rows of them, for which there is room.
@@ -40,8 +40,6 @@ const GOOD: &[&str] = &[
     "words.Load3(at + 16)",
     // Returned before for a slot past the store.
     "wc_store.Load2(slot * WC_SLOT + 56)",
-    // Sixty-four openings, and a thread for each.
-    "portals.Load3(gi * 64 + 48)",
     // The slot is held within the kinds a line before.
     "kinds.Load(at & ~3u)",
     // A place of the air (`air_at`): its number is held within the grid's cells and the grid is one of the two, for every group there is.

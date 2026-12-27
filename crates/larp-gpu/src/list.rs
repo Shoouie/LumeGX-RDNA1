@@ -3000,6 +3000,12 @@ impl ValueWait {
         ValueWait { address: 0, comparison: 8, reference: 0, wide: false }
     }
 
+    /// A wait for the 64 bits at `address` to be at least `reference`.
+    #[cfg(test)]
+    pub(crate) fn at_least_for_test(address: u64, reference: u64) -> ValueWait {
+        ValueWait { address, comparison: 7, reference, wide: true }
+    }
+
     /// Whether the memory holds what is waited for now.
     /// shortcut: the comparison codes are taken to be the comparison
     /// functions' (1 never .. 8 always, value against reference); one not

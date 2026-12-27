@@ -404,6 +404,9 @@ fn mode_of(upscaler: &str, prefix: &str) -> Option<&'static str> {
 /// The pictures a second MVFG can be asked to reach.
 pub const FG_TARGETS: [&str; 3] = ["30", "40", "60"];
 
+/// The rates of the real frame cap, beside off, as F10 has them.
+pub const REAL_CAPS: std::ops::RangeInclusive<u32> = 15..=60;
+
 /// MVFG's multipliers in tenths: 1.1x to 4x.
 pub const FG_TENTHS: std::ops::RangeInclusive<u32> = 11..=40;
 
@@ -591,6 +594,8 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
     file.push(("language", if s.get("language") == "auto" { "default".into() } else { s.get("language").into() }));
     file.push(("resolution", s.get("resolution").into()));
     file.push(("frame_rate", s.get("frame_rate").into()));
+    // The default as no choice, so that nothing of the launcher's fixes the F10 row.
+    file.push(("real_frame_cap", match s.get("real_frame_cap") { "off" => "default", v => v }.into()));
     // A DLSS choice with no DLSS here (neither NVIDIA's DLL nor HelixSR's, or another card now): the
     // same mode by FSR.
     let mut up = s.get("upscaler").to_owned();
@@ -848,6 +853,7 @@ const HELD: &[&[&str]] = &[
     &["f.language"],
     &["f.resolution"],
     &["f.frame_rate"],
+    &["f.real_frame_cap"],
     &["f.lod_scale"],
     &["f.upscaler", "f.upscaler_mode"],
     &["f.upscaler_sharpening"],
@@ -1079,7 +1085,7 @@ fn keys_scheme(layer: &Layer) -> String {
 /// defaults put back these as well, which it cannot itself, as PLAY gives them by the command
 /// line and by variables.
 const F10_HAS: &[&str] = &[
-    "console", "title_options", "window_mode", "resolution", "frame_rate", "exposure", "upscaler", "sharpening", "frame_generation", "fg_queue",
+    "console", "title_options", "window_mode", "resolution", "frame_rate", "real_frame_cap", "exposure", "upscaler", "sharpening", "frame_generation", "fg_queue",
     "texture_detail", "texture_memory", "stream_budget", "world_lod", "draw_scale", "crowd_density", "traffic_density", "simple_light",
     "input", "mouse_sens", "invert_y", "prompts", "ds_triggers", "first_person", "perf_panel", "shader_notice",
 ];
@@ -1155,6 +1161,11 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
     }
     if let Some(v) = get(&file, "frame_rate").filter(|v| matches!(*v, "30" | "40" | "60")) {
         put(s, "frame_rate", v.to_owned());
+    }
+    match get(&file, "real_frame_cap") {
+        Some("default" | "off") => put(s, "real_frame_cap", "off".to_owned()),
+        Some(v) if REAL_CAPS.into_iter().any(|n| n.to_string() == v) => put(s, "real_frame_cap", v.to_owned()),
+        _ => {}
     }
     if s.get("world_lod") != "keep" && let Some(v) = get(&file, "lod_scale") {
         put(s, "world_lod", if matches!(v, "0.5" | "default") { v } else { "keep" }.to_owned());
@@ -1427,6 +1438,7 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
             ("resolution", "LARP_RESOLUTION"),
             ("upscaler", "LARP_UPSCALER"),
             ("frame_rate", "LARP_FRAME_RATE"),
+            ("real_frame_cap", "LARP_REAL_FRAME_CAP"),
             ("output", "LARP_HDR"),
             ("upscaler_sharpening", "LARP_SHARPENING"),
             ("exposure", "LARP_EXPOSURE"),
@@ -2087,6 +2099,8 @@ mod tests {
         ] {
             choices.extend(values.iter().map(|v| (key, (*v).to_owned())));
         }
+        choices.extend(REAL_CAPS.map(|n| ("real_frame_cap", n.to_string())));
+        choices.push(("real_frame_cap", "off".to_owned()));
         for (key, value) in choices {
             let mut s = Settings::default();
             s.set(key, value.clone());
@@ -2872,9 +2886,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// Every real frame cap goes to the game's file and stands here again after it, F10's too, off as well.
+    #[test]
+    fn every_real_frame_cap_goes_to_the_game_and_back() {
+        let (d, layer, mut s) = played("real-cap", true, &[]);
+        let ini = layer.home.join("data").join("7952987A").join("settings.ini");
+        for n in REAL_CAPS {
+            s.set("real_frame_cap", &n.to_string());
+            write_as_play(&mut s, &layer);
+            assert_eq!(ini_values(&ini).get("real_frame_cap"), Some(&n.to_string()));
+            assert_eq!(reopened(&s, &layer).get("real_frame_cap"), n.to_string());
+            assert!(environment(&s, &layer, false, "").contains(&("LARP_REAL_FRAME_CAP".into(), n.to_string())));
+        }
+        for n in REAL_CAPS {
+            set_ini_values(&ini, &vec![("real_frame_cap", n.to_string())]).unwrap();
+            s = reopened(&s, &layer);
+            assert_eq!(s.get("real_frame_cap"), n.to_string());
+        }
+        set_ini_values(&ini, &vec![("real_frame_cap", "default".into())]).unwrap();
+        s = reopened(&s, &layer);
+        assert_eq!(s.get("real_frame_cap"), "off");
+        assert!(environment(&s, &layer, false, "").iter().all(|(k, _)| k != "LARP_REAL_FRAME_CAP"));
+        // A file from before there was one.
+        assert_eq!(Settings::default().get("real_frame_cap"), "off");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// A choice that is not a new install's for every key a Reset puts back.
     const CHANGED: &[(&str, &str)] = &[
-        ("console", "ps5-pro"), ("window_mode", "windowed"), ("resolution", "2560x1440"), ("frame_rate", "40"), ("exposure", "1"),
+        ("console", "ps5-pro"), ("window_mode", "windowed"), ("resolution", "2560x1440"), ("frame_rate", "40"), ("real_frame_cap", "25"), ("exposure", "1"),
         ("upscaler", "fsr quality"), ("fsr_version", "newest"), ("dlss_model", "k"), ("sharpening", "0.6"), ("frame_generation", "fsr 2x"), ("fg_queue", "on"),
         ("texture_detail", "2 levels down"), ("texture_memory", "800 MB"), ("texture_auto", "was"), ("stream_budget", "2500"), ("budget_raised", "2000"), ("input", "pad"), ("keyboard", "modern"),
         ("darner_mouse", "on"), ("mouse_sens", "1.5"), ("invert_y", "on"), ("prompts", "xbox"), ("ds_triggers", "off"), ("first_person", "on"),

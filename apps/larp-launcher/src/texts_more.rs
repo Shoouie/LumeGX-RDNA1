@@ -3,7 +3,7 @@
 //! key, as `texts.rs`'s own; the second (`_INLINE`) by the English of a text written in the code.
 //! Machine translated, not yet read by a native speaker. A text missing here shows in English.
 #![allow(clippy::all)]
-pub static FR: [(&str, &str); 424] = [
+pub static FR: [(&str, &str); 426] = [
     ("achievement_popup", "Notification en jeu"),
     ("achievement_popup_note", "Affiche une notification sonore par-dessus le jeu quand un succès se déverrouille. Ils sont conservés même si ceci est désactivé."),
     ("agility_missing", "manquant (requis)"),
@@ -279,6 +279,8 @@ pub static FR: [(&str, &str); 424] = [
     ("rdn_xess", "La génération d'images Intel XeSS est désactivée tant que RDNative est activé : la carte graphique a été perdue avec les deux ensemble. Choisissez une autre génération d'images, ou aucune."),
     ("ready", "Prêt à jouer"),
     ("ready_without", "Prêt à jouer, sans {0}"),
+    ("real_cap", "Limite d'images réelles"),
+    ("real_cap_note", "Une seconde limite pour les images calculées par le jeu lui-même, par pas de 1 et à intervalles égaux. La plus basse des deux limites compte. Choisissez une valeur que votre PC tient presque toujours : la génération d'images est plus régulière et la carte travaille moins. Idéal avec Auto 30 : 15 ou 20 ; Auto 40 : 20 ; Auto 60 : 20 ou 30."),
     ("rec_4k", "Un écran de 2160 lignes ou plus : l'upscaler d'un mode plus léger."),
     ("rec_8gb", "Une carte de 8 Go : le profil intermédiaire, textures d'un niveau en moins."),
     ("rec_8gb_weak_cpu", "Une carte de 8 Go et un processeur de 6 cœurs ou moins : le processeur limite d'abord le jeu, donc le profil léger."),
@@ -626,7 +628,7 @@ pub static FR_INLINE: [(&str, &str); 195] = [
     ("and {0} more", "et {0} de plus"),
     ("missing", "manquant"),
 ];
-pub static PL: [(&str, &str); 424] = [
+pub static PL: [(&str, &str); 426] = [
     ("achievement_popup", "Powiadomienie w grze"),
     ("achievement_popup_note", "Pokazuje nad grą powiadomienie z dźwiękiem, gdy odblokujesz osiągnięcie. Są zapisywane także po wyłączeniu."),
     ("agility_missing", "brak (wymagane)"),
@@ -902,6 +904,8 @@ pub static PL: [(&str, &str); 424] = [
     ("rdn_xess", "Generowanie klatek Intel XeSS jest wyłączone, gdy RDNative jest włączony: przy obu naraz utracono kartę graficzną. Wybierz inne generowanie klatek albo żadne."),
     ("ready", "Gotowe do gry"),
     ("ready_without", "Gotowe do gry, bez {0}"),
+    ("real_cap", "Limit prawdziwych klatek"),
+    ("real_cap_note", "Drugi limit klatek, które tworzy sama gra: co 1 i w równych odstępach. Liczy się niższy z dwóch limitów. Ustaw wartość, którą komputer prawie zawsze utrzymuje: generowanie klatek działa wtedy równiej, a karta ma mniej pracy. Najlepiej pasuje do Auto 30: 15 lub 20; Auto 40: 20; Auto 60: 20 lub 30."),
     ("rec_4k", "Ekran od 2160 linii: skalowanie o jeden tryb lżejsze."),
     ("rec_8gb", "Karta 8 GB: profil pośredni, tekstury o poziom niżej."),
     ("rec_8gb_weak_cpu", "Karta 8 GB i procesor do 6 rdzeni: procesor ogranicza grę najpierw, więc profil lekki."),
@@ -1249,7 +1253,7 @@ pub static PL_INLINE: [(&str, &str); 195] = [
     ("and {0} more", "i jeszcze {0}"),
     ("missing", "brak"),
 ];
-pub static RU: [(&str, &str); 424] = [
+pub static RU: [(&str, &str); 426] = [
     ("achievement_popup", "Уведомление в игре"),
     ("achievement_popup_note", "Показывает поверх игры уведомление со звуком, когда открывается достижение. Они сохраняются и при выключенном уведомлении."),
     ("agility_missing", "нет (обязателен)"),
@@ -1525,6 +1529,8 @@ pub static RU: [(&str, &str); 424] = [
     ("rdn_xess", "Генерация кадров Intel XeSS выключена, пока включён RDNative: вместе с ним терялась видеокарта. Выберите другую генерацию кадров или никакую."),
     ("ready", "Готово к игре"),
     ("ready_without", "Готово к игре, без {0}"),
+    ("real_cap", "Предел настоящих кадров"),
+    ("real_cap_note", "Второй предел для кадров, которые создаёт сама игра: с шагом 1 и через равные промежутки. Действует меньший из двух пределов. Выберите частоту, которую ПК держит почти всегда: генерация кадров станет ровнее, а видеокарта будет меньше загружена. Лучше всего подходит: Auto 30 — 15 или 20; Auto 40 — 20; Auto 60 — 20 или 30."),
     ("rec_4k", "Экран от 2160 строк: апскейлер на режим легче."),
     ("rec_8gb", "Карта 8 ГБ: средний профиль, текстуры на уровень ниже."),
     ("rec_8gb_weak_cpu", "Карта 8 ГБ и процессор до 6 ядер: игру сначала ограничивает процессор, поэтому лёгкий профиль."),
@@ -1872,7 +1878,7 @@ pub static RU_INLINE: [(&str, &str); 195] = [
     ("and {0} more", "и ещё {0}"),
     ("missing", "нет"),
 ];
-pub static DE: [(&str, &str); 424] = [
+pub static DE: [(&str, &str); 426] = [
     ("achievement_popup", "Hinweis im Spiel"),
     ("achievement_popup_note", "Zeigt über dem Spiel einen Hinweis mit Ton, wenn ein Erfolg freigeschaltet wird. Gespeichert werden sie auch, wenn dies aus ist."),
     ("agility_missing", "fehlt (erforderlich)"),
@@ -2148,6 +2154,8 @@ pub static DE: [(&str, &str); 424] = [
     ("rdn_xess", "Die Frame-Generierung von Intel XeSS ist aus, solange RDNative an ist: Mit beiden zusammen ging die Grafikkarte verloren. Wähle eine andere Frame-Generierung oder keine."),
     ("ready", "Spielbereit"),
     ("ready_without", "Spielbereit, ohne {0}"),
+    ("real_cap", "Limit echter Bilder"),
+    ("real_cap_note", "Ein zweites Limit für die Bilder, die das Spiel selbst berechnet, in Einerschritten und mit gleichen Abständen. Das niedrigere der beiden Limits gilt. Nimm eine Rate, die dein PC fast immer hält: Dann läuft die Bildgenerierung gleichmäßiger und die Karte hat weniger zu tun. Passt am besten zu Auto 30: 15 oder 20; Auto 40: 20; Auto 60: 20 oder 30."),
     ("rec_4k", "Ein Bildschirm mit 2160 Zeilen oder mehr: der Upscaler einen Modus leichter."),
     ("rec_8gb", "Eine 8-GB-Karte: das mittlere Profil, Texturen eine Stufe niedriger."),
     ("rec_8gb_weak_cpu", "Eine 8-GB-Karte und ein Prozessor mit 6 Kernen oder weniger: der Prozessor bremst das Spiel zuerst, daher das leichte Profil."),
@@ -2495,7 +2503,7 @@ pub static DE_INLINE: [(&str, &str); 195] = [
     ("and {0} more", "und {0} weitere"),
     ("missing", "fehlt"),
 ];
-pub static TR: [(&str, &str); 424] = [
+pub static TR: [(&str, &str); 426] = [
     ("achievement_popup", "Oyun içi bildirim"),
     ("achievement_popup_note", "Bir başarım açıldığında oyunun üzerinde sesli bir bildirim gösterir. Bu kapalıyken de kaydedilirler."),
     ("agility_missing", "eksik (gerekli)"),
@@ -2771,6 +2779,8 @@ pub static TR: [(&str, &str); 424] = [
     ("rdn_xess", "RDNative açıkken Intel XeSS kare üretimi kapalıdır: ikisi birlikteyken ekran kartı kaybedildi. Başka bir kare üretimi seçin veya hiçbirini seçmeyin."),
     ("ready", "Oynamaya hazır"),
     ("ready_without", "Oynamaya hazır, {0} olmadan"),
+    ("real_cap", "Gerçek kare sınırı"),
+    ("real_cap_note", "Oyunun kendi ürettiği kareler için ikinci bir sınır: birer birer ayarlanır, kareler eşit aralıklarla gelir. İki sınırdan düşük olanı geçerlidir. Bilgisayarınızın neredeyse her zaman koruduğu bir değer seçin: kare üretimi daha düzenli çalışır, kart daha az yorulur. En uygun değerler: Oto 30 için 15 veya 20; Oto 40 için 20; Oto 60 için 20 veya 30."),
     ("rec_4k", "2160 satır veya daha büyük ekran: ölçekleyici bir kip daha hafif."),
     ("rec_8gb", "8 GB kart: orta profil, dokular bir seviye aşağıda."),
     ("rec_8gb_weak_cpu", "8 GB kart ve 6 çekirdek veya daha az işlemci: oyunu önce işlemci sınırlar, bu yüzden hafif profil."),
@@ -3118,7 +3128,7 @@ pub static TR_INLINE: [(&str, &str); 195] = [
     ("and {0} more", "ve {0} dosya daha"),
     ("missing", "eksik"),
 ];
-pub static ZH_CN: [(&str, &str); 424] = [
+pub static ZH_CN: [(&str, &str); 426] = [
     ("achievement_popup", "游戏内提示"),
     ("achievement_popup_note", "解锁成就时，在游戏画面上显示带音效的提示。关闭此项后成就仍会保存。"),
     ("agility_missing", "缺失（必需）"),
@@ -3394,6 +3404,8 @@ pub static ZH_CN: [(&str, &str); 424] = [
     ("rdn_xess", "RDNative 开启时，Intel XeSS 帧生成会关闭：两者同时使用时曾丢失显卡。请选择其他帧生成，或不使用。"),
     ("ready", "可以开始游戏"),
     ("ready_without", "可以开始游戏，但没有 {0}"),
+    ("real_cap", "真实帧上限"),
+    ("real_cap_note", "对游戏自身渲染的帧再设一个上限，以 1 为单位调节，帧间隔均匀。两个上限中取较低者。请设为电脑几乎总能保持的帧率：帧生成会更均匀，显卡负担也更小。最适合的搭配：自动 30 用 15 或 20；自动 40 用 20；自动 60 用 20 或 30。"),
     ("rec_4k", "屏幕为 2160 行或更高：放大器再轻一档。"),
     ("rec_8gb", "8 GB 显卡：中间配置档，纹理降低一级。"),
     ("rec_8gb_weak_cpu", "8 GB 显卡且处理器不超过 6 核：游戏首先受处理器限制，因此采用轻量配置档。"),
@@ -3741,7 +3753,7 @@ pub static ZH_CN_INLINE: [(&str, &str); 195] = [
     ("and {0} more", "以及另外 {0} 个"),
     ("missing", "缺失"),
 ];
-pub static ZH_TW: [(&str, &str); 424] = [
+pub static ZH_TW: [(&str, &str); 426] = [
     ("achievement_popup", "遊戲內提示"),
     ("achievement_popup_note", "解鎖成就時，在遊戲畫面上顯示帶音效的提示。關閉此項後成就仍會保存。"),
     ("agility_missing", "缺少（必要）"),
@@ -4017,6 +4029,8 @@ pub static ZH_TW: [(&str, &str); 424] = [
     ("rdn_xess", "RDNative 開啟時，Intel XeSS 影格生成會關閉：兩者同時使用時曾遺失顯示卡。請選擇其他影格生成，或不使用。"),
     ("ready", "可以開始遊戲"),
     ("ready_without", "可以開始遊戲，但沒有 {0}"),
+    ("real_cap", "真實幀上限"),
+    ("real_cap_note", "對遊戲本身算繪的幀再設一個上限，以 1 為單位調整，幀間隔均勻。兩個上限中取較低者。請設為電腦幾乎總能維持的幀率：幀生成會更均勻，顯示卡負擔也更小。最適合的搭配：自動 30 用 15 或 20；自動 40 用 20；自動 60 用 20 或 30。"),
     ("rec_4k", "螢幕為 2160 行或更高：放大器再輕一檔。"),
     ("rec_8gb", "8 GB 顯示卡：中間設定檔，紋理降低一級。"),
     ("rec_8gb_weak_cpu", "8 GB 顯示卡且處理器不超過 6 核心：遊戲首先受處理器限制，因此採用輕量設定檔。"),

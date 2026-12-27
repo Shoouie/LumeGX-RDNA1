@@ -326,6 +326,8 @@
     "setting.ped_prop_max_texture_quality.label": "行人配饰纹理",
     "setting.pom_quality.about": "视差遮蔽贴图品质。",
     "setting.pom_quality.label": "视差遮蔽品质",
+    "setting.real_frame_cap.about": "对游戏自身渲染的帧再设一个上限，以 1 为单位调节，帧间隔均匀。两个上限中取较低者。请设为电脑几乎总能保持的帧率：帧生成会更均匀，显卡负担也更小。最适合的搭配：自动 30 用 15 或 20；自动 40 用 20；自动 60 用 20 或 30。",
+    "setting.real_frame_cap.label": "真实帧上限",
     "setting.reflection_quality.about": "反射品质。",
     "setting.reflection_quality.label": "反射品质",
     "setting.reflex.about": "驱动尽量延迟每帧游戏逻辑以降低手柄延迟；增强模式还会锁定显卡高频。仅限 NVIDIA 显卡。",

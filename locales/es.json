@@ -326,6 +326,8 @@
     "setting.ped_prop_max_texture_quality.label": "Límite de textura de accesorios",
     "setting.pom_quality.about": "Calidad del mapeado de oclusión por paralaje.",
     "setting.pom_quality.label": "Calidad de oclusión por paralaje",
+    "setting.real_frame_cap.about": "Un segundo límite para los fotogramas que crea el propio juego, de 1 en 1 y a intervalos iguales. Cuenta el más bajo de los dos límites. Elige un valor que tu PC mantenga casi siempre: la generación de fotogramas será más regular y la tarjeta trabajará menos. Va mejor con Auto 30: 15 o 20; Auto 40: 20; Auto 60: 20 o 30.",
+    "setting.real_frame_cap.label": "Límite de fotogramas reales",
     "setting.reflection_quality.about": "Calidad de los reflejos.",
     "setting.reflection_quality.label": "Calidad de reflejos",
     "setting.reflex.about": "El controlador empieza cada fotograma lo más tarde que la tarjeta lo admite, así lo que hace el mando se ve antes. Máximo también mantiene la tarjeta a su reloj más alto. Tarjetas NVIDIA.",

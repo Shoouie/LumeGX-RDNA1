@@ -35,6 +35,8 @@ pub enum Target {
     Reflex,
     /// AMD Radeon Anti-Lag 2 (`larp_gpu::antilag`): 0 off, 1 on.
     AntiLag2,
+    /// The layer's own cap on the title's frames (`larp_gpu::frame::real`): 0 none, else frames a second.
+    RealFrameCap,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
@@ -104,7 +106,7 @@ impl Target {
             Target::Exposure => Some("0.0 EV"),
             Target::Borderless => Some("as the window is (Alt+Enter switches)"),
             Target::Reflex => Some("on"),
-            Target::AntiLag2 => Some("off"),
+            Target::AntiLag2 | Target::RealFrameCap => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where it can generate, else FSR, else MVFG"),
             Target::TextureDetail => Some("full"),
@@ -127,6 +129,7 @@ impl Target {
             Target::UpscalerScale
             | Target::Reflex
             | Target::AntiLag2
+            | Target::RealFrameCap
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
@@ -256,6 +259,13 @@ const FIELD_OF_VIEW: &[Choice] = &[
     c("125%", 1.25),
     c("130%", 1.30),
 ];
+/// Off, and each rate from 15 to 60.
+const REAL_FRAME_CAP: &[Choice] = {
+    macro_rules! rates {
+        ($($n:literal)*) => { &[c("off", 0.0), $(c(stringify!($n), $n as f64)),*] };
+    }
+    rates!(15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60)
+};
 const DENSITY_SCALE: &[Choice] = &[
     c("0%", 0.0),
     c("10%", 0.10),
@@ -399,6 +409,17 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0)],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
+    },
+    Setting {
+        key: "real_frame_cap",
+        page: Page::Picture,
+        label: "Real frame cap",
+        about: "A second cap on the frames the game itself makes, in steps of 1 and evenly spaced. The lower of the two caps counts. Set it to a rate your PC nearly always holds: frame generation then runs more evenly and the card has less to do. Goes best with auto 30: 15 or 20; auto 40: 20; auto 60: 20 or 30.",
+        // Not through video.frameRateLimit, which also sets the least step of the game's clock.
+        target: Target::RealFrameCap,
+        choices: REAL_FRAME_CAP,
+        when: When::Now,
+        env: Some("LARP_REAL_FRAME_CAP"),
     },
     Setting {
         key: "upscaler",

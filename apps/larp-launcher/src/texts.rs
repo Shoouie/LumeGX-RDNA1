@@ -64,7 +64,7 @@ impl Lang {
     }
 }
 
-static ES: [(&str, &str); 403] = [
+static ES: [(&str, &str); 405] = [
     ("achievement_popup", "Aviso en el juego"),
     ("achievement_popup_note", "Muestra un aviso con sonido sobre el juego al desbloquear un logro. Se guardan igual con esto apagado."),
     ("agility_missing", "Falta este componente obligatorio"),
@@ -326,6 +326,8 @@ static ES: [(&str, &str); 403] = [
     ("rdn_xess", "La generación de fotogramas Intel XeSS queda desactivada mientras RDNative está activado: con los dos juntos se perdió la tarjeta gráfica. Elige otra generación de fotogramas o ninguna."),
     ("ready", "Listo para jugar"),
     ("ready_without", "Listo para jugar, sin {0}"),
+    ("real_cap", "Límite de fotogramas reales"),
+    ("real_cap_note", "Un segundo límite para los fotogramas que crea el propio juego, de 1 en 1 y a intervalos iguales. Cuenta el más bajo de los dos límites. Elige un valor que tu PC mantenga casi siempre: la generación de fotogramas será más regular y la tarjeta trabajará menos. Va mejor con Auto 30: 15 o 20; Auto 40: 20; Auto 60: 20 o 30."),
     ("rec_4k", "Una pantalla de 2160 líneas o más: el reescalado un modo más ligero."),
     ("rec_8gb", "Una tarjeta de 8 GB: el perfil intermedio, texturas un nivel abajo."),
     ("rec_8gb_weak_cpu", "Una tarjeta de 8 GB y un procesador de 6 núcleos o menos: el procesador limita primero al juego, por eso el perfil ligero."),
@@ -470,7 +472,7 @@ static ES: [(&str, &str); 403] = [
     ("xess_missing", "Sin instalar o incompleto. Descarga 73 MB para usar Intel XeSS (reescalado y generación de fotogramas)."),
 ];
 
-static EN: [(&str, &str); 403] = [
+static EN: [(&str, &str); 405] = [
     ("achievement_popup", "Popup in the game"),
     ("achievement_popup_note", "Shows a popup with a chime over the game when an achievement unlocks. They are kept all the same with this off."),
     ("agility_missing", "missing (required)"),
@@ -732,6 +734,8 @@ static EN: [(&str, &str); 403] = [
     ("rdn_xess", "Intel XeSS frame generation is off while RDNative is on: the graphics card was lost with the two together. Choose another frame generation, or none."),
     ("ready", "Ready to play"),
     ("ready_without", "Ready to play, without {0}"),
+    ("real_cap", "Real frame cap"),
+    ("real_cap_note", "A second cap on the frames the game itself makes, in steps of 1 and evenly spaced. The lower of the two caps counts. Set it to a rate your PC nearly always holds: frame generation then runs more evenly and the card has less to do. Goes best with Auto 30: 15 or 20; Auto 40: 20; Auto 60: 20 or 30."),
     ("rec_4k", "A screen of 2160 lines or more: the upscaler one mode lighter."),
     ("rec_8gb", "An 8 GB card: the middle profile, textures a level down."),
     ("rec_8gb_weak_cpu", "An 8 GB card and a processor of 6 cores or fewer: the processor limits the game first, so the light profile."),
@@ -876,7 +880,7 @@ static EN: [(&str, &str); 403] = [
     ("xess_missing", "not there or incomplete: Get it (73 MB) for the Intel XeSS upscaler and frame generation choices"),
 ];
 
-static PT: [(&str, &str); 403] = [
+static PT: [(&str, &str); 405] = [
     ("achievement_popup", "Aviso no jogo"),
     ("achievement_popup_note", "Mostra um aviso com som sobre o jogo quando uma conquista desbloqueia. Elas são guardadas mesmo com isto desligado."),
     ("agility_missing", "faltando (obrigatório)"),
@@ -1138,6 +1142,8 @@ static PT: [(&str, &str); 403] = [
     ("rdn_xess", "A frame generation Intel XeSS fica desligada enquanto o RDNative está ligado: com os dois juntos a placa de vídeo foi perdida. Escolha outra frame generation ou nenhuma."),
     ("ready", "Pronto para jogar"),
     ("ready_without", "Pronto para jogar, sem {0}"),
+    ("real_cap", "Limite de quadros reais"),
+    ("real_cap_note", "Um segundo limite para os quadros que o próprio jogo cria, de 1 em 1 e em intervalos iguais. Vale o menor dos dois limites. Escolha um valor que o seu PC mantenha quase sempre: a geração de quadros fica mais regular e a placa trabalha menos. Combina melhor com Auto 30: 15 ou 20; Auto 40: 20; Auto 60: 20 ou 30."),
     ("rec_4k", "Uma tela de 2160 linhas ou mais: o upscaler um modo mais leve."),
     ("rec_8gb", "Uma placa de 8 GB: o perfil intermediário, texturas um nível abaixo."),
     ("rec_8gb_weak_cpu", "Uma placa de 8 GB e um processador de 6 núcleos ou menos: o processador limita o jogo primeiro, por isso o perfil leve."),

@@ -137,6 +137,7 @@ pub const IMPACTS: &[Impact] = &[
     // Graphics options of the first page that nothing here says a cost of.
     i("reflex", Unmeasured, &[], Unknown),
     i("frame_rate", Unmeasured, &[], Unknown),
+    i("real_frame_cap", Unmeasured, &[], Unknown),
     i("exposure", Unmeasured, &[], Unknown),
     i("gamma", Unmeasured, &[], Unknown),
     i("motion_blur_limit", Unmeasured, &[], Unknown),

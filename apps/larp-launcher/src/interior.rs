@@ -131,6 +131,52 @@ mod rate_slider {
         assert_eq!(app.s.get("frame_generation"), "mvfg 4x", "let go");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// The real frame cap by the mouse and by the arrow keys: every rate, and off at the start.
+    #[test]
+    fn the_real_frame_cap_takes_every_rate() {
+        let dir = std::env::temp_dir().join(format!("larp-realcap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(Root::at(&dir), Some("en".into()), None);
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        let mut time = 0.;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            time += 0.05;
+            let input = egui::RawInput { time: Some(time), screen_rect: Some(area(0., 0., 800., 200.)), events, ..Default::default() };
+            ctx.run_ui(input, |ui| app.cap_slider(ui, area(20., 20., 708., 64.))).textures_delta.clear();
+        };
+        let button = |x: f32, pressed| egui::Event::PointerButton { pos: pos2(x, 50.), button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let moved = |x: f32| egui::Event::PointerMoved(pos2(x, 50.));
+        // (A held key comes as presses that repeat.)
+        let key = |key, repeat| egui::Event::Key { key, physical_key: None, pressed: true, repeat, modifiers: Default::default() };
+        frame(&mut app, vec![]);
+        assert_eq!(app.s.get("real_frame_cap"), "off", "drawn, not changed");
+        // The track: from 282 to 702. Held at its start, dragged past its end and back.
+        frame(&mut app, vec![moved(284.)]);
+        frame(&mut app, vec![button(284., true)]);
+        frame(&mut app, vec![moved(790.)]);
+        assert_eq!(app.s.get("real_frame_cap"), "60");
+        frame(&mut app, vec![moved(200.)]);
+        assert_eq!(app.s.get("real_frame_cap"), "off");
+        frame(&mut app, vec![button(200., false)]);
+        frame(&mut app, vec![]);
+        for want in play::REAL_CAPS {
+            frame(&mut app, vec![key(egui::Key::ArrowRight, want > 15)]);
+            assert_eq!(app.s.get("real_frame_cap"), want.to_string());
+        }
+        frame(&mut app, vec![key(egui::Key::ArrowRight, true)]);
+        assert_eq!(app.s.get("real_frame_cap"), "60", "its end");
+        for want in play::REAL_CAPS.rev().skip(1) {
+            frame(&mut app, vec![key(egui::Key::ArrowLeft, true)]);
+            assert_eq!(app.s.get("real_frame_cap"), want.to_string());
+        }
+        frame(&mut app, vec![key(egui::Key::ArrowLeft, true)]);
+        frame(&mut app, vec![key(egui::Key::ArrowLeft, true)]);
+        assert_eq!(app.s.get("real_frame_cap"), "off");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 impl App {
     fn color(&self) -> Color32 {
@@ -342,6 +388,57 @@ impl App {
         let choice = format!("mvfg {rate}");
         if !rate.is_empty() && choice != self.s.get("frame_generation") {
             self.s.set("frame_generation", &choice);
+        }
+    }
+    /// The real frame cap: off at the track's start, then every rate from 15 to 60. Dragged or pressed with the
+    /// mouse, and one step at a time by the arrow keys, which repeat while held.
+    fn cap_slider(&mut self, ui: &egui::Ui, r: Rect) {
+        const KEY: &str = "real_frame_cap";
+        let tone = self.color();
+        let p = ui.painter();
+        // Its place on the track, 0 for off.
+        let (first, last) = (*play::REAL_CAPS.start(), *play::REAL_CAPS.end());
+        let end = last - first + 1;
+        let was = self.s.get(KEY).parse::<u32>().map_or(0, |n| n.clamp(first, last) - first + 1);
+        let mut at = was;
+        let whole = ui.interact(r, ui.scope_id().with("real_cap"), Sense::hover());
+        panel(p, r, tone, false, whole.contains_pointer());
+        whole.on_hover_text(self.t("real_cap_note"));
+        let cy = r.center().y;
+        center(p, pos2(r.left() + 26., cy), "\u{e9d9}", icon(15.), tone);
+        let x = r.left() + 50.;
+        fit(p, area(x, cy - 21., 190., 18.), Align2::LEFT_CENTER, self.t("real_cap"), face("semibold", 12.5), c::SUB);
+        let track = Rect::from_min_max(pos2(x + 212., cy - 7.), pos2(r.right() - 26., cy - 2.));
+        let place = |n: u32| track.left() + track.width() * n as f32 / end as f32;
+        let grab = ui
+            .interact(track.expand2(vec2(12., 18.)), ui.scope_id().with("real_cap_track"), Sense::click_and_drag())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if grab.dragged() || grab.clicked() {
+            grab.request_focus();
+            if let Some(to) = grab.interact_pointer_pos() {
+                at = (((to.x - track.left()) / track.width()).clamp(0., 1.) * end as f32).round() as u32;
+            }
+        }
+        if grab.has_focus() {
+            // Else the arrows would go on to the next control.
+            ui.memory_mut(|m| m.set_focus_lock_filter(grab.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+            let (up, down) = ui.input(|i| (i.num_presses(egui::Key::ArrowRight) as u32, i.num_presses(egui::Key::ArrowLeft) as u32));
+            at = (at + up).saturating_sub(down).min(end);
+        }
+        p.rect_filled(track, 2.5, c::OFF);
+        for n in [0, 20, 30, 40, 50, 60] {
+            let (n, name) = if n == 0 { (0, self.t("v_off_f").to_owned()) } else { (n - first + 1, n.to_string()) };
+            center(p, pos2(place(n), track.bottom() + 15.), &name, face("semibold", 11.), if at == n { c::WHITE } else { c::SUB });
+        }
+        let knob = pos2(place(at), track.center().y);
+        p.rect_filled(Rect::from_min_max(track.min, pos2(knob.x, track.bottom())), 2.5, tone);
+        let f = ease_hover(&grab).max(if grab.has_focus() { 1. } else { 0. });
+        p.circle_filled(knob, 8. + 1.5 * f, if at > 0 { tone } else { c::OFF });
+        p.circle_filled(knob, 5.5 + 1.5 * f, if at > 0 { c::WHITE } else { c::SUB });
+        let shown = if at == 0 { self.t("v_off_f").to_owned() } else { format!("{} FPS", first + at - 1) };
+        fit(p, area(x, cy - 2., 190., 24.), Align2::LEFT_CENTER, &shown, face("head", 16.), c::WHITE);
+        if at != was {
+            self.s.set(KEY, if at == 0 { "off".to_owned() } else { (first + at - 1).to_string() });
         }
     }
     fn choose(
@@ -1313,6 +1410,9 @@ impl App {
             ],
             self.t("rate_note"),
         );
+        let row = slot(ui, 64.);
+        self.cap_slider(ui, row);
+        self.pad(ui);
         self.group(ui, self.t("exposure"));
         let mut step = (self.s.get("exposure").parse::<f32>().unwrap_or(0.) * 10.).round() as i32;
         let r = slot(ui, 82.);

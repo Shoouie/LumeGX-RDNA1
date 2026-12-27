@@ -2211,6 +2211,8 @@ fn make_here(p: &Pending) {
 fn make_timed(p: &Pending, of_rest: bool) {
     let (began, began_ms, driver) = (Instant::now(), held_ms(), super::blobs::creation_here_us());
     super::lost::here();
+    // (its mark goes when it is let go, [`leaves`])
+    let first = p.first.load(Ordering::Relaxed);
     p.make();
     let us = super::blobs::creation_here_us() - driver;
     if let Some(how) = super::lost::here() {
@@ -2227,7 +2229,7 @@ fn make_timed(p: &Pending, of_rest: bool) {
     if !HOLD.load(Ordering::Relaxed) && !AT_PHASES.load(Ordering::Relaxed) {
         return;
     }
-    if p.first.load(Ordering::Relaxed) {
+    if first {
         super::took::held_for(us, began_ms, || p.named());
     } else if of_rest {
         super::took::rest(began.elapsed().as_micros() as u64);

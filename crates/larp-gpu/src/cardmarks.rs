@@ -285,11 +285,21 @@ impl Marks {
     /// The work marked last runs `program` too, one of many in it (a batch of mesh records): kept for a
     /// report, in the order recorded, with nothing written on the card (`LARP_LOST_LOOK`).
     pub(crate) fn within(&self, program: &'static str) {
+        self.within_all([program]);
+    }
+
+    /// [`Marks::within`] for several programs in turn, noted at once.
+    pub(crate) fn within_all(&self, programs: impl IntoIterator<Item = &'static str>) {
         let Some(row) = self.row() else { return };
         let number = lock(&row.names).len() as u32;
+        if number == 0 {
+            return;
+        }
         let mut within = lock(&row.within);
-        if number != 0 && within.len() < WITHIN && within.last() != Some(&(number, program)) {
-            within.push((number, program));
+        for program in programs {
+            if within.len() < WITHIN && within.last() != Some(&(number, program)) {
+                within.push((number, program));
+            }
         }
     }
 
@@ -343,6 +353,14 @@ impl Marks {
             row.no_sizes(words);
             *lock(&row.sent) = (number, place as u32, queue);
         }
+    }
+
+    /// Its marks' names, and the programs within them with the marks' numbers.
+    #[cfg(test)]
+    pub(crate) fn named(&self) -> (Vec<String>, Vec<(u32, &'static str)>) {
+        self.row().map_or_else(Default::default, |row| {
+            (lock(&row.names).iter().map(|n| n.to_string()).collect(), lock(&row.within).clone())
+        })
     }
 
     /// Its words, begun and done, and the number of its close.
@@ -831,6 +849,32 @@ mod tests {
         assert!(lines.len() <= 6 && lines.iter().all(|l| l.len() <= 1_500), "{}", lines.len());
         assert_eq!(lines.join("").matches("f2b41c6914a39f9f+e6bc7adbe2d3542b").count(), 128);
         assert_eq!(with_programs("batch, draws", 4, &within), "batch, draws");
+    }
+
+    /// A list's marks as [`Marks::mark`] leaves them, on no device and in no table.
+    fn marks_of(names: Vec<Cow<'static, str>>) -> std::mem::ManuallyDrop<Marks> {
+        let row = Row { slot: 0, names: Mutex::new(names), within: Mutex::default(), closed: AtomicU32::new(0), sent: Mutex::default(), layer: false, sizes: AtomicU32::new(0) };
+        std::mem::ManuallyDrop::new(Marks(OnceLock::from(Some(std::sync::Arc::new(row)))))
+    }
+
+    #[test]
+    fn a_whole_batch_is_noted_as_its_programs_one_by_one() {
+        let programs = ["draws: vertex a", "draws: vertex a", "draws: vertex b", "draws: vertex a"];
+        let (one, all) = (marks_of(vec!["x".into(), "batch, draws".into()]), marks_of(vec!["x".into(), "batch, draws".into()]));
+        programs.iter().for_each(|p| one.within(p));
+        all.within_all(programs);
+        let noted = |m: &Marks| lock(&m.row().unwrap().within).clone();
+        assert_eq!(noted(&all), noted(&one));
+        assert_eq!(noted(&all), [(2, programs[0]), (2, programs[2]), (2, programs[0])]);
+        let none = marks_of(Vec::new());
+        none.within_all(programs);
+        assert!(noted(&none).is_empty(), "no mark, nothing to be within");
+        // Past the marks a list may name the programs go to the last of them, and past what it keeps nowhere.
+        let full = marks_of((0..NAMED).map(|n| Cow::Owned(format!("batch {n}"))).collect());
+        full.within_all(programs);
+        assert!(noted(&full).iter().all(|w| w.0 == NAMED as u32));
+        full.within_all(programs.into_iter().cycle().take(3 * WITHIN));
+        assert_eq!(noted(&full).len(), WITHIN);
     }
 
     #[test]

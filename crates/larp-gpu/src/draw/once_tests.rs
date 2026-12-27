@@ -271,6 +271,44 @@ fn draws_bound_once_give_the_same_picture() {
     assert_eq!(crate::meshrecords::taken_for_test(), 10, "the binds left out");
 }
 
+/// [`batch_names`]: the same picture, no mark for what is only gathered, and the programs in the
+/// batch's own marks.
+#[test]
+#[ignore = "the software device: LARP_WARP=1; run alone"]
+fn a_batch_names_its_programs_in_its_own_marks() {
+    let _one = crate::softdevice::one();
+    let host = crate::host::host().expect("D3D12");
+    let kit = Kit::new(host);
+    for (p, names) in [(&kit.alone, ["compute a", "draws: vertex a"]), (&kit.told, ["compute t", "draws: vertex t"])] {
+        p.records.as_ref().unwrap().cs.card_name.set(names[0]).unwrap();
+        p.card_name.set(names[1]).unwrap();
+    }
+    let run = |names: bool| {
+        BATCH_NAMES_FOR_TEST.set(Some(names));
+        let mut marks = Default::default();
+        let picture = drawn(&kit, false, |state, list| {
+            for (n, told) in [(1, false), (2, false), (3, true)] {
+                kit.mesh(state, list, n, told);
+            }
+            state.flush_mesh(list);
+            set(&mut state.graphics, 0, Root::Constants(vec![40]));
+            assert!(state.bind(list, &kit.told, false));
+            marks = crate::cardzones::card_marks(list).named();
+        });
+        BATCH_NAMES_FOR_TEST.set(None);
+        (picture, marks)
+    };
+    let (before, (all, none)) = run(false);
+    let (after, (marks, within)) = run(true);
+    assert_eq!(after, before);
+    assert!(before[1] == 0.75 && before[3] < 1.0);
+    assert!(all.len() > marks.len() && all.iter().any(|n| n == "compute a") && none.is_empty(), "{all:?}, {none:?}");
+    let batch = ["clamps", "compute", "draws"].map(|what| format!("layer: mesh records batch, {what}"));
+    // (And the bind behind the batch has its mark as ever.)
+    assert_eq!(marks, [&batch[..], &["draws: vertex t".to_owned()]].concat());
+    assert_eq!(within, [(2, "compute a"), (2, "compute t"), (3, "draws: vertex a"), (3, "draws: vertex t")]);
+}
+
 /// What a batch has no room for is drawn after it, bound once as bound twice; without that run some
 /// are missing, so the batch was too large.
 #[test]

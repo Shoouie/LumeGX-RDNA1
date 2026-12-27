@@ -1162,10 +1162,14 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
     if let Some(v) = get(&file, "frame_rate").filter(|v| matches!(*v, "30" | "40" | "60")) {
         put(s, "frame_rate", v.to_owned());
     }
-    match get(&file, "real_frame_cap") {
-        Some("default" | "off") => put(s, "real_frame_cap", "off".to_owned()),
-        Some(v) if REAL_CAPS.into_iter().any(|n| n.to_string() == v) => put(s, "real_frame_cap", v.to_owned()),
-        _ => {}
+    if let Some(v) = get(&file, "real_frame_cap") {
+        // Match the game's named choices and numeric equivalents in settings.ini.
+        let number = v.parse::<f64>().ok();
+        if v.eq_ignore_ascii_case("default") || v.eq_ignore_ascii_case("off") || number.is_some_and(|n| n.abs() < 1e-4) {
+            put(s, "real_frame_cap", "off".to_owned());
+        } else if let Some(n) = REAL_CAPS.into_iter().find(|&n| number.is_some_and(|v| (f64::from(n) - v).abs() < 1e-4)) {
+            put(s, "real_frame_cap", n.to_string());
+        }
     }
     if s.get("world_lod") != "keep" && let Some(v) = get(&file, "lod_scale") {
         put(s, "world_lod", if matches!(v, "0.5" | "default") { v } else { "keep" }.to_owned());
@@ -2902,6 +2906,11 @@ mod tests {
             set_ini_values(&ini, &vec![("real_frame_cap", n.to_string())]).unwrap();
             s = reopened(&s, &layer);
             assert_eq!(s.get("real_frame_cap"), n.to_string());
+        }
+        for (raw, expected) in [("0", "off"), ("25.0", "25"), ("OFF", "off"), ("20", "20")] {
+            set_ini_values(&ini, &vec![("real_frame_cap", raw.into())]).unwrap();
+            s = reopened(&s, &layer);
+            assert_eq!(s.get("real_frame_cap"), expected);
         }
         set_ini_values(&ini, &vec![("real_frame_cap", "default".into())]).unwrap();
         s = reopened(&s, &layer);

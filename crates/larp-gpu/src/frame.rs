@@ -369,7 +369,8 @@ pub(crate) extern "system" fn wait(
         let mut end = pacer(|p| p.due(kind, now, interval, paced));
         if paced && end - now > limit {
             // (The title's own time-out goes before a hold.)
-            end = now + if capped { limit.max(interval) } else { limit };
+            // Keep the absolute deadline when the cap allows a longer wait.
+            end = end.min(now + if capped { limit.max(interval) } else { limit });
         }
         due = Some(end);
         wait = end - now;

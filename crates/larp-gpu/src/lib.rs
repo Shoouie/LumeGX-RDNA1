@@ -138,7 +138,6 @@ mod fgpace;
 mod fgplace;
 mod fgrate;
 pub mod fgscope;
-mod fgshots;
 mod hairtables;
 #[cfg(test)]
 #[path = "../build/patch.rs"]

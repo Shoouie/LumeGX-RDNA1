@@ -1235,6 +1235,46 @@ impl Pass {
     }
 }
 
+/// The level buffer's bytes for the tests' [`hold_recorded`]: the light around each of the grid's columns, their first as the mean.
+#[cfg(test)]
+pub(crate) fn level_of(around: impl Fn(u32) -> f32) -> Vec<u8> {
+    let mut words = vec![0f32; LEVEL_BYTES as usize / 4];
+    words[2] = around(0);
+    for cell in 0..CELLS_WIDE * CELLS_HIGH {
+        let at = ((SPREAD_AT + cell * CELL_BYTES) / 4) as usize;
+        words[at..at + 3].fill(around(cell % CELLS_WIDE));
+    }
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+/// The reflections' hold over `target` (unordered access) as the game's frame has it, with the light around from `level`
+/// ([`level_of`]), for tests of what is recorded before it. What it returns must live until the list has run.
+///
+/// # Safety
+/// An open list of `device`; `target` and `level` live until it has run.
+#[cfg(test)]
+pub(crate) unsafe fn hold_recorded(device: &ID3D12Device, l: &ID3D12GraphicsCommandList, target: &ID3D12Resource, size: [u32; 2], level: &ID3D12Resource) -> Box<dyn std::any::Any> {
+    let pass = Pass::new(device).expect("the passes");
+    // SAFETY: the caller's.
+    unsafe {
+        let cpu = |k: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (k * pass.step) as usize };
+        device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&exits_read(None)), cpu(0));
+        device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&exits_read(None)), cpu(1));
+        device.CreateUnorderedAccessView(target, None::<&ID3D12Resource>, None, cpu(2));
+        l.CopyBufferRegion(&pass.level, 0, level, 0, LEVEL_BYTES);
+        l.ResourceBarrier(&[crate::host::transition(&pass.level, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetPipelineState(&pass.hold_image);
+        let constants = [DEFAULT_HOLDS[1].to_bits(), size[0], size[1], 1, 1 | 2, 0, 0];
+        l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu });
+        l.SetComputeRootUnorderedAccessView(2, pass.level.GetGPUVirtualAddress());
+        l.Dispatch(size[0].div_ceil(BLOCK), size[1].div_ceil(BLOCK), 1);
+    }
+    Box::new(pass)
+}
+
 /// Whether shaders on the host can load and store 16-bit float RGBA through
 /// a typed unordered access view.
 fn usable(device: &ID3D12Device) -> bool {

@@ -264,6 +264,9 @@ float3 lamps_at(float3 p, float3 n, bool inside, int2 pixel) {
     return sum;
 }
 
+#ifdef KEPT_LIGHT
+float street_night();
+#endif
 groupshared float4 lamp_in[256];
 groupshared float4 lamp_out[256];
 groupshared float2 lamp_rho[256];
@@ -275,6 +278,14 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
 {
     // (Off: no probe is read. The way out is behind the group's barriers: Windows' software device cannot leave before.)
     uint rounds = room_level_on() ? LAMP_SAMPLES / 256 : 0;
+#if defined(LAMP_REST) && defined(KEPT_LIGHT) && !defined(CAR_SHADE)
+    // At full night the trace takes nothing of the outside's level (`kept_night` is 1), and the probes inside are left out below: no
+    // probe is read. The level ages as with none in view, and is taken whole again in the first frame that needs it. By this frame's sky:
+    // `kept_night` is not worked out yet. (With the vehicles' shade, a ray that ends on a vehicle takes the level by night too.)
+    bool rest = (hygiene & (1u << 27)) != 0 && (g4_flags & 4u) != 0 && street_night() >= 1;
+#else
+    const bool rest = false;
+#endif
     float2 size = render_size();
     float3x3 r = basis();
     int2 hi = int2(size) - 1;
@@ -285,7 +296,7 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
     float4 seen[LAMP_SAMPLES / 256];
     for (uint k = 0; k < LAMP_SAMPLES / 256; k++) {
         seen[k] = float4(0, 0, 0, -1);
-        if (k >= rounds) continue;
+        if (k >= rounds || rest) continue;
         uint p = (tid.x + 256 * k) * stride + ((hygiene & HY_STEADY) != 0 ? 0 : (value * 7919u + tid.x * 13u) % stride);
         if (p >= probes) continue;
         uint3 w = records.Load3(p * 12);

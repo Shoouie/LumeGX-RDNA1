@@ -5,8 +5,10 @@
 //!   outside; the others have no exit. The words the reflections read are the same.
 //! - `LARP_LIGHT_STORE`: the light store holds the one term its readers take, 16 bytes a cell in place of 64, from the
 //!   probes' means in place of their texels.
+//! - `LARP_LAMP_REST`: the lamps' mean level reads no probe at full night, when nothing takes it (`lamp_level`, a `#define` of the
+//!   pass's text).
 //!
-//! Their text goes behind the pass's for these programs alone: the others' text is as without them.
+//! The first two's text goes behind the pass's for these programs alone: the others' text is as without them.
 
 use super::*;
 use windows::core::s;
@@ -15,8 +17,10 @@ const PART: &str = include_str!("../screenprobes_lean.hlsli");
 
 /// What holds where `LARP_LIGHT_EXITS` is not set.
 const EXITS_DEFAULT: bool = true;
-/// What holds where `LARP_LIGHT_STORE` is not set: off, for the phone, which alone reads the store, was not seen with it yet.
-const STORE_DEFAULT: bool = false;
+/// What holds where `LARP_LIGHT_STORE` is not set.
+const STORE_DEFAULT: bool = true;
+/// What holds where `LARP_LAMP_REST` is not set.
+const REST_DEFAULT: bool = true;
 
 /// Whether the switch `name` is on (`default` where it is not set), said once; `why_not`: what it cannot go with, where
 /// that is so.
@@ -44,6 +48,15 @@ pub(crate) fn small_store() -> bool {
         let _light = crate::lighting::hold_to(crate::lighting::Light::Normal);
         let why = (!kept::on()).then_some("LARP_PROBE_KEPT_LIGHT=0 or LARP_LIGHT_SET=0");
         asked("LARP_LIGHT_STORE", STORE_DEFAULT, "the light store holds one term a cell, 16 bytes", why)
+    })
+}
+
+/// Whether the lamps' level rests at full night: where the light kept by place serves in its stead, and no vehicle's shade reads it.
+pub(crate) fn lamps_rest() -> bool {
+    static ON: PerLight<bool> = PerLight::new();
+    *ON.get_or_init(|| {
+        let why = if !kept::on() { Some("LARP_PROBE_KEPT_LIGHT=0 or LARP_LIGHT_SET=0") } else { carshade::on().then_some("LARP_PROBE_CAR_SHADE=1") };
+        asked("LARP_LAMP_REST", REST_DEFAULT, "the lamps' mean level rests at full night", why)
     })
 }
 

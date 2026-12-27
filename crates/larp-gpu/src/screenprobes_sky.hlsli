@@ -678,7 +678,7 @@ float3 sky_term(float3 light, bool inside, float3 o, float3 n, float3 d, float a
 // the reflections' fill: the reflections' misses inside a room take the probes' light (the resolved diffuse light at
 // the pixel, times refl_share, at most 1) in place of the scaled sky, by daylight only: the gate goes from 0 at a sky
 // level (8 x the cube 30 degrees up, the scene's units) of 50 to 1 at 400, so rooms by night, lit by their lamps, keep
-// the scaled sky. Read in `reflection_fill`'s own pass (`crate::probesky`).
+// the scaled sky unless G4_REFL_NIGHT is set. Read in `reflection_fill`'s own pass (`crate::probesky`).
 float daylight_gate() {
     float l = cube_level_at(0.5);
     return l > 0 ? saturate(log2(l / 50) / 3) : 0;
@@ -686,6 +686,8 @@ float daylight_gate() {
 // The reflections' exits are bound (u0, cells across and down in g4_exits): where the mirror ray leaves the room the
 // reflection keeps the sky.
 static const uint G4_EXITS = 16;
+// The fill is whole at any hour (`LARP_NIGHT_REFLECTIONS`, while our own rays light the rooms: their light is right by night too).
+static const uint G4_REFL_NIGHT = 32;
 // A thread a texel of the reflections (u2, as the title's ray misses wrote them, scaled): inside a room (the stencil's
 // interior bit), by daylight, the probes' resolved diffuse light there (t10) times refl_share in place of the scaled sky.
 [numthreads(8, 8, 1)]
@@ -701,7 +703,8 @@ void reflection_fill(uint3 id : SV_DispatchThreadID)
     if (sw == 0) return;
     float2 uv = (float2(id.xy) + 0.5) / float2(w, h);
     if ((stencil[min(uint2(uv * float2(sw, sh)), uint2(sw, sh) - 1)].g & stencil_bits) == 0) return;
-    float gate = daylight_gate();
+    float gate = 1;
+    [branch] if ((g4_flags & G4_REFL_NIGHT) == 0) gate = daylight_gate();
     if (!(gate > 0)) return;
     uint rw, rh;
     resolved.GetDimensions(rw, rh);

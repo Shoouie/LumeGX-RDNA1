@@ -64,4 +64,4 @@ pub(super) fn made(device: &ID3D12Device, root: &ID3D12RootSignature, root_bytes
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

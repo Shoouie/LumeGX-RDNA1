@@ -663,7 +663,7 @@ pub(crate) fn window(hwnd: HWND) {
         return;
     }
     GAME_HWND.store(hwnd as usize, Ordering::Relaxed);
-    super::rawmouse::ask();
+    super::rawmouse::give(hwnd);
 }
 
 /// `WM_INPUT` and `WM_MOUSEMOVE`: the mouse's motion, while captured.
@@ -722,6 +722,7 @@ fn apply_capture(capture: bool) {
         // Buttons already down (the click that took it) stay the player's own.
         LATCHED.forget_presses();
         SWALLOWED.store(LATCHED.held(), Ordering::Relaxed);
+        super::rawmouse::taken(hwnd);
         super::rawmouse::keep(hwnd, true);
         tracing::info!("mouse and keyboard: mouse captured");
     } else {
@@ -770,6 +771,7 @@ pub(crate) fn on_button(message: u32) -> bool {
 /// The window lost the focus: no button-up messages are coming.
 pub(crate) fn on_focus_lost() {
     LATCHED.clear();
+    super::rawmouse::left_front();
     apply_capture(false);
 }
 
@@ -837,6 +839,9 @@ fn mouse_pad(seat: VehicleSeat) -> PadState {
 pub(super) fn pad(keys: &[KeyState]) -> PadState {
     let in_menu = mousehook::is_menu_or_paused() || crate::settings::is_open();
     apply_capture(USER_WANTS.load(Ordering::Relaxed) && focused() && !in_menu);
+    if mouse_captured() {
+        super::rawmouse::look(GAME_HWND.load(Ordering::Relaxed) as HWND);
+    }
     let seat = mousehook::vehicle_seat();
     let k = stand_in_pad(keys, seat);
     let m = mouse_pad(seat);

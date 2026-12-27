@@ -2401,7 +2401,7 @@ fn give_to(hwnd: usize) -> bool {
         return false;
     }
     let _ = load_config();
-    super::rawmouse::ask();
+    super::rawmouse::give(hwnd as windows_sys::Win32::Foundation::HWND);
     *MOUSE_HWND.lock().unwrap_or_else(|e| e.into_inner()) = hwnd;
     true
 }
@@ -2505,6 +2505,9 @@ pub(super) fn look() -> Option<Free> {
     let owner = capture_hwnd();
     let target = if owner != 0 { owner } else { mouse_hwnd() };
     let free = free_for(target, crate::mapmouse::is_map_active());
+    if owns_capture(owner) {
+        super::rawmouse::look(owner as windows_sys::Win32::Foundation::HWND);
+    }
     if target != 0 && free.is_none() != owns_capture(target) {
         let now = super::now();
         if now.saturating_sub(WOKEN.load(Ordering::Relaxed)) >= AGAIN_US {
@@ -2530,6 +2533,9 @@ fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool, why: &
         let _state_guard = CAPTURE_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if !give_to(target) {
             return false;
+        }
+        if !owns_capture(target) {
+            super::rawmouse::taken(hwnd);
         }
         let hidden_here = thread_hidden_by_hwnd();
         let prev_hwnd = CAPTURE_HWND.swap(target, Ordering::AcqRel);
@@ -2690,6 +2696,7 @@ pub fn handle_window_message(
         wm::WM_KILLFOCUS | wm::WM_ACTIVATE if message == wm::WM_KILLFOCUS || wparam & 0xFFFF == 0 => {
             if owns_window_focus(capture_hwnd(), mouse_hwnd(), target) {
                 LOST_AT.store(super::now().max(1), Ordering::Relaxed);
+                super::rawmouse::left_front();
             }
         }
         wm::WM_SETFOCUS | wm::WM_ACTIVATE if os_front() == target => LOST_AT.store(0, Ordering::Relaxed),
@@ -2700,7 +2707,7 @@ pub fn handle_window_message(
     let had = owns_capture(target);
     let gone = matches!(message, wm::WM_DESTROY | wm::WM_NCDESTROY);
     let free = if gone { Some(Free::NotInFront) } else { settle(hwnd, on_map) };
-    super::rawmouse::came(message, free.filter(|_| !owns_capture(target)));
+    super::rawmouse::came(hwnd, message, free.filter(|_| !owns_capture(target)));
     if on_map
         && to_map(crate::mapmouse::wheel_only(), message)
         && owns_window_focus(capture_hwnd(), mouse_hwnd(), target)
@@ -4637,6 +4644,10 @@ mod tests {
             WINDOW_MOVES.store(false, Ordering::Relaxed);
             LOST_AT.store(0, Ordering::Relaxed);
             WOKEN.store(0, Ordering::Relaxed);
+            // (The clock starts with the process: in its first 50 ms `look` would take that 0 for a wake just now.)
+            while super::super::now() < 50_000 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             crate::settings::set_menu_open_for_test(false);
             CAPTURED.store(false, Ordering::Relaxed);
             *MOUSE_HWND.lock().unwrap_or_else(|e| e.into_inner()) = 0;

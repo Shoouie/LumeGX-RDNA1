@@ -22,9 +22,8 @@ const PASSES: usize = 7;
 
 /// Rounds of spreading the mark along rows, then columns.
 pub(crate) const SPREADS: usize = 4;
-/// The same for pictures of any moment ([`crate::fsrfg`]): on recorded drives (`dr_0`, `road_0`, `lane_0` and
-/// `m_0`, 308 frames) one round gave the same pictures but for 0.1 points of the pixels.
-pub(crate) const SPREADS_MOMENT: usize = 1;
+/// The same for pictures of any moment ([`crate::fsrfg`]): with one round the bumper lost its corners (`dr_0` 60).
+pub(crate) const SPREADS_MOMENT: usize = SPREADS;
 /// The longest line a spread takes (1024 threads of 4 pixels).
 const LONGEST: u32 = 4096;
 

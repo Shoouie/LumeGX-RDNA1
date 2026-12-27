@@ -472,7 +472,7 @@
     "status.fg_needs_upscaler": "Katman ölçekleyicisi (DLSS veya FSR) açık olmalı.",
     "status.fg_next_present": "{0}: sonraki sunumda etkinleşecek.",
     "status.fg_more_mvfg": "4x’e kadar: “{0}” altında MVFG’yi seçin.",
-    "status.fg_optiscaler": "Kapalı: OptiScaler kareleri kendisi üretecek şekilde ayarlı (OptiScaler.ini) ve ikisi aynı anda uyumlu çalışmaz. Yine de bunu kullanmak için önce “kapalı”, sonra bir değer seçin.",
+    "status.fg_optiscaler": "Kapalı: OptiScaler kareleri kendisi üretecek şekilde ayarlı (OptiScaler.ini) ve ikisi aynı anda uyumlu çalışmaz. OptiScaler.ini içinde kare üretimi kapatılıp oyun yeniden başlatılana kadar buradaki seçimin etkisi olmaz.",
     "status.fg_screen": "Bu ekran {0} Hz ile çalışıyor ve saniyede {1} kare gösteremez (sınır {2}, {3}).",
     "status.fg_screen_tearing": "Bu, oyunu da yavaşlatabilir; “{0}” bunu önler.",
     "status.fsr_answers": "FSR etkin.",

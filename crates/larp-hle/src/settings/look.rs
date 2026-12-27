@@ -386,11 +386,6 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         Item::Opt(o) => {
             let picks = picks(&s.opts[o]);
             if picked_of(&s.opts[o], &picks) != to {
-                let def = s.opts[o].def;
-                if def.target == Target::FrameGeneration && picks[to].is_some_and(|i| def.choices[i].value != 0.0) {
-                    // The player's own word, before what OptiScaler's file says.
-                    larp_gpu::frame_generation_picked();
-                }
                 menu::change(s, o, picks[to]);
             }
         }

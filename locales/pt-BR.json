@@ -574,7 +574,7 @@
     "status.fg_needs_upscaler": "Precisa do upscaler da camada (DLSS ou FSR) ativado.",
     "status.fg_next_present": "{0}: será aplicado na próxima apresentação do jogo.",
     "status.fg_more_mvfg": "Até 4x: escolha MVFG em “{0}”.",
-    "status.fg_optiscaler": "Desligado: o OptiScaler está configurado para gerar quadros (OptiScaler.ini), e dois geradores ao mesmo tempo não funcionam bem. Para usar este mesmo assim, escolha “desativado” e depois um valor.",
+    "status.fg_optiscaler": "Desligado: o OptiScaler está configurado para gerar quadros (OptiScaler.ini), e dois geradores ao mesmo tempo não funcionam bem. O que você escolher aqui só terá efeito depois de desligar a geração de quadros no OptiScaler.ini e reiniciar o jogo.",
     "status.fg_screen": "Esta tela funciona a {0} Hz e não consegue mostrar {1} quadros por segundo (limite {2} com {3}).",
     "status.fg_screen_tearing": "Isso também pode frear o jogo; “{0}” evita isso.",
     "status.fsr_answers": "FSR responde.",

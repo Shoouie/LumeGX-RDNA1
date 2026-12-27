@@ -472,7 +472,7 @@
     "status.fg_needs_upscaler": "Wymaga włączonego skalera warstwy (DLSS lub FSR).",
     "status.fg_next_present": "{0}: aktywne od następnej prezentacji.",
     "status.fg_more_mvfg": "Do 4x: wybierz MVFG w opcji „{0}”.",
-    "status.fg_optiscaler": "Wyłączone: OptiScaler ma sam generować klatki (OptiScaler.ini), a dwa generatory naraz nie działają dobrze. Aby mimo to użyć tego, wybierz „wył.”, a potem wartość.",
+    "status.fg_optiscaler": "Wyłączone: OptiScaler ma sam generować klatki (OptiScaler.ini), a dwa generatory naraz nie działają dobrze. Wybór tutaj zadziała dopiero po wyłączeniu generowania klatek w OptiScaler.ini i ponownym uruchomieniu gry.",
     "status.fg_screen": "Ten ekran działa z częstotliwością {0} Hz i nie pokaże {1} klatek na sekundę (limit {2} z {3}).",
     "status.fg_screen_tearing": "Może to też spowalniać grę; zapobiega temu „{0}”.",
     "status.fsr_answers": "FSR aktywny.",

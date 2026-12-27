@@ -488,8 +488,8 @@ fn held_off(d: Disclosure, xess: Option<u32>) -> Disclosure {
         requested,
         effective: "off".to_owned(),
         reason: Some(
-            "OptiScaler generates frames by its own file (OptiScaler.ini), so LumeGX's stays off; a value picked in the F10 menu or \
-             LARP_FG_WITH_OPTISCALER=1 goes before it"
+            "OptiScaler generates frames by its own file (OptiScaler.ini), so LumeGX's stays off, whatever is picked; \
+             only LARP_FG_WITH_OPTISCALER=1 goes before it"
                 .to_owned(),
         ),
     }
@@ -550,6 +550,19 @@ fn rate_of(generator: Generator) -> Option<Rate> {
     Rate::unpacked(ASKED_RATE.load(Relaxed)).filter(|_| generator == Generator::Mvfg)
 }
 
+/// The moments of a frame's pictures at `rate`, of which `each` are there. The menu can change the rate from
+/// another thread between the present's reading of the count and this: a rate of another count waits for the
+/// next present, and this frame's pictures lie at even parts. (Its moments were more than the pictures once,
+/// and the game ended.)
+fn phases_for(rate: Option<Rate>, each: u32, steps: &mut Steps, step: Duration) -> Option<Phases> {
+    let phases = rate.filter(|rate| rate.most() == each).map(|rate| steps.next(rate, step));
+    if phases.is_none() {
+        // The title's own picture ends the frame: the next follow it.
+        steps.anew();
+    }
+    phases
+}
+
 /// For the settings menu: whether the generator that is chosen, or taken with none
 /// chosen, makes pictures at any rate.
 pub fn makes_any_rate() -> bool {
@@ -602,7 +615,8 @@ pub fn status() -> String {
             None => "Intel XeSS frame generation is on (chosen in the launcher), waiting for the upscaler's frames; these entries count in a run without it.".to_owned(),
         };
     }
-    if crate::optiscaler::holds() && (ASKED.load(Relaxed) != 0 || crate::xefg::left_out().is_some()) {
+    // (Also with ours at off: what generates is not to be looked for here.)
+    if crate::optiscaler::holds() {
         return larp_core::i18n::text("status.fg_optiscaler").to_owned();
     }
     // What was asked for against what generates, where they differ.
@@ -2779,10 +2793,7 @@ pub(crate) fn present(
     let reset = p.anew || inputs.reset || p.earlier.is_none() || p.step > PAUSE;
     let earlier = p.earlier.unwrap_or(view);
     // At a rate: the moments of this frame's pictures, none of them where it starts anew.
-    let phases = rate_of(generator).filter(|_| !reset).map(|rate| p.steps.next(rate, p.step));
-    if reset {
-        p.steps.anew();
-    }
+    let phases = phases_for(rate_of(generator).filter(|_| !reset), each, &mut p.steps, p.step);
     let makes = phases.map_or(each, |phases| phases.generated().len() as u32);
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted).or_else(|| made.clone().flatten());
     // Why the generation failed, if it did.
@@ -3636,6 +3647,42 @@ mod disclosure_tests {
         assert!(said(0, Some(3)).contains("requested XeSS 3x; effective off; reason: OptiScaler"));
         // Nothing asked for: nothing held off.
         assert!(said(0, None).ends_with("requested off; effective off; no fallback"));
+    }
+
+    #[test]
+    fn a_rate_changed_within_a_present_never_asks_for_more_pictures_than_there_are() {
+        let step = Duration::from_millis(60);
+        let rates = || (1..30).map(|n| f64::from(n) / 10.0).chain([30.0, 40.0, 60.0]).map(Rate::of);
+        for before in rates() {
+            // (A whole number has no rate: 2x has one picture.)
+            let each = before.map_or(1, Rate::most);
+            for after in rates() {
+                let mut steps = Steps::new();
+                for _ in 0..20 {
+                    let phases = phases_for(after, each, &mut steps, step);
+                    assert!(phases.is_none_or(|p| p.len() <= each), "{before:?} to {after:?}: {phases:?}");
+                }
+            }
+        }
+        // The player's: 1.1x to auto 60, at four pictures to a slow frame. The next present has them.
+        let (slow, fast) = (Rate::of(0.1).unwrap(), Rate::of(60.0));
+        let mut steps = Steps::new();
+        assert_eq!(phases_for(fast, slow.most(), &mut steps, step), None);
+        assert!(phases_for(fast, 4, &mut steps, step).is_some_and(|p| p.len() > slow.most()));
+    }
+
+    #[test]
+    fn a_pick_after_off_does_not_start_ours_beside_optiscaler() {
+        let before = ASKED.load(Relaxed);
+        crate::optiscaler::HELD_IN_TEST.set(true);
+        // As the menu steps, and as a saved choice comes at the start.
+        for value in [1.0, 0.0, 1.0, 60.0, 0.0] {
+            ask_rate(value);
+            assert_eq!((asked(), wanted().1), (0, 0), "{value}");
+            assert_eq!(status(), larp_core::i18n::text("status.fg_optiscaler"), "{value}");
+        }
+        crate::optiscaler::HELD_IN_TEST.set(false);
+        ASKED.store(before, Relaxed);
     }
 
     #[test]

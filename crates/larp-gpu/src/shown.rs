@@ -85,10 +85,10 @@ impl Ring {
 
 /// Whether the swap chain is still asked for its statistics.
 #[derive(Default)]
-struct Asks {
+pub(crate) struct Asks {
     slow: u32,
     silent: u32,
-    over: bool,
+    pub(crate) over: bool,
 }
 
 /// A call longer than this is slow; after so many the swap chain is not asked again.
@@ -99,7 +99,7 @@ const SILENT_MOST: u32 = 600;
 
 impl Asks {
     /// One call took `took` and said something or not; why it was the last one, if it was.
-    fn asked(&mut self, took: std::time::Duration, said: bool) -> Option<&'static str> {
+    pub(crate) fn asked(&mut self, took: std::time::Duration, said: bool) -> Option<&'static str> {
         self.slow += u32::from(took > SLOW);
         self.silent = if said { 0 } else { self.silent + 1 };
         let why = if self.slow >= SLOW_MOST {
@@ -180,12 +180,17 @@ pub(crate) struct Times {
     pub(crate) screen: Option<f64>,
 }
 
+/// The performance counter's ticks a microsecond.
+pub(crate) fn counter_ticks_a_us() -> f64 {
+    let mut ticks = 0i64;
+    // SAFETY: a local to write.
+    unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut ticks) };
+    ticks.max(1) as f64 / 1e6
+}
+
 impl Pictures {
     pub(crate) fn new() -> Pictures {
-        let mut ticks = 0i64;
-        // SAFETY: a local to write.
-        unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut ticks) };
-        Pictures { ring: Ring::new(), card: None, refused: false, asks: Asks::default(), counter: ticks.max(1) as f64 / 1e6 }
+        Pictures { ring: Ring::new(), card: None, refused: false, asks: Asks::default(), counter: counter_ticks_a_us() }
     }
 
     /// At the end of the open list that writes a frame's picture: the card's clock behind it. The

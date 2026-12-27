@@ -2145,8 +2145,8 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
 #[derive(Default)]
 struct PresentsAhead {
     /// Presents in the air by the submission they flew as, and when their
-    /// `Present` returned.
-    flying: std::collections::VecDeque<(u64, std::time::Instant)>,
+    /// `Present` returned, and when the title's wait before it began (`crate::frame::wait_began`).
+    flying: std::collections::VecDeque<(u64, std::time::Instant, Option<std::time::Instant>)>,
     presents: u64,
     /// Earlier presents in the air at a present: summed, the most.
     air: (u64, u64),
@@ -2172,18 +2172,21 @@ fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
     p.presents += 1;
     p.air = (p.air.0 + air, p.air.1.max(air));
     p.call = (p.call.0 + us, p.call.1.max(us));
-    p.flying.push_back((flown, std::time::Instant::now()));
+    p.flying.push_back((flown, std::time::Instant::now(), crate::frame::wait_began()));
 }
 
 /// Submissions up to `last` have landed: the presents among them.
 fn presents_landed(last: u64) {
     let mut p = presents_ahead();
     let Some(p) = p.as_mut() else { return };
-    while let Some(&(flown, since)) = p.flying.front() {
+    while let Some(&(flown, since, began)) = p.flying.front() {
         if flown > last {
             break;
         }
         p.flying.pop_front();
+        if let Some(began) = began {
+            crate::frame::card_done(began);
+        }
         let us = since.elapsed().as_micros() as u64;
         p.land = (p.land.0 + 1, p.land.1 + us, p.land.2.max(us));
     }
@@ -17757,6 +17760,7 @@ impl Host {
             }
             if !crate::xefg::presents() && !crate::fsrfg::proxy() {
                 p.meter.stutter.pictures.presented(&p.swap_chain);
+                crate::frame::presented(&p.swap_chain);
             }
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]

@@ -1221,6 +1221,9 @@ pub(crate) enum Wait {
     /// writes later work reads with no barrier of the title's between
     /// ([`after_dispatch`]).
     AfterDispatch,
+    /// After the dispatch that clears the exposure's histograms, before the one that adds into
+    /// them ([`after_dispatch`]).
+    HistogramCleared,
     /// Before a copy on the card (`crate::list` `copy_owned`, the texture
     /// and buffer copies of memory the GPU owns).
     CopyBefore,
@@ -1239,6 +1242,7 @@ impl Wait {
     /// - After the clamp: its compute writes before; the fetch after.
     /// - After a dispatch: its compute writes before; anything after (draws,
     ///   dispatches and indirect argument reads alike).
+    /// - After the histograms' clear: its compute writes before; compute reads and writes of them after.
     /// - Before a copy: shader accesses before (copies before it waited
     ///   behind them already); the copy after, named by its sync alone.
     /// - Between the two copies through a list buffer: the first copy's
@@ -1256,6 +1260,10 @@ impl Wait {
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
             },
             Wait::AfterDispatch => Global { sync: [SYNC_COMPUTE_SHADING, SYNC_ALL], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON] },
+            Wait::HistogramCleared => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+            },
             Wait::CopyBefore => Global { sync: [SYNC_ALL_SHADING, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_DEST, ACCESS_COMMON] },
@@ -1269,6 +1277,7 @@ impl Wait {
         match self {
             Wait::ClampAfter => "after a clamp",
             Wait::AfterDispatch => "after a dispatch whose writes later work reads",
+            Wait::HistogramCleared => "after the clear of the exposure's histograms",
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
@@ -1280,7 +1289,7 @@ impl Wait {
     fn site(self) -> usize {
         match self {
             Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
-            Wait::AfterDispatch => stats::SITE_AFTER_DISPATCH,
+            Wait::AfterDispatch | Wait::HistogramCleared => stats::SITE_AFTER_DISPATCH,
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
@@ -1296,10 +1305,23 @@ impl Wait {
 /// distant windows at night flickered or went missing.
 pub(crate) const WINDOW_CULLING: &str = "a1f6cdf8874960a9";
 
+/// `ClearHistogramDepthWeightedCS`: clears the two buffers of the exposure's
+/// histograms. The next dispatch of the same list
+/// (`ComputeSceneHistogramDepthWeightedCS`, `214cae4f6e1ef745`) adds into
+/// them, and the title puts no barrier between. D3D12 lets a card run the
+/// two side by side; sums added before the clear are lost and those of the
+/// frame before stay, and the exposure runs away (white pictures on Intel
+/// cards, found by the Mandy project).
+pub(crate) const HISTOGRAM_CLEAR: &str = "d511f57ab09c0a90";
+
 /// The wait of ours that follows each dispatch, direct or indirect, of
 /// compute program `hash`, if it needs one.
 pub(crate) fn after_dispatch(hash: &str) -> Option<Wait> {
-    (hash == WINDOW_CULLING).then_some(Wait::AfterDispatch)
+    match hash {
+        WINDOW_CULLING => Some(Wait::AfterDispatch),
+        HISTOGRAM_CLEAR => Some(Wait::HistogramCleared),
+        _ => None,
+    }
 }
 
 /// Records the wait `wait` of the layer's own into `list`: its global
@@ -3202,6 +3224,19 @@ mod tests {
         // Other programs: none.
         assert!(after_dispatch("577248728544d74b").is_none());
         assert!(after_dispatch("").is_none());
+    }
+
+    /// The clear of the exposure's histograms is followed by a wait of the compute work behind it
+    /// for what it stored, and for nothing else; D3D12 takes it.
+    #[test]
+    fn the_histograms_clear_is_followed_by_a_wait_of_compute_work_alone() {
+        assert!(after_dispatch(HISTOGRAM_CLEAR) == Some(Wait::HistogramCleared));
+        let b = Wait::HistogramCleared.global();
+        assert_eq!(b.sync, [SYNC_COMPUTE_SHADING; 2]);
+        assert_eq!(b.access, [ACCESS_UNORDERED_ACCESS; 2]);
+        assert!(b.global_takes() && b.known() && !b.orders_indirect());
+        // The program that adds into them needs none of ours behind it: the title's stands there.
+        assert!(after_dispatch("214cae4f6e1ef745").is_none());
     }
 
     /// Only an entry that discards a texture straight

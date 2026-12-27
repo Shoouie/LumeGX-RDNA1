@@ -120,6 +120,9 @@ pub(super) struct Ops {
     views: Vec<(u64, RtvRecord)>,
     /// Copies of what calls point to, when the list has no pages.
     blocks: Vec<Block>,
+    /// From the first call on, until they are recorded: what they name may be streamed geometry
+    /// (`crate::pieces::unsent`).
+    names_pieces: crate::pieces::unsent::Names,
 }
 
 impl Ops {
@@ -129,6 +132,7 @@ impl Ops {
 
     /// The call of `slot` with `a`, in the form of its shape.
     pub(super) fn push_call(&mut self, slot: usize, a: &[u64; 7]) {
+        self.names_pieces.begin();
         let s = slot as u8;
         let op = match shape(slot) {
             Shape::Bind => Op::Bind {
@@ -264,6 +268,7 @@ impl Ops {
         self.words.clear();
         self.views.clear();
         self.blocks.clear();
+        self.names_pieces.end();
     }
 
     /// Emptied, and room past `bytes` given back.

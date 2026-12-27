@@ -79,7 +79,11 @@
 //!   nothing of its ties a release to the lists that name the buffer:
 //!   a list it recorded before a release and sends after the rest reads
 //!   what the space holds by then, as the console's card reads memory the
-//!   title has freed.
+//!   title has freed; or an address with no memory behind it, if its chunk
+//!   is unmapped by then. With `LARP_GEOMETRY_HOLD=1` ([`unsent`]) the space
+//!   waits for such lists first: until every list that had begun to name
+//!   memory at the release was sent, and then for the submissions started by
+//!   that time.
 //! - **Several buffer objects over the same bytes.** The title makes more
 //!   than one buffer object over one range, or over a part of another's (a
 //!   geometry's vertex buffer and its meshlet descriptors' buffers; the
@@ -122,6 +126,8 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::shadow::Shadow;
+
+pub(crate) mod unsent;
 
 /// A large buffer's bytes, and a slot of the address range.
 pub(crate) const LARGE: u64 = 256 << 20;
@@ -334,6 +340,9 @@ struct State {
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
+    /// What waits for lists not sent yet first ([`unsent`]), by the number of the last list that
+    /// had begun at the release (so in order); then it rests.
+    held: VecDeque<(u64, Rest)>,
     /// Copies waiting for the next submission, and their bytes.
     copies: Vec<crate::host::CopyUp>,
     bytes: u64,
@@ -405,6 +414,11 @@ impl State {
     /// What waited for submissions that have now finished is free again.
     /// Returns detached buffers/spans so the caller drops them outside `STATE`.
     fn settle(&mut self) -> Vec<SettledDrop> {
+        if !self.held.is_empty() {
+            // (The lists first: those that are gone from there were sent, so started, before.)
+            let oldest = unsent::oldest();
+            self.sent_before(oldest, crate::host::submissions().0);
+        }
         let finished = crate::host::submissions().1;
         let mut dropped = Vec::new();
         while self.resting.front().is_some_and(|r| r.0 <= finished) {
@@ -440,6 +454,16 @@ impl State {
         }
         NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
         dropped
+    }
+
+    /// What waited for lists all numbered below `oldest`, the first not sent yet, rests from here
+    /// on, for the submissions `started` by now.
+    fn sent_before(&mut self, oldest: u64, started: u64) {
+        while self.held.front().is_some_and(|h| h.0 < oldest) {
+            let Some((_, rest)) = self.held.pop_front() else { break };
+            self.resting.push_back((started, rest));
+        }
+        unsent::first_held(self.held.front().map(|h| h.0));
     }
 
     /// The first run of `n` free slots.
@@ -583,10 +607,16 @@ impl State {
         if self.by_object.get(&p.object) == Some(&address) {
             self.by_object.remove(&p.object);
         }
-        let started = crate::host::submissions().0;
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
-        self.resting.push_back((started, rest));
+        if let Some(last) = unsent::waiting() {
+            self.held.push_back((last, rest));
+            unsent::first_held(self.held.front().map(|h| h.0));
+            unsent::many(self.held.len());
+            return;
+        }
+        // (Read after the look above: a list found sent is in a submission started by now.)
+        self.resting.push_back((crate::host::submissions().0, rest));
         NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
     }
 
@@ -1033,6 +1063,7 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     }
     if !HAS_COPIES.load(Ordering::Acquire)
         && NEXT_REST.load(Ordering::Acquire) > crate::host::submissions().1
+        && !unsent::some_ready()
     {
         return Vec::new();
     }
@@ -1653,7 +1684,7 @@ pub(crate) fn report(frames: f64) {
             s.pieces.values().map(|p| p.len).sum::<u64>(),
             s.buffers.values().filter(|b| b.free.is_some()).count(),
             s.buffers.values().filter(|b| b.free.is_none()).count(),
-            s.resting.len(),
+            s.resting.len() + s.held.len(),
             s.bytes,
         )
     });
@@ -1829,6 +1860,29 @@ mod chunk_tests {
             // A large buffer is whole chunks of whole tiles.
             assert!(LARGE.is_multiple_of(chunk_for(None, size)) && chunk_for(None, size).is_multiple_of(64 << 10));
         }
+    }
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::{Rest, State};
+
+    /// A space held for lists rests once the last of them was sent, for the submissions started by
+    /// then; one held for a later list stays.
+    #[test]
+    fn a_held_space_rests_from_when_its_lists_were_sent() {
+        let mut s = State::default();
+        for (last, unit) in [(4, 1), (4, 2), (9, 3)] {
+            s.held.push_back((last, Rest::Units(0, unit, 1, None)));
+        }
+        s.sent_before(3, 20);
+        s.sent_before(4, 21);
+        assert_eq!((s.held.len(), s.resting.len()), (3, 0), "the fourth list is not sent");
+        s.sent_before(6, 22);
+        assert_eq!(s.resting.iter().map(|r| r.0).collect::<Vec<_>>(), [22, 22]);
+        s.sent_before(u64::MAX, 25);
+        assert!(s.held.is_empty());
+        assert_eq!(s.resting.iter().map(|r| r.0).collect::<Vec<_>>(), [22, 22, 25]);
     }
 }
 

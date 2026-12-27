@@ -5509,6 +5509,8 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _census = crate::census::binding(self.pipeline);
+        // Before any address is looked up (`HostList::hold_copy` has the commands that bind nothing).
+        list.names_pieces.begin();
         match crate::list::timing().then(std::time::Instant::now) {
             Some(started) => {
                 let bound = self.bind_timed(list, p, compute);
@@ -11282,7 +11284,11 @@ fn order_after_dispatch(list: &HostList, p: &HostPipeline) {
         return;
     };
     crate::barriers::wait(list, wait);
-    once!("distant windows: a global barrier after their culling dispatch, before the draws that read it");
+    if wait == crate::barriers::Wait::HistogramCleared {
+        once!("exposure: a barrier after the clear of its histograms, before the dispatch that adds into them");
+    } else {
+        once!("distant windows: a global barrier after their culling dispatch, before the draws that read it");
+    }
 }
 
 /// The thread groups that hold `threads` threads in each dimension of a

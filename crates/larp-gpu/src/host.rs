@@ -3210,6 +3210,8 @@ pub(crate) struct HostList {
     /// texture the list names alive until it is reset, even if the title
     /// releases the resource first.
     named: Mutex<FastMap<usize, Named>>,
+    /// The list may name streamed geometry and was not sent yet (`crate::pieces::unsent`).
+    pub(crate) names_pieces: crate::pieces::unsent::Names,
     /// The layouts the list's title barriers leave their textures in, in
     /// recorded order: host copy, subresource range, host layout, and
     /// whether the barrier's sync before and after are NONE
@@ -8559,6 +8561,7 @@ impl Host {
                 scratch: Mutex::default(),
                 table_holds: Default::default(),
                 named: Mutex::default(),
+                names_pieces: Default::default(),
                 entries: Mutex::default(),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
@@ -12030,6 +12033,10 @@ impl Host {
         // The title's freed view slots whose lists have finished go back to its pool.
         crate::slotfree::send();
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        // Whatever is released from here on waits for this submission, and so for its lists.
+        for run in runs {
+            run.names_pieces.end();
+        }
         crate::timeline::links::record(|| crate::timeline::links::Row {
             event: "submit", host: this_submission, queue: queue as u32,
             data: [runs.len() as u64, u64::from(late), u64::from(own), 0], ..Default::default()
@@ -13261,6 +13268,7 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self._alive.used();
+        self.names_pieces.end();
         if !crate::perf_flags::opt_list_reuse() || self.dirty.load(Ordering::Relaxed) {
             self.clear();
         }
@@ -13415,6 +13423,7 @@ impl HostList {
     /// list's last submission finished.
     fn clear(&self) {
         self._alive.used();
+        self.names_pieces.end();
         if crate::tabledirect::on() {
             self.table_holds.release_all();
         }
@@ -15268,6 +15277,9 @@ impl HostList {
             lately.store(copy, Ordering::Relaxed);
             first
         };
+        if first && shadow.pieces_buffer() {
+            self.names_pieces.begin();
+        }
         #[cfg(feature = "diagnostics")]
         {
             use crate::descriptor::host::drawstat;

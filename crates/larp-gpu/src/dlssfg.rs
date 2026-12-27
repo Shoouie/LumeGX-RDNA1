@@ -468,13 +468,28 @@ fn disclosure_for(
 fn current_disclosure() -> Disclosure {
     let offers = Generator::ALL.map(offered_by);
     // (What was asked for, also where OptiScaler holds it off.)
-    let d = disclosure_for(
+    let mut d = disclosure_for(
         requested_generator(),
         ASKED.load(Relaxed),
         chosen(),
         &offers,
         launcher_choice(),
     );
+    if ASKED.load(Relaxed) != 0 && chosen() == Generator::Fsr
+        && let Some(rate @ Rate::Target(_)) = Rate::unpacked(ASKED_RATE.load(Relaxed))
+    {
+        if launcher_choice().is_none() {
+            let who = if requested_generator().is_some() { "FSR" } else { "default" };
+            d.requested = format!("{who} {rate}");
+        }
+        if offers[Generator::Fsr.index()].is_ok() {
+            if crate::fsrfg::any_moment() {
+                d.effective = format!("FSR {rate}");
+            } else {
+                d.reason.get_or_insert_with(|| "FSR Auto is unavailable in this run".to_owned());
+            }
+        }
+    }
     if crate::optiscaler::holds() { held_off(d, crate::xefg::left_out()) } else { d }
 }
 
@@ -535,9 +550,11 @@ pub fn ask(count: u32) -> u32 {
 /// A generator that makes whole numbers alone takes the next one up.
 pub fn ask_rate(value: f64) {
     let rate = Rate::of(value);
-    if ASKED_RATE.swap(Rate::packed(rate), Relaxed) != Rate::packed(rate)
-        && let Some(rate) = rate
-    {
+    let changed = ASKED_RATE.swap(Rate::packed(rate), Relaxed) != Rate::packed(rate);
+    if changed && held(&LAST_DISCLOSED).is_some() {
+        LAUNCHER_STALE.store(true, Relaxed);
+    }
+    if changed && let Some(rate) = rate {
         tracing::info!("frame generation: {rate} asked for, which MVFG makes, and FSR 3.1.6 where it is a frame rate; any other generator goes by whole numbers");
     }
     ask(match rate {
@@ -1000,6 +1017,9 @@ pub fn prepare(data: Option<&std::path::Path>) -> Vec<String> {
             .clone();
         let name = generator.name();
         lines.push(match found {
+            Ok(_) if generator == Generator::Fsr && crate::fsrfg::any_moment() => {
+                format!("frame generation by {name} available: 2x or Auto 30, 40, 60 (FSR 3.1.6)")
+            }
             Ok(most) => format!(
                 "frame generation by {name} available: at most {most} generated to each frame of the title ({}x){}",
                 most + 1,
@@ -1016,10 +1036,11 @@ pub fn prepare(data: Option<&std::path::Path>) -> Vec<String> {
     let name = generator.name();
     lines.push(format!(
         "frame generation {}; changed in the layer's menu, made at the first present it is on for",
-        match start {
-            0 => "off at the start".to_owned(),
-            n if n < asked => format!("by {name} at the start, {n} generated to each frame ({}x; asked {}x)", n + 1, asked + 1),
-            n => format!("by {name} at the start, {n} generated to each frame ({}x)", n + 1),
+        match (start, rate_of(generator)) {
+            (0, _) => "off at the start".to_owned(),
+            (_, Some(rate)) => format!("by {name} at the start, {rate}"),
+            (n, _) if n < asked => format!("by {name} at the start, {n} generated to each frame ({}x; asked {}x)", n + 1, asked + 1),
+            (n, _) => format!("by {name} at the start, {n} generated to each frame ({}x)", n + 1),
         },
     ));
     if !crate::xefg::on() {
@@ -2635,6 +2656,10 @@ fn switch(
             if PARKED.swap(false, Relaxed) {
                 forget_inputs();
             }
+            // Cancel an Auto context still being made when we return to an already resident 2x context or MVFG.
+            if running() == Some(Generator::Fsr) && current > FSR_MOST && (generator != Generator::Fsr || wanted <= FSR_MOST) {
+                ASIDE.leave();
+            }
             p.catch_up(host);
             p.anew = true;
             p.earlier = None;
@@ -2653,6 +2678,9 @@ fn switch(
                 let _ = std::thread::Builder::new().name("larp-frame-pacer".into()).spawn(pacer);
             });
         }
+    }
+    if generator == Generator::Fsr && wanted == FSR_MOST && current > FSR_MOST {
+        disclose_change("FSR switched to 2x");
     }
     GENERATED_EACH.store(wanted, Relaxed);
     RUNNING.store(generator.index() as u32 + 1, Relaxed);
@@ -2825,7 +2853,9 @@ pub(crate) fn present(
         return aside(p, failed);
     };
     // (After a pause too: the frame before it is no frame to generate from.)
-    let reset = p.anew || inputs.reset || p.earlier.is_none() || p.step > PAUSE;
+    // A replacement Auto context has no previous picture, even when the game did not signal a cut.
+    let reset = p.anew || inputs.reset || p.earlier.is_none() || p.step > PAUSE
+        || (wanted.any_moment && p.feature.as_ref().is_none_or(|f| f.made_for != wanted));
     let earlier = p.earlier.unwrap_or(view);
     // At a rate: the moments of this frame's pictures, none of them where it starts anew.
     let phases = phases_for(rate_of(generator).filter(|_| !reset), each, &mut p.steps, p.step);
@@ -2842,6 +2872,10 @@ pub(crate) fn present(
     let mut mvfg_retired = Vec::new();
     if generator == Generator::Helix {
         crate::helixfg::watch(swap_chain, host.graphics_queue().as_raw(), &host.device, false);
+    }
+    if generator != Generator::Fsr && let Some(mask) = p.car.take() {
+        // The last FSR list may still be reading the mask.
+        p.makes.retire(Box::new(mask));
     }
     let mut car = p.car.take();
     let mut car_old = None;

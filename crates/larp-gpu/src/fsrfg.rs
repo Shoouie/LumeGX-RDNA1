@@ -1055,7 +1055,11 @@ impl Context {
         let phases = if f.phases.is_empty() { &[0.5][..] } else { f.phases };
         let several = !reset && phases.len() > 1;
         if several {
-            moments.keep(list)?;
+            // A reset needs no history copy and would clear the failure counter every other frame.
+            if let Err(why) = moments.keep(list) {
+                ANY_MOMENT.store(false, Relaxed);
+                return Err(format!("{why}; falling back to FSR 2x"));
+            }
         }
         for (n, (output, &phase)) in f.outputs.iter().zip(phases).enumerate() {
             if several && n > 0 {

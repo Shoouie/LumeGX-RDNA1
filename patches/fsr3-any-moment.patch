@@ -65,7 +65,7 @@ index dbdb191..8084ad6 100644
 +            const FfxFloat32x3 a = bCurrent ? LoadCurrentBackbuffer(iHere).rgb : LoadPreviousBackbuffer(iHere).rgb;
 +            const FfxFloat32x3 b = bCurrent ? LoadCurrentBackbuffer(iThere).rgb : LoadPreviousBackbuffer(iThere).rgb;
 +            // (More than that is a thing, not a shade.)
-+            const FfxFloat32 fMore = log2((dot(a, LarpLuma) + 0.01f) / (dot(b, LarpLuma) + 0.01f));
++            const FfxFloat32 fMore = log2((max(0.0f, dot(a, LarpLuma)) + 0.01f) / (max(0.0f, dot(b, LarpLuma)) + 0.01f));
 +            const FfxFloat32 fCounts = ffxSaturate(2.0f - abs(fMore) / 0.7f);
 +            fSum += fMore * fCounts;
 +            fCount += fCounts;

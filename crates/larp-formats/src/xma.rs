@@ -631,6 +631,10 @@ impl Rotations {
     /// fused multiply-add, so the bits are the same; what does not fill four
     /// lanes (the first two stages) goes through [`butterfly_block`].
     ///
+    /// Follows clancy-larp (ka1qux and contributors, GPL-3.0-or-later,
+    /// commit e21fbfc9, `clancy-formats/src/xma.rs`): the approach is theirs
+    /// and the loop over the lanes matches theirs nearly line for line.
+    ///
     /// # Safety
     /// The processor must have AVX2.
     #[cfg(target_arch = "x86_64")]

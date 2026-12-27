@@ -726,7 +726,8 @@ struct Xma {
     slots: Vec<Slot>,
     /// A bit per context, set while a voice is installed in its slot, drained
     /// or not: the title refills a voice's input without enabling it again.
-    /// Written under the slot's voice lock.
+    /// Written under the slot's voice lock. (Visiting only these is the idea
+    /// of Revive and vodka.)
     enabled: Vec<AtomicU64>,
     /// A pass visits only the contexts of `enabled` (`LARP_XMA_ACTIVE`, on);
     /// else every slot.

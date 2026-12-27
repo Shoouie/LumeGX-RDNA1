@@ -40,6 +40,7 @@ use std::time::{Duration, Instant};
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
+mod deflate;
 mod destinations;
 mod stats;
 mod store;
@@ -1663,7 +1664,15 @@ fn inflate_again(request: &Request, source: &[u8], out: &mut [u8]) -> Result<usi
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: inflate");
-    stats::timed(Phase::Inflate, || inflate_into(source, out))
+    stats::timed(Phase::Inflate, || {
+        stats::inflating(|| {
+            // What it refuses goes the usual way from the start: that says what is an error.
+            match deflate::on().then(|| deflate::whole(source, out)).flatten() {
+                Some(n) => Ok(n),
+                None => inflate_into(source, out),
+            }
+        })
+    })
 }
 
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {

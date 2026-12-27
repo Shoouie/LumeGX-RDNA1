@@ -125,6 +125,11 @@ to 26 MB of graphics memory.
   one (so a window behind the camera since the start lights the room), else the mean of the place's others and of the probes; one that is open takes the sky outside, and what lies beyond the window
   inside. A probe takes 0.9 of what is kept, so its own light coming round cannot grow. Between day and night outside, the
   two ways are blended by the cube's sky level, as the reflections' fill is.
+- **A room has one settled level** (`LARP_SIMPLE_ROOM`, on; `0` leaves it out): a probe in a room takes it, and of its own
+  difference from it only a third (as a power). The level is where the light about all probes in rooms settles, each held
+  within a factor of two, kept for eight ways the camera faces, so a window or a lamp in view hardly moves it. It stands in
+  for the mean of the places above. Known: the ways are let go by distance only, so a dark room entered from a bright one
+  can be too bright for its first metres.
 - **A lamp switched off (or on)**: where most of the surfaces in view change clearly from one frame to the next (by a fifth
   on the mean, of which each counts for 30 % at most), and stay so for four ticks of 1/30 s, what is kept off screen from
   before is no longer read. A light on a part of the view (a car's headlights, a sign on a wall) is no switch, and of

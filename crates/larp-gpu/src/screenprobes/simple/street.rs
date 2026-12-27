@@ -15,6 +15,7 @@ mod rooms;
 mod signs;
 mod skips;
 mod steady;
+mod looks;
 
 const W: u32 = 1920;
 const H: u32 = 1072;
@@ -370,7 +371,7 @@ impl Bench {
     }
     fn on(card: Card, way: Way, day: f32, scene: Scene) -> Bench {
         let text = match way {
-            Way::Simple => tried(super::mended().to_owned() + super::glare::define(true) + &super::text(true, false, false)),
+            Way::Simple => tried(super::mended().to_owned() + super::glare::define(true) + &super::room::define(super::room::own()) + &super::text(true, false, false)),
             Way::Glowing => super::mended().to_owned() + &super::text(false, false, false),
             Way::Steady => super::mended().to_owned() + &super::text(true, true, true),
             Way::Trace => source_with(true, false, &["OCC_OWN", "OCC_START", "OCC_THIN", "OCC_NO_BODIES"]),

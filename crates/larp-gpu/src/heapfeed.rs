@@ -647,6 +647,14 @@ pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static Arc<Shadow>> {
     FED.get()
 }
 
+/// The fed heap over title memory `[start, end)` with copy `shadow`, for a test: nothing is fed.
+#[cfg(test)]
+pub(crate) fn fed_for_test(shadow: Arc<Shadow>, start: u64, end: u64) {
+    let _ = FED.set(shadow);
+    RANGE[0].store(start, Ordering::Release);
+    RANGE[1].store(end, Ordering::Release);
+}
+
 /// The card buffer, with the title range it is of (start, bytes), once it
 /// is made.
 pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {

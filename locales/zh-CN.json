@@ -472,7 +472,7 @@
     "status.fg_needs_upscaler": "需要开启兼容层超分（DLSS 或 FSR）。",
     "status.fg_next_present": "{0}：将在游戏下一帧生效。",
     "status.fg_more_mvfg": "最高 4x：在“{0}”中选择 MVFG。",
-    "status.fg_optiscaler": "已关闭：OptiScaler 已设为自行生成帧（OptiScaler.ini），两者同时运行会冲突。若仍要使用此项，请先选“关”，再选一个值。",
+    "status.fg_optiscaler": "已关闭：OptiScaler 已设为自行生成帧（OptiScaler.ini），两者同时运行会冲突。在 OptiScaler.ini 中关闭帧生成并重启游戏之前，此处的选择不起作用。",
     "status.fg_screen": "此屏幕的刷新率为 {0} Hz，无法每秒显示 {1} 帧（上限 {2}，{3}）。",
     "status.fg_screen_tearing": "这也可能拖慢游戏；开启“{0}”可避免。",
     "status.fsr_answers": "FSR 运行中。",

@@ -13,7 +13,7 @@ pub fn unset_or_set(name: &str) -> String {
 const RAYS: &str = "ray tracing in use";
 
 /// The switches of the graphics layer. Asked once the graphics device is known.
-pub fn states() -> [State; 4] {
+pub fn states() -> [State; 5] {
     let rays = larp_shader::emit::host_ray_queries();
     let light = |name, on: fn() -> bool| (name, if rays { Err(RAYS.to_owned()) } else if on() { Ok(()) } else { Err(unset_or_set(name)) });
     [
@@ -21,6 +21,7 @@ pub fn states() -> [State; 4] {
         light("LARP_LIGHT_MEANS", crate::ambient::mean_by_cells),
         light("LARP_LIGHT_EXITS", crate::screenprobes::lean::exits_asked),
         light("LARP_LIGHT_STORE", crate::screenprobes::lean::small_store),
+        light("LARP_LAMP_REST", crate::screenprobes::lean::lamps_rest),
     ]
 }
 

@@ -221,7 +221,7 @@ fn mouse_and_keyboard(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) 
     if !mnk::enabled() {
         return None;
     }
-    super::gameinput::rawmouse::came(message, (!mnk::mouse_captured()).then_some(super::gameinput::mouse::Free::LetGo));
+    super::gameinput::rawmouse::came(hwnd, message, (!mnk::mouse_captured()).then_some(super::gameinput::mouse::Free::LetGo));
     match message {
         wm::WM_INPUT if mnk::mouse_captured() => {
             mnk::on_motion(hwnd, message, lparam);

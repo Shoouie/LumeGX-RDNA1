@@ -11,16 +11,14 @@
 //! game gives that; the layer's then stays as it is.
 //!
 //! The file tells of a wish: OptiScaler's menu can change it in play, which is not seen here.
-//! The player goes before it, by `LARP_FG_WITH_OPTISCALER=1` or a value picked in the `F10` menu
-//! ([`player_chose`]).
+//! Only `LARP_FG_WITH_OPTISCALER=1` goes before it; a value picked in the `F10` menu or the launcher does not.
 //!
-//! That a generator of OptiScaler's own holds the layer's off, what lifts that, and the rule by its
+//! That a generator of OptiScaler's own holds the layer's off, and the rule by its
 //! two entries are from Mandy (4fe1419e7, GPL-3.0-or-later); the tool known by its version resource and
 //! the reading of its file are from larpcity/larp (`fgtools.rs`, GPL-3.0-or-later). The code is ours.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 const INI: &str = "OptiScaler.ini";
 
@@ -159,14 +157,13 @@ fn judged(route: &Route, both: bool) -> (bool, Option<String>) {
             true,
             Some(format!(
                 "LumeGX's own stays off in this run, as OptiScaler.ini says that OptiScaler generates frames (FGInput={input}, FGOutput={output}), and two at once do \
-                 not go together; to use LumeGX's, set Enabled=false under [FrameGen] there, or pick a value in the F10 menu, or set LARP_FG_WITH_OPTISCALER=1"
+                 not go together; to use LumeGX's, set Enabled=false under [FrameGen] there, or set LARP_FG_WITH_OPTISCALER=1"
             )),
         ),
     }
 }
 
-/// OptiScaler's file holds the layer's frame generation off, as found once at the start; what the
-/// player does since is not in it ([`holds`]). Said in the log.
+/// OptiScaler's file holds the layer's frame generation off, as found once at the start. Said in the log.
 pub(crate) fn at_start() -> bool {
     static HOLDS: OnceLock<bool> = OnceLock::new();
     *HOLDS.get_or_init(|| {
@@ -187,20 +184,20 @@ pub(crate) fn at_start() -> bool {
     })
 }
 
-/// The player picked frame generation in the menu.
-static LIFTED: AtomicBool = AtomicBool::new(false);
-
-/// Whether the layer's frame generation stays off for OptiScaler's now.
+/// Whether the layer's frame generation stays off for OptiScaler's: to the end of the run, whatever
+/// the menu or a saved choice asks for. (A pick in the menu lifted it once, and both then generated.)
 pub(crate) fn holds() -> bool {
-    !LIFTED.load(Relaxed) && at_start()
+    #[cfg(test)]
+    if HELD_IN_TEST.get() {
+        return true;
+    }
+    at_start()
 }
 
-/// The player picked a value of frame generation in the menu, off not counted: it goes before
-/// OptiScaler's file to the end of the run. (Intel's, which is made at the start alone, stays out.)
-pub fn player_chose() {
-    if holds() && !LIFTED.swap(true, Relaxed) {
-        tracing::warn!("frame generation: picked in the menu, so LumeGX's own runs beside OptiScaler's to the end of this run");
-    }
+#[cfg(test)]
+thread_local! {
+    /// OptiScaler generates, for the test on this thread.
+    pub(crate) static HELD_IN_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -272,15 +269,14 @@ mod tests {
     #[test]
     fn its_own_holds_ours_unless_the_player_wants_both() {
         let (off, says) = judged(&own("upscaler", "xefg"), false);
-        assert!(off && says.is_some_and(|s| s.contains("FGOutput=xefg") && s.contains("F10") && s.contains("LARP_FG_WITH_OPTISCALER=1")));
+        assert!(off && says.is_some_and(|s| s.contains("FGOutput=xefg") && !s.contains("F10") && s.contains("LARP_FG_WITH_OPTISCALER=1")));
         assert!(!judged(&own("upscaler", "xefg"), true).0);
         for both in [false, true] {
             assert_eq!(judged(&Route::Off, both), (false, None));
             assert!(!judged(&Route::ForDlss("dlssg".to_owned()), both).0);
         }
-        // None is loaded in a test: nothing is held, and a pick in the menu changes nothing.
-        player_chose();
-        assert!(!holds() && !LIFTED.load(Relaxed));
+        // None is loaded in a test: nothing is held.
+        assert!(!holds());
     }
 
     /// `LARP_TEST_OPTISCALER`: the path of a real one, with its file beside it as it comes.

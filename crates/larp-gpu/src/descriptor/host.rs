@@ -1212,6 +1212,14 @@ impl Drop for HostHeap {
 }
 
 impl HostHeap {
+    /// The heap view as if made over title memory `[start, end)`, for a test: its places alone.
+    #[cfg(test)]
+    pub(crate) fn heap_view_for_test(&self, start: u64, end: u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.heap_view.0[0].store(start, SeqCst);
+        self.heap_view.0[1].store(end, SeqCst);
+    }
+
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {
@@ -1462,6 +1470,12 @@ impl HostHeap {
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+    }
+
+    /// The host resource title slot `index` keeps.
+    #[cfg(test)]
+    pub(crate) fn shown(&self, index: u32) -> Option<ID3D12Resource> {
+        self.kept[index as usize].lock().unwrap().as_deref().cloned()
     }
 
     /// Runs `f`, a write of a slot's record, under the lock every making
@@ -1892,7 +1906,7 @@ impl HostHeap {
             // A running submission may still read the old resource through
             // this slot.
             if let Some(old) = old {
-                crate::freedtex::slot_let_go(index, &old);
+                crate::freedtex::slot_let_go(index, &old, old.last_slot.as_deref());
                 crate::host::retire(old);
             }
         }
@@ -1919,7 +1933,7 @@ impl HostHeap {
             drop(kept);
             // As in `keep`.
             if let Some(old) = old {
-                crate::freedtex::slot_let_go(index, &old);
+                crate::freedtex::slot_let_go(index, &old, old.last_slot.as_deref());
                 crate::host::retire(old);
             }
         }
@@ -2276,6 +2290,14 @@ impl HostHeap {
                             #[cfg(feature = "diagnostics")]
                             super::RECORDS[super::REMADE_KEPT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
+                        return Some(view);
+                    }
+                    crate::texevents::Hold::Make(Some(m), _) if m.same_view() && prev_made != 0 => {
+                        self.made[index as usize].store(key, std::sync::atomic::Ordering::Relaxed);
+                        crate::texevents::slot_made(m);
+                        crate::stutter::add(crate::stutter::Work::Same, 0);
+                        #[cfg(test)]
+                        crate::texevents::slotmap::LEFT.with(|n| n.set(n.get() + 1));
                         return Some(view);
                     }
                     crate::texevents::Hold::Make(m, found) => (making, judged) = (m, Some(found)),
@@ -2859,12 +2881,14 @@ pub(crate) struct Shown {
     _hold: Option<std::sync::Arc<crate::uppack::Hold>>,
     /// Which part of the resource it is (`crate::shadow` `part_number`; 0: all of it).
     part: u64,
+    /// A registry texture's note of the last slot that held it (`crate::freedtex`), with the short books.
+    last_slot: Option<std::sync::Arc<crate::freedtex::LastSlot>>,
 }
 
 impl Shown {
     /// `part` of `resource`, whose place `hold` keeps if it can be given to another.
     pub(crate) fn part(resource: ID3D12Resource, part: u64, hold: Option<std::sync::Arc<crate::uppack::Hold>>) -> Self {
-        Shown { resource, _hold: hold, part }
+        Shown { resource, _hold: hold, part, last_slot: None }
     }
 
     /// What tells it from every other that lives.
@@ -2885,7 +2909,7 @@ impl Shown {
 
 impl From<ID3D12Resource> for Shown {
     fn from(resource: ID3D12Resource) -> Self {
-        Shown { resource, _hold: None, part: 0 }
+        Shown { resource, _hold: None, part: 0, last_slot: None }
     }
 }
 
@@ -4098,7 +4122,9 @@ fn make_event_found(
     crate::entrysteps::ev(crate::entrysteps::EV_D3D_SRV);
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     crate::shows::wrote(at, Some(texture), "as a view of a placed texture");
-    Some((Some(texture.clone().into()), hosted))
+    let mut shown = Shown::from(texture.clone());
+    shown.last_slot = hosted.last_slot();
+    Some((Some(shown), hosted))
 }
 
 /// A shader view of a texture the title placed in memory itself, as a view

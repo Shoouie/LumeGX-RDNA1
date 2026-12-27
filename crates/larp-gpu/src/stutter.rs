@@ -78,16 +78,19 @@ pub(crate) enum Work {
     Unheld,
     /// Of [`Work::Events`], released textures' slots made null and the textures let go.
     Released,
+    /// Of [`Work::Slots`] and [`Work::Showing`], those that held what they were to show and were left
+    /// (`LARP_SLOT_BOOKS`): the times only.
+    Same,
 }
 
 /// What a phase must have lost to count under [`Work::Held`]: below it are the short waits of
 /// every frame.
 pub(crate) const HELD_AT_LEAST_US: u64 = 2_000;
 
-const WORKS: usize = 19;
+const WORKS: usize = 20;
 const NAMES: [&str; WORKS] = [
     "pipelines", "lists", "card", "submissions", "copies", "textures", "pacing", "making", "recording", "showing", "behind",
-    "events", "detiling", "phases", "held", "drain", "slots", "unheld", "released",
+    "events", "detiling", "phases", "held", "drain", "slots", "unheld", "released", "same",
 ];
 
 /// Microseconds, then times, by [`Work`], since the run began.

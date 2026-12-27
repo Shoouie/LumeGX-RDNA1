@@ -437,7 +437,7 @@ struct DeferredMesh {
     /// With `LARP_MESH_ZONES=1` and the card's times on: the names of its compute pass's and its
     /// draw's pipelines, each a zone of the card's time of its own in the batch ([`mesh_zone`]).
     zones: Option<(&'static str, &'static str)>,
-    /// With `LARP_LOST_LOOK=1`: the same two names, for the card's marks ([`crate::cardmarks::Marks::within`]).
+    /// With `LARP_LOST_LOOK=1` or [`batch_names`]: the same two names, for the card's marks ([`crate::cardmarks::Marks::within`]).
     looked: Option<(&'static str, &'static str)>,
 }
 
@@ -454,7 +454,7 @@ fn mesh_zones() -> bool {
 fn mesh_zone(list: &HostList, it: &DeferredMesh, draw: bool) {
     mesh_zone_marked(list, it, draw);
     // (Behind the mark, where the zones make one.)
-    if let Some((compute, drawn)) = it.looked {
+    if let Some((compute, drawn)) = it.looked.filter(|_| !batch_names()) {
         crate::cardzones::within(list, if draw { drawn } else { compute });
     }
 }
@@ -601,6 +601,49 @@ fn skip_binds() -> bool {
 fn defer_pipeline() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var("LARP_MESH_DEFER_PIPELINE").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// What holds where `LARP_MESH_BATCH_NAMES` is not set.
+const BATCH_NAMES_DEFAULT: bool = true;
+
+/// Whether a batch of mesh records names all its programs in its own marks, at once, and an
+/// execution gathered for it takes no mark of its own (`LARP_MESH_BATCH_NAMES`, on; `0` turns it off).
+/// Nothing runs where an execution is gathered: the card is past those marks before the batch
+/// begins, so a report had its programs as finished while they hung.
+fn batch_names() -> bool {
+    #[cfg(test)]
+    if let Some(on) = BATCH_NAMES_FOR_TEST.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on_or("LARP_MESH_BATCH_NAMES", BATCH_NAMES_DEFAULT);
+        if on {
+            tracing::info!("card marks: a batch of mesh records names its programs at once (LARP_MESH_BATCH_NAMES=0 turns it off)");
+        }
+        on
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_mesh_batch_names_its_programs_by_default() {
+    assert!(BATCH_NAMES_DEFAULT, "on, as the table of the switches says");
+}
+
+#[cfg(test)]
+thread_local! {
+    static BATCH_NAMES_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// With [`batch_names`], behind the mark of a batch's compute passes (`draw` false) or draws: the
+/// programs of those of `items` that run (`args`: what the clamp left for each, if anything).
+fn name_batch<T>(list: &HostList, items: &[DeferredMesh], args: &[Option<T>], draw: bool) {
+    if !batch_names() {
+        return;
+    }
+    let run = items.iter().zip(args).filter(|(it, a)| a.is_some() && (!draw || it.draw.is_some()));
+    crate::cardzones::within_all(list, run.filter_map(|(it, _)| it.looked.map(|(compute, drawn)| if draw { drawn } else { compute })));
 }
 
 thread_local! {
@@ -2300,7 +2343,7 @@ impl SlotTable {
 
     /// Its list and those on its shelf emptied ([`Built::reuse`]), its published list let go.
     fn reuse_lists(&mut self) {
-        self.direct = direct::OnSlot::default();
+        self.direct.reuse();
         self.built.reuse();
         self.shelf.iter_mut().for_each(|b| b.reuse());
     }
@@ -4817,12 +4860,12 @@ impl State {
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
             // (Its list is published at its first bind that reads it, `crate::tabledirect`.)
             if crate::tabledirect::on() {
-                at.direct.published = None;
+                at.direct.refilled();
             }
         } else if at.table != handle || at.described == Described::None {
             (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
             if crate::tabledirect::on() {
-                at.direct.published = None;
+                at.direct.refilled();
             }
         }
         set(self.roots(compute), slot, Root::Table(handle));
@@ -5147,7 +5190,7 @@ impl State {
 
     /// The user-data value of a root argument, as translated shaders read
     /// it: a table's byte offset in its heap, a constant's value.
-    fn user_value(&self, compute: bool, slot: u8, root: RootType, dword: u32) -> u32 {
+    pub(crate) fn user_value(&self, compute: bool, slot: u8, root: RootType, dword: u32) -> u32 {
         match (self.roots_ref(compute).get(usize::from(slot)), root) {
             (Some(Root::Table(handle)), RootType::Table) => match self.heap_of(*handle) {
                 Some(heap) => (handle - heap.start) as u32,
@@ -5509,6 +5552,8 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _census = crate::census::binding(self.pipeline);
+        // Before any address is looked up (`HostList::hold_copy` has the commands that bind nothing).
+        list.names_pieces.begin();
         match crate::list::timing().then(std::time::Instant::now) {
             Some(started) => {
                 let bound = self.bind_timed(list, p, compute);
@@ -5537,7 +5582,9 @@ impl State {
             self.host_heaps = [0; 2];
             self.host_roots = [0; 2];
         }
-        if compute || crate::cardzones::draws_by_pipeline() {
+        if GATHERING.get() && batch_names() {
+            // (Nothing of it runs here: the batch's marks name it.)
+        } else if compute || p.apart || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
         } else {
             // (For a lost card alone the first pipeline says more than the targets' size, and is a name kept.)
@@ -7996,7 +8043,7 @@ impl State {
             note: crate::host::dred_on().then(|| p.name.clone()),
             zones: (mesh_zones() && crate::cardzones::on())
                 .then(|| (crate::cardzones::pipeline_name(&r.cs), crate::cardzones::pipeline_name(p))),
-            looked: (crate::lostlook::on() && crate::cardmarks::on())
+            looked: ((crate::lostlook::on() || batch_names()) && crate::cardmarks::on())
                 .then(|| (crate::cardzones::pipeline_name(&r.cs), crate::cardzones::pipeline_name(p))),
         };
         crate::meshsteps::lap(crate::meshsteps::Step::D_COM);
@@ -8130,6 +8177,7 @@ impl State {
         let plain = (crate::meshrecords::plain_signature(false), crate::meshrecords::plain_signature(true));
         let skip_binds = skip_binds();
         crate::cardzones::own(list, "layer: mesh records batch, compute");
+        name_batch(list, &items, &args, false);
         // SAFETY: an open list; the pipelines and root signatures are held by the items (and
         // the list keeps them), the arguments' places are the list's scratch; each item's root
         // arguments were sent under its own root signature, set again here.
@@ -8206,6 +8254,7 @@ impl State {
         crate::meshrecords::after_compute(list, buffer, None);
         lap(Step::F_AFTER);
         crate::cardzones::own(list, "layer: mesh records batch, draws");
+        name_batch(list, &items, &args, true);
         // SAFETY: as above.
         unsafe {
             l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
@@ -10979,9 +11028,15 @@ impl State {
             // records into a place of a scratch buffer.
             // (Bounded all the same: the draws of a short list, and with
             // `LARP_INDIRECT_CLAMP=1` every such record.)
-            let alone = matches!(kind, DRAW | INDEXED)
+            let alone = (matches!(kind, DRAW | INDEXED) || kind == DISPATCH && parts.is_none())
                 .then(|| crate::indirect::alone(p.stages.iter().map(|stage| stage.shader.hash.as_str())))
                 .flatten();
+            // Their records as they are, for the report of a lost card.
+            if alone.is_some()
+                && let Some(which) = crate::indirect::looked(p.stages.iter().map(|stage| stage.shader.hash.as_str()))
+            {
+                crate::indirect::keep_record(list, which, (&args.buffer, offset), if kind == DISPATCH { 3 } else { 4 });
+            }
             let all = (alone.is_some() || parts.is_none() && kind != MESH && crate::indirect::clamp_all())
                 .then(|| {
                     let count = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
@@ -11282,7 +11337,11 @@ fn order_after_dispatch(list: &HostList, p: &HostPipeline) {
         return;
     };
     crate::barriers::wait(list, wait);
-    once!("distant windows: a global barrier after their culling dispatch, before the draws that read it");
+    if wait == crate::barriers::Wait::HistogramCleared {
+        once!("exposure: a barrier after the clear of its histograms, before the dispatch that adds into them");
+    } else {
+        once!("distant windows: a global barrier after their culling dispatch, before the draws that read it");
+    }
 }
 
 /// The thread groups that hold `threads` threads in each dimension of a
@@ -11476,10 +11535,13 @@ fn entry_kind(entry: u32) -> ResourceType {
 
 pub(crate) mod published;
 mod direct;
+mod flat;
 mod shade;
 pub(crate) use shade::OwnView;
 #[cfg(test)]
 mod again_tests;
+#[cfg(test)]
+mod flatbench;
 #[cfg(test)]
 mod once_tests;
 

@@ -2066,6 +2066,14 @@ impl Shadow {
         shadow
     }
 
+    /// As [`Self::for_test`], the fed heap's.
+    #[cfg(test)]
+    pub(crate) fn fed_for_test(buffer: &ID3D12Resource, start: u64, len: u64) -> Shadow {
+        let mut shadow = Shadow::for_test(buffer, start, len, true, false);
+        shadow.fed = true;
+        shadow
+    }
+
     /// As [`Self::for_test`], a copy the card owns, with its place on the card.
     #[cfg(test)]
     pub(crate) fn placed_for_test(buffer: &ID3D12Resource, start: u64, len: u64) -> Shadow {

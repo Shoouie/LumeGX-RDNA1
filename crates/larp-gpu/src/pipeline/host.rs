@@ -840,6 +840,24 @@ pub(crate) struct TablePlan {
 }
 
 impl Plan {
+    /// The plan of a program that reads entries `named` of the table at root parameter 0 through lists.
+    #[cfg(test)]
+    pub(crate) fn of_table(named: &[(u32, larp_shader::ResourceType)]) -> Plan {
+        let used = named.iter().map(|&(k, kind)| larp_shader::UsedResource {
+            kind,
+            root: larp_shader::RootType::Table,
+            table_offset_dwords: 8 * k,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot: 0,
+        });
+        let shader = own_pixel(&[]);
+        let empty = shader.translated.get().and_then(Option::as_ref).expect("translated");
+        Plan::of(&Translated { code: super::kept::Code::fixed(Vec::new()), host: empty.host.clone(), used: used.collect(), ..*empty })
+    }
+
     fn of(t: &Translated) -> Plan {
         use larp_shader::RootType;
         use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
@@ -1041,6 +1059,8 @@ pub(crate) struct HostPipeline {
     pub(crate) quad_stage: bool,
     /// Shades a mirror's picture (`crate::screenprobes::mirrorroom`).
     pub(crate) mirror: bool,
+    /// Its draws have a mark of their own for a lost card (`crate::indirect::skin_list_bound`).
+    pub(crate) apart: bool,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
@@ -1181,6 +1201,7 @@ impl HostPipeline {
             dynamic_bias: false,
             quad_stage: false,
             mirror: false,
+            apart: false,
             card_name: std::sync::OnceLock::new(),
             records: None,
         }
@@ -1702,6 +1723,7 @@ impl HostPipeline {
                 dynamic_bias: false,
                 quad_stage: false,
                 mirror: false,
+                apart: false,
                 card_name: std::sync::OnceLock::new(),
                 records: None,
             });
@@ -1787,6 +1809,7 @@ impl HostPipeline {
                 dynamic_bias: g.dynamic_bias,
                 quad_stage: quad_stage.is_some(),
                 mirror: false,
+                apart: false,
                 card_name: std::sync::OnceLock::new(),
                 records: None,
             });
@@ -1917,6 +1940,7 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
+        let apart = crate::indirect::skin_list_bound() && bound.iter().any(|s| s.shader.hash == crate::indirect::GLOW);
         let mirror = bound.iter().any(|s| crate::screenprobes::mirrorroom::shades(&s.shader.hash));
         Some(HostPipeline {
             compute: false,
@@ -1934,6 +1958,7 @@ impl HostPipeline {
             dynamic_bias: g.dynamic_bias,
             quad_stage: quad_stage.is_some(),
             mirror,
+            apart,
             card_name: std::sync::OnceLock::new(),
             records: None,
             state: {

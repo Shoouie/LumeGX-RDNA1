@@ -11,6 +11,8 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+mod reuse;
+
 use std::alloc::Layout;
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -493,21 +495,45 @@ fn execute(connection: &Connection, id: &CommandId, command: &Command) -> ApuRes
             };
         }
         Command::Deactivate => {
+            if let Some(seq) = slot.as_mut().and_then(|s| s.reuse.as_mut()) {
+                reuse::end(seq);
+            }
             *slot = None;
             #[cfg(feature = "diagnostics")]
             opus_log(connection, stream, None);
         }
         Command::Reset => {
             if let Some(s) = slot.as_mut() {
-                s.reset(id.options & RESET_DECODER != 0);
+                let reset = s.reset(id.options & RESET_DECODER != 0);
+                match &mut s.reuse {
+                    Some(seq) if reset => reuse::end(seq),
+                    Some(seq) => reuse::broken(seq),
+                    None => {}
+                }
             }
         }
         Command::Notify => {}
         Command::Process(command) => {
             let started = std::time::Instant::now();
             PCM.with_borrow_mut(|pcm| match slot.as_mut() {
-                Some(Stream { decoder: Some(d), converter: None }) => process(d, connection.options, command, &mut result, pcm),
-                Some(s) => s.convert(connection, command, &mut result, pcm),
+                Some(Stream { decoder: Some(d), converter: None, reuse }) => {
+                    let mut decoded = reuse.is_some().then_some(Decoded::default());
+                    process(d, connection.options, command, &mut result, pcm, decoded.as_mut());
+                    if let Some((seq, decoded)) = reuse.as_mut().zip(decoded) {
+                        watch(seq, d.channels(), command, &result, decoded, pcm);
+                    }
+                }
+                Some(s) => {
+                    s.convert(connection, command, &mut result, pcm);
+                    if reuse::on() {
+                        let empty = s.decoder.is_none() || command.input_length == 0;
+                        reuse::aside(match result.error {
+                            S_OK if empty => reuse::Aside::ConvertOnly,
+                            S_OK => reuse::Aside::Converted,
+                            _ => reuse::Aside::Refused,
+                        });
+                    }
+                }
                 None => result.error = INVALID_STREAM,
             });
             let micros = started.elapsed().as_micros() as u64;
@@ -562,6 +588,8 @@ fn report(id: &CommandId, process: u32, result: &ApuResult) {
 struct Stream {
     decoder: Option<OpusDecoder>,
     converter: Option<Converter>,
+    /// Decoding alone, with `LARP_OPUS_REUSE_STATS=1`: the packets so far.
+    reuse: Option<reuse::Sequence>,
 }
 
 impl Stream {
@@ -575,20 +603,21 @@ impl Stream {
             _ => Some(OpusDecoder::new(48_000, channels).ok()?),
         };
         let converter = (process != DECODE_OPUS).then(|| Converter::new(channels, start_pitch));
-        Some(Stream { decoder, converter })
+        let reuse = (process == DECODE_OPUS && reuse::on()).then(Default::default);
+        Some(Stream { decoder, converter, reuse })
     }
 
     /// Back to as activated: the decoder and the converter, or with
     /// `XApuCommandOptions::Decoder` the decoder only.
-    fn reset(&mut self, decoder_only: bool) {
-        if let Some(d) = &mut self.decoder {
-            let _ = d.reset_state();
-        }
+    /// False if the decoder did not reset.
+    fn reset(&mut self, decoder_only: bool) -> bool {
+        let reset = self.decoder.as_mut().is_none_or(|d| d.reset_state().is_ok());
         if let Some(c) = &mut self.converter
             && !decoder_only
         {
             c.reset();
         }
+        reset
     }
 
     /// One command of a converting kind: its frames (an Opus packet decoded,
@@ -773,9 +802,31 @@ fn opus_log(connection: *const Connection, stream: usize, frames: Option<u32>) {
     }
 }
 
+/// What the decoder itself did with a packet: the elapsed time and the frames.
+#[derive(Default)]
+struct Decoded {
+    ns: u64,
+    frames: usize,
+}
+
+/// Shows a packet decoded alone to the reuse counts.
+fn watch(seq: &mut reuse::Sequence, channels: usize, command: &Process, result: &ApuResult, decoded: Decoded, pcm: &[f32]) {
+    // The decoding threads alone have caches; a command run in the title's call does not.
+    if !std::thread::current().name().is_some_and(|n| n.starts_with("larp-sound-")) {
+        reuse::aside(reuse::Aside::TitleCall);
+    } else if result.error != S_OK {
+        reuse::aside(reuse::Aside::Refused);
+        reuse::broken(seq);
+    } else {
+        // SAFETY: the packet `process` just decoded, in the title's connection memory.
+        let packet = unsafe { std::slice::from_raw_parts(command.input, command.input_length as usize) };
+        reuse::packet(seq, channels, packet, decoded.ns, &pcm[..decoded.frames * channels]);
+    }
+}
+
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
-fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult, pcm: &mut Vec<f32>) {
+fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult, pcm: &mut Vec<f32>, timed: Option<&mut Decoded>) {
     let channels = decoder.channels();
     let (input, input_length) = (command.input, command.input_length);
     let (output, output_length) = (command.output, command.output_length);
@@ -789,6 +840,7 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
     // SAFETY: the title's packet in its connection memory.
     let packet = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
     pcm.resize(MAX_FRAMES * channels, 0.0);
+    let started = timed.is_some().then(std::time::Instant::now);
     let decoded = match decoder.decode(packet, MAX_FRAMES, pcm) {
         Ok(n) => n,
         Err(_) => {
@@ -796,6 +848,9 @@ fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &
             return;
         }
     };
+    if let Some((timed, started)) = timed.zip(started) {
+        *timed = Decoded { ns: started.elapsed().as_nanos() as u64, frames: decoded };
+    }
     let first = (command.first_frame as usize).min(decoded);
     let frames = (decoded - first)
         .min(command.frame_count as usize)

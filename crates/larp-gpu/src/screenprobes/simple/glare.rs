@@ -20,7 +20,15 @@ use super::super::*;
 /// How much less the exposure opens in a room by full day, in stops. From three pairs of pictures of the starting house at
 /// 13:00, the simple light against the title's ray tracing: away from the windows the exposure stood 1.05 stops higher, at
 /// the window 0 to 0.5.
-pub(super) const DROP: f32 = 0.75;
+const DROP: f32 = 0.75;
+/// Another number of stops, for a look (`LARP_SIMPLE_GLARE_STOPS`, 0 to 3).
+fn stops_asked(value: Option<&str>) -> f32 {
+    value.and_then(|v| v.trim().parse().ok()).filter(|v| (0.0..=3.0).contains(v)).unwrap_or(DROP)
+}
+fn stops() -> f32 {
+    static STOPS: OnceLock<f32> = OnceLock::new();
+    *STOPS.get_or_init(|| stops_asked(std::env::var("LARP_SIMPLE_GLARE_STOPS").ok().as_deref()))
+}
 
 fn asked(value: Option<&str>) -> bool {
     value.is_none_or(|v| v.trim() != "0")
@@ -29,7 +37,7 @@ pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = asked(std::env::var("LARP_SIMPLE_GLARE").ok().as_deref());
-        tracing::info!(on, stops = DROP, "screen probes: the simple light keeps windows seen from a room by day from burning out (LARP_SIMPLE_GLARE; 0 leaves it out)");
+        tracing::info!(on, stops = stops(), "screen probes: the simple light keeps windows seen from a room by day from burning out (LARP_SIMPLE_GLARE; 0 leaves it out)");
         on
     })
 }
@@ -65,7 +73,7 @@ fn lasts(now: u64, traced: u64) -> bool {
 }
 /// The stops to take off the title's bias of its exposure, in 64ths; 0 with any other light, and once no trace comes.
 pub(crate) fn drop_now() -> f32 {
-    if super::on() && on() && lasts(millis(), TRACED.load(Relaxed)) { (DROP * weight() * 64.0).round() / 64.0 } else { 0.0 }
+    if super::on() && on() && lasts(millis(), TRACED.load(Relaxed)) { (stops() * weight() * 64.0).round() / 64.0 } else { 0.0 }
 }
 
 /// Whether the camera is in a room, from the probes near it that stand in one and those that do not, and how far the drop
@@ -183,6 +191,7 @@ mod tests {
     fn it_is_on_unless_left_out() {
         assert!([None, Some(""), Some("1")].into_iter().all(asked) && !asked(Some(" 0 ")));
         assert_eq!((define(false), define(true)), ("", "#define SIMPLE_GLARE 1\r\n"));
+        assert_eq!([None, Some(""), Some("4"), Some("-1"), Some("NaN"), Some(" 1.25 "), Some("0")].map(stops_asked), [DROP, DROP, DROP, DROP, DROP, 1.25, 0.0]);
     }
 
     /// Into a room by day it comes in about a second, and out of it after half a second's hold; by night, without an opening

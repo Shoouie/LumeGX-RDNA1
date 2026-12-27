@@ -22,6 +22,8 @@ pub(super) struct OnState {
     held: (u64, Vec<u32>),
     persistent: crate::host::FastMap<u32, (Arc<Pub>, Duties)>,
     scratch: td::Scratch,
+    /// `super::flat`'s: a table's entries, and those the list resolves for itself with their records.
+    pub(super) flat_scratch: (Vec<u32>, Vec<(u32, [u64; 4])>),
 }
 
 impl OnState {
@@ -35,8 +37,24 @@ impl OnState {
 /// A root slot's part: the published list of its table's fill, and the list's work for it.
 #[derive(Default)]
 pub(super) struct OnSlot {
-    pub(super) published: Option<Arc<Pub>>,
+    published: Option<Arc<Pub>>,
     duties: Duties,
+    /// With `LARP_TABLE_FLAT` in place of both.
+    pub(super) flat: super::flat::Flat,
+}
+
+impl OnSlot {
+    /// The root slot has another table, or its table was filled anew.
+    pub(super) fn refilled(&mut self) {
+        self.published = None;
+        self.flat.forget();
+    }
+
+    /// The list ended.
+    pub(super) fn reuse(&mut self) {
+        (self.published, self.duties) = Default::default();
+        self.flat.reuse();
+    }
 }
 
 /// Where a bind reads a table, if through its published list: offset in words, length.
@@ -174,7 +192,7 @@ impl td::Binding for Publishing<'_, '_> {
 
 impl State {
     /// The host list's hold of `span`'s page, once per host list.
-    fn direct_hold(&mut self, list: &HostList, span: &crate::tablespans::Span) -> bool {
+    pub(super) fn direct_hold(&mut self, list: &HostList, span: &crate::tablespans::Span) -> bool {
         let id = list.id();
         let held = &mut self.direct.held;
         if held.0 != id {
@@ -234,6 +252,10 @@ impl State {
         }
         self.arena_view(heap_key, host).ok_or(Why::Room)?;
         let (p, mut duties) = match described {
+            Described::Transient(layout) if td::flat() => {
+                let of = super::flat::Of { list, host, heap, heap_key, table, first, layout };
+                return self.flat_table(&of, (compute, slot), (plan, table_plan), reads, now);
+            }
             Described::Transient(layout) => {
                 let at = &mut self.table_slots[usize::from(compute)][usize::from(slot)].direct;
                 let duties = std::mem::take(&mut at.duties);

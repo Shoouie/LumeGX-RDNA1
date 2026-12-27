@@ -1195,8 +1195,8 @@ pub fn kernel_wrote(at: usize, len: usize) {
 struct Spans {
     /// To tell them apart.
     next: u64,
-    /// Reads under way: number, start and end.
-    reads: Vec<(u64, usize, usize)>,
+    /// Reads under way: number, start, end and the thread that reads.
+    reads: Vec<(u64, usize, usize, u32)>,
     /// Changes: number, start, end, and whether under way (else waiting for
     /// the reads over its bytes to end; no read begins over them meanwhile,
     /// so that one read after another cannot keep a change waiting).
@@ -1241,9 +1241,25 @@ fn meet(a: usize, b: usize, c: usize, d: usize) -> bool {
 impl Spans {
     fn read(&mut self, at: usize, end: usize) -> Span {
         self.next += 1;
-        self.reads.push((self.next, at, end));
+        self.reads.push((self.next, at, end, thread()));
         Span(self.next, false)
     }
+
+    /// Whether a fault of `thread` at `at` waits for a change of mapping there to end: any
+    /// change, but for a thread with a read of its own under way only one that has begun. One
+    /// that has not begun has taken nothing away yet, and may be waiting for that very read:
+    /// each would wait for the other for good, and behind them every later mapping call.
+    /// (The deadlock was found by the Mandy project.)
+    fn waited_out(&self, at: usize, thread: u32) -> bool {
+        let reads = self.reads.iter().any(|r| r.3 == thread);
+        self.changes.iter().any(|&(_, from, to, begun)| from <= at && at < to && (begun || !reads))
+    }
+}
+
+/// The calling thread's number (asked of Windows: a thread at its very end has no thread-locals).
+fn thread() -> u32 {
+    // SAFETY: a plain query.
+    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
 }
 
 /// A read's or a change's place in [`SPANS`] (its number, and whether a
@@ -1347,7 +1363,8 @@ thread_local! {
 /// here; one run died of a read whose page was mapped again by then):
 /// an address inside what changes ever held that can be read, or written,
 /// now is run again too. Anything else is not ours and goes on to the
-/// next handler.
+/// next handler. So does a fault inside the thread's own read in place
+/// that no change under way explains ([`Spans::waited_out`]).
 fn install_gap() {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
@@ -1372,7 +1389,8 @@ fn install_gap() {
         if changing.is_some_and(|n| n != 0) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        let held = |s: &Spans| s.changes.iter().any(|c| c.1 <= at && at < c.2);
+        let thread = thread();
+        let held = |s: &Spans| s.waited_out(at, thread);
         let mut s = spans();
         if held(&s) {
             while held(&s) {
@@ -1899,6 +1917,82 @@ mod tests {
         let noted = written.iter().find(|w| w.0 == b.0 / PAGE).map_or(0, |w| w.1);
         assert!(noted > had, "the write is noted {noted}, the reader's copy stands at {had}: it is never taken");
     }
+}
+
+/// A thread faults inside its own read in place while a change of mapping over the bytes waits for
+/// that read: the fault goes on to the next handler, the read ends, and the change is made.
+#[cfg(test)]
+#[test]
+fn a_fault_in_a_threads_own_read_does_not_wait_for_the_change_that_waits_for_it() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_POINTERS};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualProtect};
+    static PAGE: AtomicUsize = AtomicUsize::new(0);
+    /// The next one asked: the page can be read then.
+    unsafe extern "system" fn next(info: *mut EXCEPTION_POINTERS) -> i32 {
+        let page = PAGE.load(Relaxed);
+        // SAFETY: the exception being dispatched; the test's page.
+        unsafe {
+            if page == 0 || (*(*info).ExceptionRecord).ExceptionInformation[1] != page {
+                return 0;
+            }
+            let mut old = 0;
+            VirtualProtect(page as *const _, 0x1000, PAGE_READWRITE, &mut old);
+        }
+        -1
+    }
+    // SAFETY: a page of the test's own, and a handler that knows it alone.
+    let page = unsafe { VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS) } as usize;
+    assert_ne!(page, 0);
+    PAGE.store(page, Relaxed);
+    // SAFETY: as above.
+    unsafe { AddVectoredExceptionHandler(0, Some(next)) };
+    let (reads, reading) = mpsc::channel();
+    let (go, went) = mpsc::channel::<()>();
+    let (ends, ended) = mpsc::channel();
+    let changed = ends.clone();
+    std::thread::spawn(move || {
+        let held = title_memory_reading(page, 0x1000);
+        reads.send(()).expect("the test waits");
+        went.recv().expect("the test tells");
+        // SAFETY: the handler above has it readable.
+        let got = unsafe { (page as *const u64).read_volatile() };
+        drop(held);
+        let _ = ends.send(got);
+    });
+    reading.recv().expect("the reader has its read");
+    std::thread::spawn(move || {
+        drop(title_memory_remapping(page, 0x1000));
+        let _ = changed.send(0);
+    });
+    // The change stands and waits for the read.
+    while !spans().changes.iter().any(|c| c.1 == page && !c.3) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    go.send(()).expect("the reader waits");
+    for what in ["the reader", "the change"] {
+        assert_eq!(ended.recv_timeout(Duration::from_secs(20)), Ok(0), "{what} or the other waits for good");
+    }
+}
+
+/// Which changes a fault waits for: a thread that reads nothing in place for any over the address,
+/// one that does for those under way.
+#[cfg(test)]
+#[test]
+fn a_reading_thread_waits_for_changes_under_way_alone() {
+    let s = Spans {
+        next: 3,
+        reads: vec![(1, 0x1000, 0x2000, 7)],
+        changes: vec![(2, 0x1000, 0x3000, false), (3, 0x8000, 0x9000, true)],
+        waiting: 0,
+    };
+    let of = |at| [7, 8].map(|thread| s.waited_out(at, thread));
+    assert_eq!(of(0x1800), [false, true]);
+    assert_eq!(of(0x2800), [false, true], "beside its read, in the change that waits for it");
+    assert_eq!(of(0x8000), [true, true]);
+    assert_eq!(of(0x9000), [false, false]);
 }
 
 /// A fault on a thread at its very end, whose thread-locals are taken away: the handlers for changes of mapping

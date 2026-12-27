@@ -2145,8 +2145,8 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
 #[derive(Default)]
 struct PresentsAhead {
     /// Presents in the air by the submission they flew as, and when their
-    /// `Present` returned.
-    flying: std::collections::VecDeque<(u64, std::time::Instant)>,
+    /// `Present` returned, and when the title's wait before it began (`crate::frame::wait_began`).
+    flying: std::collections::VecDeque<(u64, std::time::Instant, Option<std::time::Instant>)>,
     presents: u64,
     /// Earlier presents in the air at a present: summed, the most.
     air: (u64, u64),
@@ -2172,18 +2172,21 @@ fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
     p.presents += 1;
     p.air = (p.air.0 + air, p.air.1.max(air));
     p.call = (p.call.0 + us, p.call.1.max(us));
-    p.flying.push_back((flown, std::time::Instant::now()));
+    p.flying.push_back((flown, std::time::Instant::now(), crate::frame::wait_began()));
 }
 
 /// Submissions up to `last` have landed: the presents among them.
 fn presents_landed(last: u64) {
     let mut p = presents_ahead();
     let Some(p) = p.as_mut() else { return };
-    while let Some(&(flown, since)) = p.flying.front() {
+    while let Some(&(flown, since, began)) = p.flying.front() {
         if flown > last {
             break;
         }
         p.flying.pop_front();
+        if let Some(began) = began {
+            crate::frame::card_done(began);
+        }
         let us = since.elapsed().as_micros() as u64;
         p.land = (p.land.0 + 1, p.land.1 + us, p.land.2.max(us));
     }
@@ -3210,6 +3213,8 @@ pub(crate) struct HostList {
     /// texture the list names alive until it is reset, even if the title
     /// releases the resource first.
     named: Mutex<FastMap<usize, Named>>,
+    /// The list may name streamed geometry and was not sent yet (`crate::pieces::unsent`).
+    pub(crate) names_pieces: crate::pieces::unsent::Names,
     /// The layouts the list's title barriers leave their textures in, in
     /// recorded order: host copy, subresource range, host layout, and
     /// whether the barrier's sync before and after are NONE
@@ -8559,6 +8564,7 @@ impl Host {
                 scratch: Mutex::default(),
                 table_holds: Default::default(),
                 named: Mutex::default(),
+                names_pieces: Default::default(),
                 entries: Mutex::default(),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
@@ -12030,6 +12036,10 @@ impl Host {
         // The title's freed view slots whose lists have finished go back to its pool.
         crate::slotfree::send();
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        // Whatever is released from here on waits for this submission, and so for its lists.
+        for run in runs {
+            run.names_pieces.end();
+        }
         crate::timeline::links::record(|| crate::timeline::links::Row {
             event: "submit", host: this_submission, queue: queue as u32,
             data: [runs.len() as u64, u64::from(late), u64::from(own), 0], ..Default::default()
@@ -13261,6 +13271,7 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self._alive.used();
+        self.names_pieces.end();
         if !crate::perf_flags::opt_list_reuse() || self.dirty.load(Ordering::Relaxed) {
             self.clear();
         }
@@ -13415,6 +13426,7 @@ impl HostList {
     /// list's last submission finished.
     fn clear(&self) {
         self._alive.used();
+        self.names_pieces.end();
         if crate::tabledirect::on() {
             self.table_holds.release_all();
         }
@@ -15268,6 +15280,9 @@ impl HostList {
             lately.store(copy, Ordering::Relaxed);
             first
         };
+        if first && shadow.pieces_buffer() {
+            self.names_pieces.begin();
+        }
         #[cfg(feature = "diagnostics")]
         {
             use crate::descriptor::host::drawstat;
@@ -15401,6 +15416,13 @@ impl HostList {
     /// about `key` (a texture to bring up to date).
     pub(crate) fn first_use(&self, key: usize) -> bool {
         self.deferred().textures.insert(key)
+    }
+
+    /// How much the list has to do and hold: steps, refreshes, copies held, objects held, textures written.
+    #[cfg(test)]
+    pub(crate) fn steps_for_test(&self) -> [usize; 5] {
+        let d = self.deferred();
+        [d.copies.len(), d.refreshed.len(), d.copies_held.len(), d.held.len(), d.wrote.len()]
     }
 
     /// Runs `work` when the list is submitted, in order with its copies.
@@ -17738,6 +17760,7 @@ impl Host {
             }
             if !crate::xefg::presents() && !crate::fsrfg::proxy() {
                 p.meter.stutter.pictures.presented(&p.swap_chain);
+                crate::frame::presented(&p.swap_chain);
             }
             p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]

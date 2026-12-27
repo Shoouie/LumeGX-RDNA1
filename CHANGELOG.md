@@ -3,6 +3,70 @@
 Changes of this fork (`iceboerg00/larp-amd`) on top of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.0.16] - 2026-12-26
+
+### Lighting
+
+#### Changed
+- **Simple lighting: steadier rooms, with less glare from windows** (`LARP_SIMPLE_ROOM`, on; `0` goes back; cards without ray tracing). A room now has one settled light level that a window or a lamp in view hardly moves, so that light hardly builds up any more as you look from window to window, and fewer light spots show on walls. Rooms look a little flatter. Known: a dark room entered from a bright one stays too bright until you are some way into it.
+- **Rooms reflect their own light by night too** (`LARP_NIGHT_REFLECTIONS`, on; `0` goes back). On cards without ray tracing, with our light rays in rooms, reflections that meet nothing on screen showed a dimmed night sky. They now take half the room's light at that place, as they already did by day. Not with Simple lighting.
+- **Our light in rooms takes 7.5 MB less on the graphics card, without ray tracing in use** (`LARP_LIGHT_STORE`, now on; `0` goes back).
+- **The lamps' mean level is not worked out at full night, when nothing takes it** (`LARP_LAMP_REST`, on; `0` goes back). The picture is the same.
+
+#### Fixed
+- **Open water reflects the sky again on cards without ray tracing** (`LARP_WATER_REFLECTIONS`, on; `0` goes back). LumeGX dims reflections there because in rooms they would show the sky, and it dimmed the water with them: too dark by day, black at dusk. Water inside a room stays as it was. The cause was found by Ticklect.
+- **Automatic exposure on cards that run work side by side.** The game clears its brightness figures and fills them again without a wait between; on some cards that could turn the picture white. LumeGX now puts the wait there.
+
+### Stability
+
+#### Added
+- **RX 5000 cards: a guard where many of them were lost at night** (`LARP_SKIN_LIST_BOUND`, on there; `0` turns it off). The card decides by itself how much of the distant windows' glow and of the light under skin it draws, and sometimes that number was senseless. Such a number now draws nothing and is told in the log. This guards against the hang and does not mend its cause. One cause is taken care of below (`LARP_PRESENT_HOLD`); there may be others, so a card can still be lost there. The report then says at which work and with what numbers.
+- **To try: memory of streamed models is used again only when no recorded work can still read it** (`LARP_GEOMETRY_HOLD=1`, off). Against wrong shapes and lost graphics cards; it holds somewhat more video memory.
+
+#### Changed
+- **The report of a lost card names the programs of the mesh work that hung** (`LARP_MESH_BATCH_NAMES`, on; `0` goes back; cards without mesh shaders). Until now they stood in front of it, as work already finished. It also costs the processor a little less.
+
+#### Fixed
+- **A frame waits for the data the game still has to write** (`LARP_PRESENT_HOLD`, on; `0` goes back). When the processor was busy, a picture could be sent off early and drawn from data two frames old: wrong objects for a moment, and senseless numbers that could hang RX 5000 cards. It now waits for its data, for a tenth of a second at most. If the data is not there by then, the picture is still drawn without it, as before.
+- **A possible freeze while the game changes its memory.** Two threads could wait for each other for good.
+- **A possible stop of the game while textures stream in.** The count of the memory in use could fall below zero.
+
+### Frame rate
+
+#### Added
+- **To try: even steps between pictures at the frame-rate cap** (`LARP_FRAME_PACER=1`, off). With *Allow tearing* off, the cap follows the refreshes of your screen, so that pictures do not stand one refresh too long and the next too short. Does nothing while frames are generated.
+
+#### Changed
+- **Less work for the processor in decoding the game's sound** (`LARP_XMA_SIMD`, `LARP_XMA_ACTIVE` and `LARP_XMA_SCRATCH`, all on; `0` turns each off). The sound is the same.
+- **Less work where the picture cuts to another place** (`LARP_SLOT_BOOKS`, on; `0` goes back). The notes LumeGX keeps for each streamed texture are shorter, and textures that are already in place are left alone.
+- **Less work for the processor in each draw** (`LARP_TABLE_FLAT`, on; `0` goes back). The lists of textures and buffers the game fills for a single draw are gone through once, with nothing kept for later. It helps most where much is drawn, as in the city.
+
+#### Fixed
+- **A frame-rate cap picked in the `F10` menu holds at once.** After a change from 30 to 60 the game stayed at 30 until another cap was picked.
+
+### Frame generation
+
+#### Fixed
+- **A crash while changing MVFG's rate in the `F10` menu**, as from 1.1x to auto 60.
+- **The `F10` menu can no longer start LumeGX's frame generation beside OptiScaler's.** It stays off whatever is picked, and the menu says why. Only `LARP_FG_WITH_OPTISCALER=1` allows both.
+
+#### Removed
+- **The frame capture on `F11`**, a tool for development. `F11` can be bound like any other key.
+
+### Start and loading
+
+#### Changed
+- **The game's packed data is unpacked with libdeflate** (`LARP_LIBDEFLATE`, on; `0` goes back), which takes less processor time while the game loads and streams. The data is the same.
+
+#### Fixed
+- **After a graphics driver change LumeGX no longer makes every pipeline again when the driver still has its compiled shaders.** After a real loss they are all made again, as before.
+
+### Controls
+
+#### Fixed
+- **Movement, look and trigger keys in `bindings.ini` count** (Darner's mouse and keyboard). Lines such as `MoveUp = T` or `RT = G` were left out; only those for buttons worked. By Ticklect.
+- **The mouse comes back when a plugin or an overlay has taken it** (`LARP_MOUSE_WATCH`, on; `0` goes back). Windows gives a program's raw mouse motion to one window, the last that asked. LumeGX asked once and never looked again, so a plugin that took it, or let it go, left the camera dead until the next start. LumeGX now looks once a second, and when a click comes without motion data, and takes it back, at most three times in a row. If it stays lost, the camera follows the pointer instead. The log names the window and the file that took it.
+
 ## [1.0.15] - 2026-12-26
 
 ### Controls

@@ -55,7 +55,7 @@ use windows::core::Interface;
 
 #[path = "screenprobes_sky.rs"]
 mod sky;
-pub(crate) use sky::{openings_on, reflections_filled};
+pub(crate) use sky::{openings_on, reflections_filled, rooms_marked};
 
 /// Entry names of the ray programs left out.
 pub(crate) const LEFT_OUT: [&str; 6] = [
@@ -2194,7 +2194,7 @@ fn traced_pass(
 const STEPS: u32 = 16;
 const REACH: f32 = 6.0;
 /// The stencil bit the title marks a pixel inside a room with.
-const INTERIOR_BITS: u32 = 0x08;
+pub(crate) const INTERIOR_BITS: u32 = 0x08;
 
 /// The upscaler's colour this frame (`crate::dlss`, `crate::fsr`; the title's resource): kept at half size for
 /// the next frame's trace. `reset`: the title asked the upscaler for a reset this frame (a camera cut).

@@ -481,6 +481,14 @@ pub(super) fn depth_noted() -> Option<Arc<crate::resource::HostTexture>> {
     held(&DEPTH)
 }
 
+/// The depth last noted, with the view of its stencil, whose [`INTERIOR_BITS`] say which surfaces are a room's.
+pub(crate) fn rooms_marked() -> Option<(Arc<crate::resource::HostTexture>, D3D12_SHADER_RESOURCE_VIEW_DESC)> {
+    let depth = depth_noted()?;
+    // SAFETY: a live resource.
+    let (_, stencil) = depth_views(unsafe { depth.texture.GetDesc() }.Format)?;
+    Some((depth, srv(stencil?, 1)))
+}
+
 /// the reflections' fill: behind the title's ray misses and their scaling (`crate::ambient`), over the reflections'
 /// image `target` (the title's, in the unordered access layout).
 pub(crate) fn reflections_filled(list: &HostList, state: &mut crate::draw::State, target: &Arc<crate::resource::HostTexture>) {

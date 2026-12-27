@@ -96,9 +96,9 @@ fn most_times() -> f32 {
 
 /// 8 by 8 pixels to a group.
 const BLOCK: u32 = 8;
-/// Views in our heap, used as a ring: a pass takes two (t0, u0).
-const VIEWS: u32 = 256;
-const SLOT_VIEWS: u32 = 2;
+/// Views in our heap, used as a ring: a pass takes three (t0, t1, u0).
+const VIEWS: u32 = 384;
+const SLOT_VIEWS: u32 = 3;
 
 /// The first of the next pass's views in the ring.
 fn next_slot() -> u32 {
@@ -186,7 +186,7 @@ fn clear_filtered(list: &HostList, state: &mut crate::draw::State, p: &HostPipel
     }
     // Where its own is not known, this thread's last, as ever.
     for target in if own.is_empty() { last.as_slice() } else { &own } {
-        scale_reflections(list, state, target, 0.0);
+        scale_reflections(list, state, target, 0.0, &None);
     }
 }
 /// Passes recorded since the start.
@@ -243,6 +243,45 @@ fn miss_scale() -> f32 {
             .filter(|f| f.is_finite() && *f >= 0.0)
             .unwrap_or(DEFAULT_MISS_SCALE)
     })
+}
+
+/// The root argument (slot, dword) by which the title tells `CS_RayMiss` whose reflections it makes, and its word for the
+/// water's: 0 is the opaque surfaces', 1 the see-through ones'. The program picks the picture's size by it, and one step is
+/// the water's alone.
+const WHOSE: (u8, u32) = (2, 0);
+const WATERS: u32 = 2;
+
+/// What holds where `LARP_WATER_REFLECTIONS` is not set.
+const WATER_DEFAULT: bool = true;
+
+/// Whether water outdoors keeps the sky its missed rays bring, neither scaled nor held: there the sky is what it reflects. Scaled and
+/// held under the light of the surfaces about it, as a room's reflections are, open water was dark by day and black at dusk. That this
+/// is the fault, and the switch's name, are Ticklect's (gabztoo/LumeGX-RDNA1 #328).
+fn water_whole() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on_or("LARP_WATER_REFLECTIONS", WATER_DEFAULT))
+}
+
+/// Of water the marks of the rooms ([`crate::screenprobes::rooms_marked`]); `None` for all else.
+type Water = Option<Option<(std::sync::Arc<HostTexture>, D3D12_SHADER_RESOURCE_VIEW_DESC)>>;
+
+/// The view of the rooms' marks at `at`, or a null one of its kind, and what the pass's constants say of `water`: 0 it is none,
+/// 1 it is all outdoors (no marks are known), 2 the marks say where.
+fn water_view(device: &ID3D12Device, list: &HostList, water: &Water, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> u32 {
+    let marks = water.as_ref().and_then(Option::as_ref);
+    let none = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32G32_UINT,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() } },
+    };
+    if let Some((depth, _)) = marks {
+        crate::list::reads_kept(list, depth);
+        list.keep(&depth.texture);
+    }
+    // SAFETY: a slot of our heap; a live texture the list keeps, or none.
+    unsafe { device.CreateShaderResourceView(marks.map(|m| &m.0.texture), Some(marks.map_or(&none, |m| &m.1)), at) };
+    u32::from(water.is_some()) + u32::from(marks.is_some())
 }
 
 /// Whether the misses' scaling also turns what is not a number black
@@ -371,7 +410,7 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, p: &Ho
         SPATIAL_FILTER if reflections_cleared() => clear_filtered(list, state, p),
         PARTICLE_LIGHT if on() && hold(Held::Particles) > 0.0 => {
             for v in &written_light(state, p, true) {
-                hold_pass(list, state, v, hold(Held::Particles), false);
+                hold_pass(list, state, v, hold(Held::Particles), false, &None);
             }
         }
         RAY_MISS if reflections_cleared() => {
@@ -385,15 +424,21 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, p: &Ho
                     missed.push(std::sync::Arc::downgrade(&target));
                 }
             }
+            let whose = state.user_value(true, WHOSE.0, larp_shader::RootType::Constants, WHOSE.1);
+            let water: Water = (whose == WATERS && water_whole()).then(crate::screenprobes::rooms_marked);
+            if let Some(marks) = &water {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::info!(rooms_known = marks.is_some(), "light holds: water outdoors keeps the sky it reflects (LARP_WATER_REFLECTIONS)"));
+            }
             let scale = miss_scale();
             if scale < 1.0 {
-                scale_reflections(list, state, &target, scale);
+                scale_reflections(list, state, &target, scale, &water);
             }
             // The reflections' fill: the misses inside take the probes' light by daylight.
             crate::screenprobes::reflections_filled(list, state, &target);
             let factor = hold(Held::Reflections);
             if factor > 0.0 && on() {
-                hold_pass(list, state, &target, factor, true);
+                hold_pass(list, state, &target, factor, true, &water);
             }
         }
         h if on() && combines(h) => means(list, state),
@@ -443,7 +488,7 @@ fn means(list: &HostList, state: &mut crate::draw::State) {
     // hold; our heap, root signature and pipelines, live for the process.
     unsafe {
         host.device.CreateShaderResourceView(&albedo.texture, Some(&read), cpu(0));
-        host.device.CreateUnorderedAccessView(&scene.texture, None::<&ID3D12Resource>, Some(&write), cpu(1));
+        host.device.CreateUnorderedAccessView(&scene.texture, None::<&ID3D12Resource>, Some(&write), cpu(2));
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
@@ -567,8 +612,8 @@ pub(crate) fn exits_read(exits: Option<&ID3D12Resource>) -> D3D12_SHADER_RESOURC
 /// for the next frame), the misses' scale behind `CS_RayMiss` (the same
 /// pipeline), which writes a texel that is not a number as zero
 /// ([`finite_only`]) and leaves whole what the pixel's mirror ray sees through
-/// an opening ([`crate::screenprobes::exits`]).
-fn scale_reflections(list: &HostList, state: &mut crate::draw::State, target: &std::sync::Arc<HostTexture>, scale: f32) {
+/// an opening ([`crate::screenprobes::exits`]), and of `water` what is outdoors.
+fn scale_reflections(list: &HostList, state: &mut crate::draw::State, target: &std::sync::Arc<HostTexture>, scale: f32, water: &Water) {
     let Some(host) = crate::host::host() else { return };
     let Some(pass) = pass(&host.device) else { return };
     // SAFETY: a live resource.
@@ -587,7 +632,7 @@ fn scale_reflections(list: &HostList, state: &mut crate::draw::State, target: &s
     // This frame's exits, where the misses' reflection is scaled: whole where the mirror ray leaves the room.
     let exits = (scale > 0.0).then(crate::screenprobes::exits).flatten();
     let flags = u32::from(scale > 0.0 && finite_only()) | (u32::from(exits.is_some()) << 1);
-    let constants = [scale.to_bits(), width, height, flags, exits.as_ref().map_or(0, |(_, across, down)| across | down << 16)];
+    let mut constants = [scale.to_bits(), width, height, flags, exits.as_ref().map_or(0, |(_, across, down)| across | down << 16), 0];
     let slot = next_slot();
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let write = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -607,7 +652,8 @@ fn scale_reflections(list: &HostList, state: &mut crate::draw::State, target: &s
         // The exits' view, or a null one of its kind.
         let buffer = exits.as_ref().map(|e| &e.0);
         host.device.CreateShaderResourceView(buffer, Some(&exits_read(buffer)), cpu(0));
-        host.device.CreateUnorderedAccessView(&target.texture, None::<&ID3D12Resource>, Some(&write), cpu(1));
+        *constants.last_mut().unwrap() = water_view(&host.device, list, water, cpu(1));
+        host.device.CreateUnorderedAccessView(&target.texture, None::<&ID3D12Resource>, Some(&write), cpu(2));
         list7.Barrier(&[barrier_group(&into)]);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
@@ -627,8 +673,8 @@ fn scale_reflections(list: &HostList, state: &mut crate::draw::State, target: &s
 /// The hold ([`HOLD`]) over `target`, an image or volume of float light the
 /// title's pass just wrote as unordered access: its light kept under
 /// `factor` times the surfaces' mean light in view.
-/// With `spare_exits` (the reflections), not where the pixel's mirror ray leaves the room this frame.
-fn hold_pass(list: &HostList, state: &mut crate::draw::State, target: &std::sync::Arc<HostTexture>, factor: f32, spare_exits: bool) {
+/// With `spare_exits` (the reflections), not where the pixel's mirror ray leaves the room this frame; nor `water` outdoors.
+fn hold_pass(list: &HostList, state: &mut crate::draw::State, target: &std::sync::Arc<HostTexture>, factor: f32, spare_exits: bool, water: &Water) {
     let Some(host) = crate::host::host() else { return };
     let Some(pass) = pass(&host.device) else { return };
     // SAFETY: a live resource.
@@ -640,7 +686,7 @@ fn hold_pass(list: &HostList, state: &mut crate::draw::State, target: &std::sync
     let (width, height, depth) = (d.Width as u32, d.Height, if volume { u32::from(d.DepthOrArraySize) } else { 1 });
     let exits = (spare_exits && !volume).then(crate::screenprobes::exits).flatten();
     let flags = u32::from(finite_only()) | if local_on() { 2 } else { 0 } | (u32::from(exits.is_some()) << 2);
-    let constants = [factor.to_bits(), width, height, depth, flags, exits.as_ref().map_or(0, |(_, across, down)| across | down << 16)];
+    let mut constants = [factor.to_bits(), width, height, depth, flags, exits.as_ref().map_or(0, |(_, across, down)| across | down << 16), 0];
     let slot = next_slot();
     let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
     let write = if volume {
@@ -669,7 +715,8 @@ fn hold_pass(list: &HostList, state: &mut crate::draw::State, target: &std::sync
     unsafe {
         let buffer = exits.as_ref().map(|e| &e.0);
         host.device.CreateShaderResourceView(buffer, Some(&exits_read(buffer)), cpu(0));
-        host.device.CreateUnorderedAccessView(&target.texture, None::<&ID3D12Resource>, Some(&write), cpu(1));
+        *constants.last_mut().unwrap() = water_view(&host.device, list, water, cpu(1));
+        host.device.CreateUnorderedAccessView(&target.texture, None::<&ID3D12Resource>, Some(&write), cpu(2));
         list7.Barrier(&[barrier_group(&into)]);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
@@ -891,6 +938,29 @@ void main(uint i : SV_GroupIndex)
 }
 ";
 
+/// Whether the water at `uv` is outdoors, by the stencil of what lies under it (`water` as [`water_view`] says it). The mark of a room
+/// is not on people and things that move: there the ground about them says it. Put in front of the shaders that ask.
+const OUTDOORS: &str = r"
+Texture2D<uint2> rooms : register(t1);
+bool water_outdoors(uint water, float2 uv)
+{
+    if (water != 2) return water != 0;
+    uint w, h;
+    rooms.GetDimensions(w, h);
+    int2 most = int2(w, h) - 1, at = min(int2(uv * float2(w, h)), most);
+    uint g = rooms[at].g;
+    if ((g & 8) != 0) return false;
+    if (!((g & 3) == 1 || (g & 7) == 2 || (g & 0x43) == 0x41)) return true;
+    int step = max(int(h) / 24, 1);
+    [unroll] for (int i = 1; i <= 3; i++) {
+        int s = step * i;
+        if (((rooms[clamp(at + int2(s, 0), 0, most)].g | rooms[clamp(at - int2(s, 0), 0, most)].g
+            | rooms[clamp(at + int2(0, s), 0, most)].g | rooms[clamp(at - int2(0, s), 0, most)].g) & 8) != 0) return false;
+    }
+    return true;
+}
+";
+
 /// Scales every texel of `u0` (the reflections' colour, [`scale_reflections`];
 /// 0 clears it without reading it). With `finite` (flag 1) a texel whose colour
 /// holds an infinity or a NaN is written as zero ([`finite_only`]); the test is
@@ -899,7 +969,7 @@ void main(uint i : SV_GroupIndex)
 const CLEAR: &str = r"
 RWTexture2D<float4> target : register(u0);
 ByteAddressBuffer exits : register(t0);
-cbuffer C : register(b0) { float scale; uint width; uint height; uint flags; uint exits_size; };
+cbuffer C : register(b0) { float scale; uint width; uint height; uint flags; uint exits_size; uint water; };
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -918,6 +988,7 @@ void main(uint3 id : SV_DispatchThreadID)
         uint2 e = min(uint2((float2(id.xy) + 0.5) * float2(cells) / float2(width, height)), cells - 1);
         if (exits.Load((e.y * cells.x + e.x) * 4) != 0) k = 1.0;
     }
+    if (water_outdoors(water, (float2(id.xy) + 0.5) / float2(width, height))) k = 1.0;
     if (k == 1.0 && (flags & 1u) == 0) return;
     float4 c = target[id.xy];
     bool zeroed = (flags & 1u) != 0 && any((asuint(c.rgb) & 0x7f800000u) == 0x7f800000u);
@@ -937,7 +1008,7 @@ void main(uint3 id : SV_DispatchThreadID)
 const HOLD: &str = r"
 cbuffer C : register(b0) {
     float factor; uint width; uint height; uint depth;
-    uint flags; uint exits_size;
+    uint flags; uint exits_size; uint water;
 };
 ByteAddressBuffer exits : register(t0);
 #if defined(VOLUME)
@@ -957,6 +1028,7 @@ void main(uint3 id : SV_DispatchThreadID)
         uint2 e = min(uint2((float2(id.xy) + 0.5) * float2(cells) / float2(width, height)), cells - 1);
         if (exits.Load((e.y * cells.x + e.x) * 4) != 0) return;
     }
+    if (water_outdoors(water, (float2(id.xy) + 0.5) / float2(width, height))) return;
     float mean = asfloat(level.Load(8));
     if (!(mean > 0.0 && mean < 65504.0)) return;
     if ((flags & 2u) != 0) {
@@ -1035,9 +1107,9 @@ fn texts(by_cells: bool) -> [String; 6] {
         if by_cells { format!("{GRID}{MEAN}") } else { AVERAGE.to_owned() },
         format!("{means}{GRID}{CELLS}"),
         format!("{means}{GRID}{SPREAD}"),
-        CLEAR.to_owned(),
-        format!("{GRID}{LOCAL}{HOLD}"),
-        format!("#define VOLUME 1\n{GRID}{LOCAL}{HOLD}"),
+        format!("{OUTDOORS}{CLEAR}"),
+        format!("{GRID}{LOCAL}{OUTDOORS}{HOLD}"),
+        format!("#define VOLUME 1\n{GRID}{LOCAL}{OUTDOORS}{HOLD}"),
     ]
 }
 
@@ -1057,14 +1129,14 @@ impl Pass {
             ));
         }
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        let range = |kind, at| D3D12_DESCRIPTOR_RANGE {
+        let range = |kind, count, at| D3D12_DESCRIPTOR_RANGE {
             RangeType: kind,
-            NumDescriptors: 1,
+            NumDescriptors: count,
             BaseShaderRegister: 0,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: at,
         };
-        let ranges = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1)];
+        let ranges = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 2)];
         let params = [
             crate::host::root_param_constants(0, CONSTANTS),
             D3D12_ROOT_PARAMETER {
@@ -1224,6 +1296,148 @@ mod tests {
         let read = [t[3].clone(), t[1].clone(), t[1].clone()];
         assert_eq!(cleared_behind(&read, &missed), [t[1].clone()]);
         assert!(cleared_behind(&read[..1], &missed).is_empty());
+    }
+
+    /// The title's own word for the water's ray miss is asked, and the rooms' mark in the programs is the probes'.
+    #[test]
+    fn the_waters_marks_are_the_titles() {
+        assert_eq!((super::WHOSE, super::WATERS), ((2, 0), 2));
+        assert!(super::OUTDOORS.contains(&format!("(g & {}) != 0) return false", crate::screenprobes::INTERIOR_BITS)));
+        assert!(super::SLOT_VIEWS == 3 && super::VIEWS % super::SLOT_VIEWS == 0);
+        assert!(super::WATER_DEFAULT, "on, as the table of the switches says");
+    }
+
+    /// The scaling and the hold as they are recorded, on the software device: water outdoors is left whole, in a room it is as all
+    /// else, also where a person stands in it (who has no mark of a room); with no marks known all water is outdoors.
+    #[test]
+    fn water_outdoors_keeps_its_sky() {
+        use super::*;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+        const N: u32 = 64;
+        let _one = crate::softdevice::one();
+        // SAFETY: plain creations on the software adapter; all lives until the fence is reached.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("a factory");
+            let adapter: IDXGIAdapter = factory.EnumWarpAdapter().expect("the software adapter");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device");
+            let device = device.expect("a device");
+            let pass = Pass::new(&device).expect("the passes");
+            let made = |heap, desc: D3D12_RESOURCE_DESC, state| {
+                let mut r: Option<ID3D12Resource> = None;
+                let heap = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r).expect("made");
+                r.expect("made")
+            };
+            let one = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+            let bytes = |n: u64| D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: n, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+                SampleDesc: one, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+            };
+            let picture = |format| {
+                let desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: u64::from(N), Height: N, DepthOrArraySize: 1, MipLevels: 1,
+                    Format: format, SampleDesc: one, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default()
+                };
+                made(D3D12_HEAP_TYPE_DEFAULT, desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+            };
+            let (target, rooms) = (picture(DXGI_FORMAT_R11G11B10_FLOAT), picture(DXGI_FORMAT_R32G32_UINT));
+            let pitch = N * 4;
+            let back = made(D3D12_HEAP_TYPE_READBACK, bytes(u64::from(pitch * N)), D3D12_RESOURCE_STATE_COPY_DEST);
+            let up = made(D3D12_HEAP_TYPE_UPLOAD, bytes(256), D3D12_RESOURCE_STATE_GENERIC_READ);
+            let mut p = std::ptr::null_mut();
+            up.Map(0, None, Some(&mut p)).expect("mapped");
+            p.cast::<f32>().write(1.0);
+            up.Unmap(0, None);
+            // (Clears take a view in a heap no shader sees, beside the one bound.)
+            let unseen: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 2, ..Default::default() })
+                .expect("a heap");
+            let cpu = |k: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (k * pass.step) as usize };
+            let gpu = |k: u32| D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(k * pass.step) };
+            let own = |k: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: unseen.GetCPUDescriptorHandleForHeapStart().ptr + (k * pass.step) as usize };
+            device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&exits_read(None)), cpu(0));
+            device.CreateShaderResourceView(&rooms, None, cpu(1));
+            for (k, r) in [&target, &rooms].into_iter().enumerate() {
+                device.CreateUnorderedAccessView(r, None::<&ID3D12Resource>, None, cpu(2 + k as u32));
+                device.CreateUnorderedAccessView(r, None::<&ID3D12Resource>, None, own(k as u32));
+            }
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).expect("a queue");
+            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator");
+            let l: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("a list");
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
+            let mut runs = 0;
+            // The light at a place in the room, on a person in it, outdoors, and on a person outdoors.
+            let mut run = |hold: bool, water: u32| -> [f32; 4] {
+                let whole = |x: i32, y: i32, n: i32| windows::Win32::Foundation::RECT { left: x, top: y, right: x + n, bottom: y + n };
+                l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+                l.ClearUnorderedAccessViewFloat(gpu(2), own(0), &target, &[4.0; 4], &[]);
+                l.ClearUnorderedAccessViewUint(gpu(3), own(1), &rooms, &[0, 0, 0, 0], &[]);
+                l.ClearUnorderedAccessViewUint(gpu(3), own(1), &rooms, &[0, 8, 0, 0], &[whole(0, 0, 32), whole(0, 32, 32)]);
+                l.ClearUnorderedAccessViewUint(gpu(3), own(1), &rooms, &[0, 1, 0, 0], &[whole(12, 30, 4), whole(50, 30, 4)]);
+                l.CopyBufferRegion(&pass.level, 8, &up, 0, 4);
+                let to = |r: &ID3D12Resource, a, b| crate::host::transition(r, a, b);
+                l.ResourceBarrier(&[
+                    to(&pass.level, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    to(&rooms, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                ]);
+                l.SetComputeRootSignature(&pass.root);
+                l.SetComputeRootDescriptorTable(1, gpu(0));
+                l.SetComputeRootUnorderedAccessView(2, pass.level.GetGPUVirtualAddress());
+                let (pso, constants) = if hold {
+                    (&pass.hold_image, [1.0f32.to_bits(), N, N, 1, 1, 0, water])
+                } else {
+                    (&pass.clear, [0.25f32.to_bits(), N, N, 1, 0, water, 0])
+                };
+                l.SetPipelineState(pso);
+                l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+                l.Dispatch(N / BLOCK, N / BLOCK, 1);
+                l.ResourceBarrier(&[to(&target, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&target),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let footprint = D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R11G11B10_FLOAT, Width: N, Height: N, Depth: 1, RowPitch: pitch };
+                let into = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&back),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: footprint } },
+                };
+                l.CopyTextureRegion(&into, 0, 0, 0, &from, None);
+                l.ResourceBarrier(&[
+                    to(&target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    to(&rooms, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    to(&pass.level, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+                l.Close().expect("closed");
+                queue.ExecuteCommandLists(&[Some(l.cast().expect("a list"))]);
+                runs += 1;
+                queue.Signal(&fence, runs).expect("signalled");
+                while fence.GetCompletedValue() < runs {
+                    device.GetDeviceRemovedReason().expect("the device stays");
+                    std::thread::yield_now();
+                }
+                alloc.Reset().expect("reset");
+                l.Reset(&alloc, None).expect("reset");
+                let mut p = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut p)).expect("mapped");
+                // (Red: eleven bits, five of them the exponent.)
+                let red = |x: u32, y: u32| {
+                    let v = p.cast::<u32>().add((y * N + x) as usize).read() & 0x7ff;
+                    (1.0 + (v & 63) as f32 / 64.0) * 2f32.powi((v >> 6) as i32 - 15)
+                };
+                let out = [red(4, 10), red(13, 31), red(40, 10), red(51, 31)];
+                back.Unmap(0, None);
+                out
+            };
+            for hold in [false, true] {
+                assert_eq!(run(hold, 0), [1.0; 4], "no water: all, hold {hold}");
+                assert_eq!(run(hold, 1), [4.0; 4], "no marks known: whole, hold {hold}");
+                assert_eq!(run(hold, 2), [1.0, 1.0, 4.0, 4.0], "by the marks, hold {hold}");
+            }
+        }
     }
 
     /// The passes' programs compile for the profile they are made with (a

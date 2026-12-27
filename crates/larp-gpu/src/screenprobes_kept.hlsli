@@ -167,7 +167,13 @@ void kept_find(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
                     if (dot(l, LUMA) > GLOW_ALIKE * bright) alike += 1;
                     else dim += l;
                 }
-                if (seen >= 2) light = lerp(dim / max(seen - alike, 1), light, alike >= seen ? 1 : smoothstep(0.25, 0.4, alike / seen));
+                float own = alike >= seen ? 1 : smoothstep(0.25, 0.4, alike / seen);
+#ifdef SIMPLE_ROOM
+                // In a room by day nothing as bright as the sun may make it loses light for being small or patterned: a curtain
+                // of leaves before the window is most of the room's light.
+                if (has_stencil != 0 && (s & stencil_bits) != 0) own = max(own, sunlit);
+#endif
+                if (seen >= 2) light = lerp(dim / max(seen - alike, 1), light, own);
             }
 #endif
 #ifdef SIMPLE_SIGNS
@@ -234,6 +240,51 @@ static const uint TOLD_NEAR = 8;
 static bool told_near = false;
 #endif
 
+#ifdef SIMPLE_ROOM
+// One settled level for the rooms in view, in the place of their held mean: where the logarithms of the air's light about the
+// probes in rooms settle, each held within a factor of two of it, so that a window, a lamp or a doorway in view moves it no
+// further than any wall does. Where nearly all lie past ROOM_PAST stops of it, to one side, it follows at once: another room, a
+// light switched.
+// Each takes this share of the way a tick, or of the mean distance of those past it.
+static const float ROOM_SETTLES = 0.16;
+static const float ROOM_JUMPS = 0.35;
+static const float ROOM_PAST = 0.5;
+// Downwards sooner and nearly all the way: a level that lags behind a room going dark is light of its own, and comes back in it.
+static const float ROOM_FALLS = 0.8;
+static const float ROOM_UNDER = 0.15;
+static const float ROOM_MOST_PAST = 0.85;
+static const float ROOM_FEWEST = 8;
+// A room has one level whichever way it is seen; what is in view has not (towards a lit curtain two stops more than away from
+// it), and a level that followed the view would turn the room up and down with each look. So each of eight ways the camera faces
+// keeps the level seen there, and where the camera stood, and the room's is the mean of theirs: those from more than some
+// steps away count less and then not at all, none after a cut or once a light was switched.
+static const uint ROOM_WAYS_AT = KEPT_STATE + 256;
+static const uint ROOM_WAYS = 8;
+// The level a way sees holds our own light too: walls lit by the room's level give it back, and would add to it with each look to
+// and fro. So a way keeps what it sees less this share of the level the room had then, and the room's level is that brought
+// back to the whole: seen one way only it is the level seen there, as without this.
+static const float ROOM_ROUND = 0.75;
+static const float2 ROOM_STEPS = float2(1.5, 4);
+uint room_way() {
+    float2 f = mul(basis(), float3(0, 0, 1)).xy;
+    return uint(floor(atan2(f.y, f.x) / 6.2831853 * ROOM_WAYS + ROOM_WAYS + 0.5)) % ROOM_WAYS;
+}
+groupshared float4 room_held[64];   // how many, their logarithms held about the level, those past it upwards and downwards
+groupshared float4 room_past[64];   // how far those are, all logarithms as they are
+groupshared float4 room_hue[64];    // colours at a luminance of 1, those of what is far over the level left out
+// The level after last frame's probes. (At a cut there is none: those probes were of the view before it.)
+float4 room_settled(float4 old, float4 n, float4 past, float3 hue) {
+    bool have = old.w > 0 && dot(old.rgb, LUMA) > 1e-12 && all(abs(old) < 1e30);
+    if (n.x < (have ? ROOM_FEWEST : 1)) return have ? old : 0;
+    float was = have ? log2(dot(old.rgb, LUMA)) : 0;
+    float3 colour = have ? old.rgb / dot(old.rgb, LUMA) : 1, now = dot(hue, LUMA) > 1e-6 ? hue / dot(hue, LUMA) : colour;
+    if (!have) return float4(now * exp2(past.z / n.x), 1);
+    float moved = n.z > ROOM_MOST_PAST * n.x ? eased(ROOM_JUMPS) * past.x / n.z
+        : n.w > ROOM_MOST_PAST * n.x ? eased(ROOM_FALLS) * past.y / n.w : eased(ROOM_SETTLES) * n.y / n.x;
+    return float4(lerp(colour, now, eased(ROOM_SETTLES)) * exp2(was + moved), 1);
+}
+#endif
+
 // Once a frame, for every probe: the held means from what the probes' ways ended on last frame, the sky cube's levels,
 // the clock. Where most of the surfaces that stay in view have, from one frame to the next, clearly more or less light
 // than is kept for them (a fifth on the mean, `KEPT_CHANGE` at most each), and still have it after a flash's time, a light
@@ -248,6 +299,12 @@ void kept_means(uint gi : SV_GroupIndex)
     if (gi == 0) kept_view = 0;
     uint view = 0;
 #endif
+#ifdef SIMPLE_ROOM
+    uint room_word = ROOM_WAYS_AT + room_way() * 32;
+    float4 room_old = asfloat(sky.Load4(room_word));
+    float room_at = room_old.w > 0 ? log2(max(dot(room_old.rgb, LUMA), 1e-12)) : 0;
+    float4 room_n = 0, room_far = 0, room_colour = 0;
+#endif
     GroupMemoryBarrierWithGroupSync();
     for (uint i = gi; i < KEPT_PROBES; i += 64) {
         uint2 w = sky.Load2(KEPT_PROBES_AT + i * 8);
@@ -257,6 +314,16 @@ void kept_means(uint gi : SV_GroupIndex)
 #endif
         if (w.y == 1) o += float4(un_e5(w.x), 1);
         if (w.y == 2) s += float4(un_e5(w.x), 1);
+#ifdef SIMPLE_ROOM
+        if (w.y == 2) {
+            // (One without any light counts too: a room goes dark with its lamp.)
+            float room_l = max(dot(un_e5(w.x), LUMA), 1e-7);
+            float at = log2(room_l), off = at - room_at;
+            room_n += float4(1, clamp(off, -1, 1), off > ROOM_PAST ? 1 : 0, off < -ROOM_UNDER ? 1 : 0);
+            room_far += float4(off > ROOM_PAST ? off : 0, off < -ROOM_UNDER ? off : 0, at, 0);
+            room_colour.rgb += un_e5(w.x) / room_l * (room_old.w > 0 ? saturate(2 - exp2(off - 1)) : 1);
+        }
+#endif
         if ((w.y & 2) != 0) rooms = 1;
     }
 #ifdef SIMPLE_GLARE
@@ -265,11 +332,21 @@ void kept_means(uint gi : SV_GroupIndex)
     if (rooms != 0) InterlockedOr(kept_rooms, 1);
     kept_out[gi] = o;
     kept_in[gi] = s;
+#ifdef SIMPLE_ROOM
+    room_held[gi] = room_n;
+    room_past[gi] = room_far;
+    room_hue[gi] = room_colour;
+#endif
     GroupMemoryBarrierWithGroupSync();
     for (uint w = 32; w > 0; w >>= 1) {
         if (gi < w) {
             kept_out[gi] += kept_out[gi + w];
             kept_in[gi] += kept_in[gi + w];
+#ifdef SIMPLE_ROOM
+            room_held[gi] += room_held[gi + w];
+            room_past[gi] += room_past[gi + w];
+            room_hue[gi] += room_hue[gi + w];
+#endif
         }
         GroupMemoryBarrierWithGroupSync();
     }
@@ -286,6 +363,34 @@ void kept_means(uint gi : SV_GroupIndex)
     for (uint m = 0; m < 2; m++) {
         float4 sum = m == 0 ? kept_out[0] : kept_in[0];
         float4 old = asfloat(sky.Load4(KEPT_HELD + m * 16));
+#ifdef SIMPLE_ROOM
+        if (m == 1) {
+            // (At a cut the probes are of the view before; one that is kept on screen while a light is switched goes by itself.)
+            bool none = (hygiene & HY_RESET) != 0, switched = abs(asfloat(sky.Load(KEPT_CLOCK + 8))) >= 4;
+            float4 mean = 0;
+            float levels_of = 0;
+            for (uint way = 0; way < ROOM_WAYS; way++) {
+                uint word = ROOM_WAYS_AT + way * 32;
+                bool here = word == room_word;
+                if (none || (switched && !here)) sky.Store4(word, uint4(0, 0, 0, 0));
+                else if (here && sum.w > 0) {
+                    float4 seen = room_settled(room_old, room_held[0], room_past[0], room_hue[0].rgb);
+                    float s = dot(seen.rgb, LUMA), given = dot(old.rgb, LUMA), had = asfloat(sky.Load(word + 28));
+                    float first = old.w > 0 ? clamp(s - ROOM_ROUND * given, 0.4 * (1 - ROOM_ROUND) * s, 2 * (1 - ROOM_ROUND) * s) : (1 - ROOM_ROUND) * s;
+                    sky.Store(word + 28, asuint(room_old.w > 0 ? lerp(had, first, eased(0.2)) : first));
+                    sky.Store4(word, asuint(seen));
+                    sky.Store3(word + 16, asuint(eye()));
+                }
+                float4 l = asfloat(sky.Load4(word));
+                float3 stood = asfloat(sky.Load3(word + 16));
+                float most = dot(l.rgb, LUMA), counts = l.w > 0 && most > 1e-9 && most < 1e20 ? 1 - smoothstep(ROOM_STEPS.x, ROOM_STEPS.y, distance(eye(), stood)) : 0;
+                if (counts > 0) mean += float4(l.rgb / most, 1) * counts, levels_of += log2(max(asfloat(sky.Load(word + 28)) / (1 - ROOM_ROUND), 1e-9)) * counts;
+            }
+            if (none) sky.Store4(KEPT_HELD + 16, uint4(0, 0, 0, 0));
+            else if (sum.w > 0 && mean.w > 0) sky.Store4(KEPT_HELD + 16, asuint(float4(mean.rgb / mean.w * exp2(levels_of / mean.w), 1)));
+            continue;
+        }
+#endif
         if (!(sum.w > 0)) continue;
         float3 now = sum.rgb / sum.w;
         float3 kept = old.w > 0 && all(abs(old) < 1e30) ? lerp(old.rgb, now, (hygiene & HY_RESET) != 0 ? 0.5 : eased(0.4)) : now;
@@ -314,6 +419,9 @@ void kept_means(uint gi : SV_GroupIndex)
             sky.Store(KEPT_CLOCK + 4, uint(t.x / 8));
             sky.Store4(KEPT_HELD, uint4(0, 0, 0, 0));
             sky.Store4(KEPT_HELD + 16, uint4(0, 0, 0, 0));
+#ifdef SIMPLE_ROOM
+            for (uint gone = 0; gone < ROOM_WAYS; gone++) sky.Store4(ROOM_WAYS_AT + gone * 32, uint4(0, 0, 0, 0));
+#endif
             sky.Store(KEPT_DROPPED, sky.Load(KEPT_DROPPED) + 1);
         }
         sky_was.x = sky_was.x > 0 && !skipped ? exp2(lerp(log2(sky_was.x), log2(sky_now), eased(0.1))) : sky_now;
@@ -561,6 +669,10 @@ void kept_air(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         // (There is one held mean for all rooms, that of what is in view: of a dim room seen from a bright one, the bright
         // one's. So it counts less the more a place knows of its own surroundings.)
         float n_held = 4 * saturate(1 - sum.w / KEPT_OWN_WAYS);
+#ifdef SIMPLE_ROOM
+        // (No level yet, after a cut: the ways that are known, alone.)
+        if (!(held.w > 0)) n_held = sum.w > 0 ? 0 : 1;
+#endif
         air_mean = float4((sum.rgb + n_held * (all(abs(held.rgb) < 1e30) ? held.rgb : 0)) / (sum.w + n_held), sum.w);
 #else
         air_mean = float4((sum.rgb + 4 * (all(abs(held.rgb) < 1e30) ? held.rgb : 0)) / (sum.w + 4), sum.w);
@@ -636,6 +748,16 @@ groupshared float air_weight[64];
 groupshared uint air_of[64];
 groupshared float3 air_faces[6];
 groupshared float air_got;
+#ifdef SIMPLE_ROOM
+groupshared float3 air_plain[6];    // the air's own light, which the level is made of
+// What a side in a room has: the room's level, and only so much of its own difference from that (as a power, colour by
+// colour; 0: every side the level). All of the level, not `KEPT_SHARE` of it: it is made of logarithms and lies under the mean, so
+// that our own light in it cannot grow over surfaces that keep a part of it.
+float3 room_filled(float3 own, float3 level) {
+    level = max(level, 1e-9);
+    return level * pow(clamp(own / level, 1.0 / 1024, 1024), SIMPLE_ROOM_OWN) / KEPT_SHARE;
+}
+#endif
 #ifdef SIMPLE_STEADY
 groupshared float air_far;   // how far a surface goes over to the light of the place
 #endif
@@ -730,6 +852,10 @@ void air_face(uint gi, bool inside) {
     }
 #endif
     air_faces[gi] = all_w > 0 ? sum / all_w : all(abs(held.rgb) < 1e30) ? held.rgb : 0;
+#ifdef SIMPLE_ROOM
+    air_plain[gi] = air_faces[gi];
+    if (inside && held.w > 0 && dot(held.rgb, LUMA) > 1e-9 && all(abs(held.rgb) < 1e30)) air_faces[gi] = room_filled(air_faces[gi], held.rgb);
+#endif
     if (gi == 0) air_got = all_w;
 }
 // After them: the light that comes to the surface from `d` (the scene's units).
@@ -756,7 +882,11 @@ void air_told(uint p, bool active, bool inside) {
     if (p % every == 0 && (hygiene & HY_HOLD) == 0) {
         bool known = active && air_got > 0;
         float3 mean = 0;
+#ifdef SIMPLE_ROOM
+        for (uint i = 0; i < 6; i++) mean += air_plain[i] / 6;
+#else
         for (uint i = 0; i < 6; i++) mean += air_faces[i] / 6;
+#endif
 #ifdef SIMPLE_GLARE
         sky.Store2(KEPT_PROBES_AT + p / every * 8, uint2(known ? e5(mean) : 0, active ? (inside ? 2 : 1) | (known ? 0 : 4) | (told_near ? TOLD_NEAR : 0) : 0));
 #else

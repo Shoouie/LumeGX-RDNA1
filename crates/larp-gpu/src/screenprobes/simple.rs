@@ -155,7 +155,7 @@ fn to_say(count: u32, said: u32, ago: Option<std::time::Duration>) -> bool {
 
 /// The simple light's text, that of the light it keeps by place among it.
 pub(super) fn source() -> String {
-    format!("{}{}{}", mended(), glare::define(glare::on()), text(signs(), steady::on(), steady::log()))
+    format!("{}{}{}{}", mended(), glare::define(glare::on()), room::define(room::own()), text(signs(), steady::on(), steady::log()))
 }
 /// The same without the mends: with [`signs`], with [`steady`]'s part, with its count of the levels.
 fn text(signs: bool, on: bool, log: bool) -> String {
@@ -179,6 +179,7 @@ pub(super) fn pipe(device: &ID3D12Device, pass: &Pass) -> Option<&'static ID3D12
 }
 
 pub(super) mod glare;
+mod room;
 pub(super) mod steady;
 
 #[cfg(test)]

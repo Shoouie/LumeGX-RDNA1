@@ -17,6 +17,7 @@ larp-game.workspace = true
 larp-achievements.workspace = true
 opus-pure.workspace = true
 zlib-rs.workspace = true
+libdeflate-sys.workspace = true
 blake3.workspace = true
 tracing.workspace = true
 larp-tracy.workspace = true

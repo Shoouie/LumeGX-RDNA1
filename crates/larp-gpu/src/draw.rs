@@ -5539,7 +5539,7 @@ impl State {
             self.host_heaps = [0; 2];
             self.host_roots = [0; 2];
         }
-        if compute || crate::cardzones::draws_by_pipeline() {
+        if compute || p.apart || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
         } else {
             // (For a lost card alone the first pipeline says more than the targets' size, and is a name kept.)
@@ -10981,9 +10981,15 @@ impl State {
             // records into a place of a scratch buffer.
             // (Bounded all the same: the draws of a short list, and with
             // `LARP_INDIRECT_CLAMP=1` every such record.)
-            let alone = matches!(kind, DRAW | INDEXED)
+            let alone = (matches!(kind, DRAW | INDEXED) || kind == DISPATCH && parts.is_none())
                 .then(|| crate::indirect::alone(p.stages.iter().map(|stage| stage.shader.hash.as_str())))
                 .flatten();
+            // Their records as they are, for the report of a lost card.
+            if alone.is_some()
+                && let Some(which) = crate::indirect::looked(p.stages.iter().map(|stage| stage.shader.hash.as_str()))
+            {
+                crate::indirect::keep_record(list, which, (&args.buffer, offset), if kind == DISPATCH { 3 } else { 4 });
+            }
             let all = (alone.is_some() || parts.is_none() && kind != MESH && crate::indirect::clamp_all())
                 .then(|| {
                     let count = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));

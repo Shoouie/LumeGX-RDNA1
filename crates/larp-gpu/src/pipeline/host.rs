@@ -1059,6 +1059,8 @@ pub(crate) struct HostPipeline {
     pub(crate) quad_stage: bool,
     /// Shades a mirror's picture (`crate::screenprobes::mirrorroom`).
     pub(crate) mirror: bool,
+    /// Its draws have a mark of their own for a lost card (`crate::indirect::skin_list_bound`).
+    pub(crate) apart: bool,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
@@ -1199,6 +1201,7 @@ impl HostPipeline {
             dynamic_bias: false,
             quad_stage: false,
             mirror: false,
+            apart: false,
             card_name: std::sync::OnceLock::new(),
             records: None,
         }
@@ -1720,6 +1723,7 @@ impl HostPipeline {
                 dynamic_bias: false,
                 quad_stage: false,
                 mirror: false,
+                apart: false,
                 card_name: std::sync::OnceLock::new(),
                 records: None,
             });
@@ -1805,6 +1809,7 @@ impl HostPipeline {
                 dynamic_bias: g.dynamic_bias,
                 quad_stage: quad_stage.is_some(),
                 mirror: false,
+                apart: false,
                 card_name: std::sync::OnceLock::new(),
                 records: None,
             });
@@ -1935,6 +1940,7 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
+        let apart = crate::indirect::skin_list_bound() && bound.iter().any(|s| s.shader.hash == crate::indirect::GLOW);
         let mirror = bound.iter().any(|s| crate::screenprobes::mirrorroom::shades(&s.shader.hash));
         Some(HostPipeline {
             compute: false,
@@ -1952,6 +1958,7 @@ impl HostPipeline {
             dynamic_bias: g.dynamic_bias,
             quad_stage: quad_stage.is_some(),
             mirror,
+            apart,
             card_name: std::sync::OnceLock::new(),
             records: None,
             state: {

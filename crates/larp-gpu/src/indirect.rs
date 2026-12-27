@@ -252,6 +252,21 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // the list would run empty)
         cost = split ? 0u : g.x * g.y * g.z * 64u;
         groups = g;
+        if (alone) {
+            // Whole or not at all, as the draws bounded alone above: more than a dispatch may have
+            // in one dimension, or in all, is no count of the title's.
+            groups = given;
+            cost = 0u;
+            if (max(given.x, max(given.y, given.z)) > 65535u || (given.z != 0u && given.x * given.y > GROUPS / given.z)) {
+                groups = uint3(0u, 0u, 0u);
+                uint earlier;
+                InterlockedAdd(budget[12], 1u, earlier);
+                if (earlier == 0u) {
+                    budget[13] = given.x; budget[14] = given.y; budget[15] = given.z; budget[16] = 0u;
+                    budget[17] = per_part;
+                }
+            }
+        }
     } else if (active) {
         // Mesh dispatches: the console's are one-dimensional.
         uint3 g = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
@@ -841,8 +856,57 @@ pub(crate) fn clamp_all() -> bool {
 /// `WINDOW_CULLING`): four players' RX 5000 stopped among four works of which it was one, far more often
 /// than the little those take would have it. Not shown to be the cause, and no bound of it is free, as only
 /// the card knows the count: on those cards alone ([`windows_wanted`]).
-const ALONE: &[(&str, &str)] = &[("456f02b52910aabc", "the depth of field's tiles"), (WINDOWS, "the distant windows")];
+///
+/// The rest is one list, where nine RX 5000 stopped: the light under skin, whose two dispatches take their
+/// groups from counters the card adds to, and behind it the glow of the same distant windows ([`GLOW`]), drawn
+/// by records the same culling adds to. One card's own record of its commands stood at the first of those draws,
+/// and one player's log has ten records of [`WINDOWS`] left out in a frame, with fractions where the counts
+/// belong: what was in that memory was not the draw's. On an RX 5000 alone ([`skin_list_bound`]).
+const ALONE: &[(&str, &str)] = &[
+    ("456f02b52910aabc", "the depth of field's tiles"),
+    (WINDOWS, "the distant windows"),
+    (SKIN_TILES, "the light under skin, its tiles"),
+    (SKIN_SPREAD, "the light under skin, its spread"),
+    (GLOW, "the distant windows' glow"),
+];
 pub(crate) const WINDOWS: &str = "81749e9de9a48b7b";
+const SKIN_TILES: &str = "e3730d3d043e0d90";
+const SKIN_SPREAD: &str = "139e01b0f71621d9";
+/// The distant windows once more, on the lit picture; [`WINDOWS`] is their light before that.
+pub(crate) const GLOW: &str = "5661fc67ffeefd94";
+/// Where in [`ALONE`] the works of [`skin_list_bound`] begin.
+const SKIN_FROM: usize = 2;
+
+/// Whether the works of the list of the light under skin are bounded, told of and marked:
+/// `LARP_SKIN_LIST_BOUND`, where it says 0 or 1; else on an RX 5000 (`rdna1`).
+fn skin_list_wanted(set: Option<&str>, rdna1: bool) -> bool {
+    match set.map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => rdna1,
+    }
+}
+
+/// [`skin_list_wanted`] here, chosen once.
+pub(crate) fn skin_list_bound() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let set = std::env::var("LARP_SKIN_LIST_BOUND").ok();
+        let rdna1 = crate::host::host().is_some_and(|h| h.caps.amd_generation == Some(crate::amdgen::AmdGen::Rdna1));
+        let on = skin_list_wanted(set.as_deref(), rdna1);
+        if on || set.is_some() {
+            tracing::info!(
+                on,
+                bounded = on && clamped() != Which::Nothing,
+                rx_5000 = rdna1,
+                set = set.as_deref().unwrap_or("-"),
+                "indirect works: the light under skin and the distant windows' glow are bounded alone and marked \
+                 (LARP_SKIN_LIST_BOUND; not bounded with LARP_INDIRECT_CLAMP=0)"
+            );
+        }
+        on
+    })
+}
 
 /// Whether the distant windows' draw is bounded: `LARP_WINDOWS_BOUND`, where it says 0 or 1; else on an
 /// RX 5000 (`rdna1`), or `learned` from losses there ([`crate::losslearned`]).
@@ -877,6 +941,25 @@ fn windows_bound() -> bool {
 /// The indirect dispatch whose sizes a lost card's report tells: two RX 5000 cards stopped at it, and nothing
 /// said how many groups they had been given.
 pub(crate) const SIZES_OF: &str = "ba8d7e9186d13c60";
+/// The works whose records a lost card's report tells, each with a place of its own in a list's words
+/// (`crate::cardmarks`): [`SIZES_OF`], and with [`skin_list_bound`] those of that list.
+pub(crate) const LOOKED: [&str; 4] = [SIZES_OF, SKIN_TILES, SKIN_SPREAD, GLOW];
+
+/// The place in [`LOOKED`] of an indirect work of these programs that is not [`SIZES_OF`], where its record is kept.
+pub(crate) fn looked<'a>(mut programs: impl Iterator<Item = &'a str>) -> Option<usize> {
+    if !skin_list_bound() || !sizes_kept() {
+        return None;
+    }
+    programs.find_map(|hash| LOOKED.iter().skip(1).position(|l| *l == hash)).map(|k| k + 1)
+}
+
+/// In `list`, before the record at `src` of [`LOOKED`]'s work `which` is bounded and run: its first `words`
+/// words, as the title and the card made them, are copied where they can be read after a lost card.
+pub(crate) fn keep_record(list: &HostList, which: usize, src: (&ID3D12Resource, u64), words: u32) {
+    if let Some(to) = crate::cardzones::card_marks(list).sizes(which) {
+        copy_record(list.list(), to, src, words, None);
+    }
+}
 /// Where that program has the counters its sizes are made of, unordered: slot and entry of the table; and the
 /// byte of the one that counts its work.
 const COUNTERS_IN: (u8, u32) = (1, 15);
@@ -913,13 +996,25 @@ pub(crate) fn counters_in<'a>(views: &'a [(&'static str, u8, u32, crate::descrip
 /// for (`b957ea3d24638c72`, which may run beside it, comes after). The dispatch waits for the two copies: they
 /// must have landed if it hangs.
 pub(crate) fn keep_sizes(list: &HostList, src: (&ID3D12Resource, u64), counters: Option<(&ID3D12Resource, u64)>) {
-    if let Some(to) = crate::cardzones::card_marks(list).sizes() {
+    if let Some(to) = crate::cardzones::card_marks(list).sizes(0) {
         copy_sizes(list.list(), to, src, counters);
     }
 }
 
 /// [`keep_sizes`] into the buffer `words` at byte `at`.
-pub(crate) fn copy_sizes(l: &ID3D12GraphicsCommandList, (words, at): (&ID3D12Resource, u64), src: (&ID3D12Resource, u64), counters: Option<(&ID3D12Resource, u64)>) {
+pub(crate) fn copy_sizes(l: &ID3D12GraphicsCommandList, to: (&ID3D12Resource, u64), src: (&ID3D12Resource, u64), counters: Option<(&ID3D12Resource, u64)>) {
+    copy_record(l, to, src, 3, counters);
+}
+
+/// The record's first `count` words, at most four, to the buffer `words` at byte `at`; and behind three of them
+/// the counter of `counters`.
+pub(crate) fn copy_record(
+    l: &ID3D12GraphicsCommandList,
+    (words, at): (&ID3D12Resource, u64),
+    src: (&ID3D12Resource, u64),
+    count: u32,
+    counters: Option<(&ID3D12Resource, u64)>,
+) {
     let Ok(list7) = l.cast::<ID3D12GraphicsCommandList7>() else { return };
     let given = |sync: D3D12_BARRIER_SYNC, access: D3D12_BARRIER_ACCESS| {
         [
@@ -933,7 +1028,8 @@ pub(crate) fn copy_sizes(l: &ID3D12GraphicsCommandList, (words, at): (&ID3D12Res
     let wrote = D3D12_GLOBAL_BARRIER {
         SyncBefore: D3D12_BARRIER_SYNC_COPY,
         AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
-        SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        // (Behind a record of the skin's list a draw may come, with no dispatch of ours before it.)
+        SyncAfter: if count == 3 { D3D12_BARRIER_SYNC_COMPUTE_SHADING } else { D3D12_BARRIER_SYNC_ALL },
         AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
     };
     let (before, behind) = ([record[0], counter[0]], [record[1], counter[1], wrote]);
@@ -946,7 +1042,7 @@ pub(crate) fn copy_sizes(l: &ID3D12GraphicsCommandList, (words, at): (&ID3D12Res
     // dispatch, and the marks' memory, which stays.
     unsafe {
         list7.Barrier(&[group(&before)]);
-        l.CopyBufferRegion(words, at, src.0, src.1, 12);
+        l.CopyBufferRegion(words, at, src.0, src.1, u64::from(count.min(4)) * 4);
         if let Some((buffer, begins)) = counters {
             l.CopyBufferRegion(words, at + 12, buffer, begins + COUNTED_AT, 4);
         }
@@ -954,13 +1050,14 @@ pub(crate) fn copy_sizes(l: &ID3D12GraphicsCommandList, (words, at): (&ID3D12Res
     }
 }
 
-/// Which of [`ALONE`] the draw of a pipeline of these programs is, if it is bounded alone.
+/// Which of [`ALONE`] the draw or dispatch of a pipeline of these programs is, if it is bounded alone.
 pub(crate) fn alone<'a>(programs: impl Iterator<Item = &'a str>) -> Option<u32> {
-    alone_of(programs, windows_bound()).filter(|_| clamped() != Which::Nothing)
+    alone_of(programs, windows_bound(), skin_list_bound()).filter(|_| clamped() != Which::Nothing)
 }
 
-fn alone_of<'a>(mut programs: impl Iterator<Item = &'a str>, windows: bool) -> Option<u32> {
-    let of = programs.find_map(|hash| ALONE.iter().position(|a| a.0 == hash))?;
+fn alone_of<'a>(mut programs: impl Iterator<Item = &'a str>, windows: bool, skin: bool) -> Option<u32> {
+    let list = if skin { ALONE } else { &ALONE[..SKIN_FROM] };
+    let of = programs.find_map(|hash| list.iter().position(|a| a.0 == hash))?;
     (ALONE[of].0 != WINDOWS || windows).then_some(of as u32)
 }
 
@@ -991,16 +1088,22 @@ pub(crate) fn bound_alone(
 /// A list's last run left out `records` draws of [`ALONE`], `first` the first one's words, `of` which
 /// of them it was: said once for each, with the values.
 pub(crate) fn left_out(records: u32, first: [u32; 4], of: u32) {
-    if let Some(said) = said_of(records, first)
-        && let Some((program, what)) = ALONE.get(of as usize)
+    if let Some((program, what)) = ALONE.get(of as usize)
+        && let Some(said) = said_of(records, first, [SKIN_TILES, SKIN_SPREAD].contains(program))
     {
         static ONCE: [std::sync::Once; ALONE.len()] = [const { std::sync::Once::new() }; ALONE.len()];
         ONCE[of as usize].call_once(|| tracing::warn!(program, "{what}: {said}"));
     }
 }
 
-fn said_of(records: u32, [count, instances, first, next]: [u32; 4]) -> Option<String> {
+fn said_of(records: u32, [count, instances, first, next]: [u32; 4], dispatch: bool) -> Option<String> {
     (records > 0).then(|| {
+        if dispatch {
+            return format!(
+                "indirect dispatch left out: its record asks for more groups than one may have ({records} so; the \
+                 first: {count:#x} x {instances:#x} x {first:#x})"
+            );
+        }
         format!(
             "indirect draw left out: its record asks for more than any draw of the game's, as one nothing wrote \
              does ({records} so; the first: count {count:#x}, instances {instances:#x}, then {first:#x}, {next:#x})"
@@ -1882,6 +1985,20 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
     }
 }
 
+/// For a measurement: what a work of the skin's list has recorded before it, on `device`. The record lies in the
+/// first buffer, its bounded copy goes to the second at the byte given, the kept words to the third.
+#[cfg(test)]
+pub(crate) fn guard_on(device: &ID3D12Device) -> impl Fn(&ID3D12GraphicsCommandList, &ID3D12Resource, (&ID3D12Resource, u64), &ID3D12Resource) {
+    let c = make_for(device).expect("the clamp");
+    move |l, src, (dst, at), kept| {
+        copy_record(l, (kept, 1 << 16), (src, 0), 4, None);
+        // SAFETY: a plain query of a live buffer.
+        let budget = unsafe { dst.GetGPUVirtualAddress() } + (1 << 15);
+        assert!(record_clamp_at(&c, l, (dst, at), budget, (src, 0), None, (0, 16, 1), BY_ITSELF, [4, 0, 0, 0, 0, 0, 0, 0, 0]));
+        crate::barriers::wait_on(&l.cast().expect("a list"), crate::barriers::Wait::ClampAfter);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2375,8 +2492,51 @@ mod tests {
             assert_eq!(budget[12..17], [1, x, draw[1], draw[2], draw[3]], "{draw:?}");
             assert_eq!(budget[17], 0, "the first program's");
         }
-        assert_eq!(said_of(0, [0; 4]), None);
-        assert!(said_of(1, [6, NONE, 0, 1]).is_some_and(|s| s.contains("count 0x6, instances 0xffffffff, then 0x0, 0x1")));
+        assert_eq!(said_of(0, [0; 4], false), None);
+        assert!(said_of(1, [6, NONE, 0, 1], false).is_some_and(|s| s.contains("count 0x6, instances 0xffffffff, then 0x0, 0x1")));
+    }
+
+    /// A dispatch bounded alone is the title's to the bit or runs nothing, and the log line has its groups.
+    fn dispatches_bounded_alone(device: &ID3D12Device) {
+        for given in [[1, 1, 1], [32_400, 1, 1], [65_535, 1, 1], [0, 1, 1], [7, 0, 1], [1_024, 1_024, 1]] {
+            let (got, budget) = clamped_on(device, (2, 12), &given, BY_ITSELF, 0);
+            assert_eq!((got, budget[0], budget[12]), (given.to_vec(), 0, 0), "{given:?}: the title's");
+        }
+        for given in [[u32::MAX; 3], [65_536, 1, 1], [0xb994_e5d6, 0x3f5f_aabd, 0x402d_a600], [1, u32::MAX, 1], [65_535, 65_535, 1], [2_048, 1_024, 1]] {
+            let (got, budget) = clamped_on(device, (2, 12), &given, BY_ITSELF, 0);
+            assert_eq!(got, [0; 3], "{given:?}: nothing");
+            assert_eq!((budget[12], &budget[13..17]), (1, &[given[0], given[1], given[2], 0][..]), "{given:?}");
+        }
+        // What the player's log had in the place of a draw.
+        let (got, budget) = clamped_on(device, (0, 16), &[0xb994_e5d6, 0x3f5f_aabd, 0x402d_a600, 0x3f58_03de], BY_ITSELF, 0);
+        assert_eq!((&got[..2], budget[12]), (&[0, 0][..], 1));
+    }
+
+    #[test]
+    fn a_dispatch_bounded_alone_is_the_titles_or_none() {
+        let _one = crate::softdevice::one();
+        dispatches_bounded_alone(&software_device());
+        assert!(said_of(2, [9, 1, 1, 0], true).is_some_and(|s| s.ends_with("(2 so; the first: 0x9 x 0x1 x 0x1)")));
+    }
+
+    #[test]
+    #[ignore = "a check on the card"]
+    fn a_dispatch_bounded_alone_is_the_titles_or_none_on_the_card() {
+        dispatches_bounded_alone(&crate::softdevice::card());
+    }
+
+    #[test]
+    fn the_skins_list_is_bounded_on_an_rx_5000_unless_told() {
+        for (set, rdna1, on) in [(None, true, true), (None, false, false), (Some("0"), true, false), (Some(" 1 "), false, true), (Some("auto"), true, true)] {
+            assert_eq!(skin_list_wanted(set, rdna1), on, "{set:?} {rdna1}");
+        }
+        for (k, (hash, _)) in ALONE.iter().enumerate().skip(SKIN_FROM) {
+            assert_eq!([false, true].map(|skin| alone_of([*hash].into_iter(), true, skin)), [None, Some(k as u32)]);
+            // (One that runs in parts is not looked at.)
+            assert_eq!(bounded(hash), Some(Bound::Unread), "{hash}");
+            assert_eq!(parts_of(hash, || Some([3840, 2160])), 1, "{hash}");
+        }
+        assert_eq!(LOOKED[1..], [ALONE[SKIN_FROM].0, ALONE[SKIN_FROM + 1].0, GLOW]);
     }
 
     #[test]
@@ -2394,7 +2554,7 @@ mod tests {
             Which::Nothing,
             Which::All
         ]);
-        let of = |programs: &[&'static str], windows| alone_of(programs.iter().copied(), windows);
+        let of = |programs: &[&'static str], windows| alone_of(programs.iter().copied(), windows, false);
         assert_eq!(of(&["e732a8b4bea4c0dd"], true), None);
         assert_eq!(of(&["e732a8b4bea4c0dd", "456f02b52910aabc"], false), Some(0));
         assert_eq!([false, true].map(|on| of(&[WINDOWS, "cd20e83400000000"], on)), [None, Some(1)]);
@@ -2420,7 +2580,7 @@ mod tests {
     fn the_distant_windows_are_left_as_they_were_on_every_card_but_rx_5000() {
         use crate::amdgen::{AmdGen, of_ids};
         let rx_5000 = |vendor, device| of_ids(Some((vendor, device))) == Some(AmdGen::Rdna1);
-        let bounded = |rdna1, learned| alone_of([WINDOWS].into_iter(), windows_wanted(None, rdna1, learned));
+        let bounded = |rdna1, learned| alone_of([WINDOWS].into_iter(), windows_wanted(None, rdna1, learned), false);
         for (device, card) in [(0x731f, "RX 5700 XT"), (0x7340, "RX 5500 XT"), (0x7360, "Navi 12")] {
             assert!(rx_5000(0x1002, device), "{card}");
             assert_eq!(bounded(rx_5000(0x1002, device), false), Some(1), "{card}");

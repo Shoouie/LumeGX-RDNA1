@@ -154,21 +154,58 @@ pub(crate) fn number(resource: &ID3D12Resource) -> Option<u64> {
     })
 }
 
-/// View slot `slot` takes something else than `old`.
-pub(crate) fn slot_let_go(slot: u32, old: &ID3D12Resource) {
+/// The last view slot that held a texture, kept with the texture while its owner has it: a slot that takes
+/// something else writes it here, not in the book, which hears of it once, from the owner's letting go.
+#[derive(Default)]
+pub(crate) struct LastSlot {
+    /// The slot, and one; 0: none.
+    slot: AtomicU64,
+    when: [AtomicU64; 3],
+    /// The owner has let go: from here on the book is told.
+    over: std::sync::atomic::AtomicBool,
+}
+
+impl LastSlot {
+    /// False: the owner has let go. (One that lets go in the same moment may miss this slot in its report.)
+    fn note(&self, slot: u32, when: When) -> bool {
+        if self.over.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        for (to, n) in self.when.iter().zip([when.frame, when.started, when.finished]) {
+            to.store(n, Relaxed);
+        }
+        self.slot.store(u64::from(slot) + 1, std::sync::atomic::Ordering::Release);
+        true
+    }
+
+    fn end(&self) -> Option<(u32, When)> {
+        self.over.store(true, std::sync::atomic::Ordering::Release);
+        let slot = self.slot.load(std::sync::atomic::Ordering::Acquire).checked_sub(1)?;
+        let [frame, started, finished] = self.when.each_ref().map(|n| n.load(Relaxed));
+        Some((slot as u32, When { frame, started, finished }))
+    }
+}
+
+/// View slot `slot` takes something else than `old`; `last`: the note the texture has with it.
+pub(crate) fn slot_let_go(slot: u32, old: &ID3D12Resource, last: Option<&LastSlot>) {
     if on()
+        && !last.is_some_and(|last| last.note(slot, When::now()))
         && let Some(number) = number_of(old)
     {
         book().row(number).slot = Some((slot, When::now()));
     }
 }
 
-/// `texture`'s owner has no more use for it.
-pub(crate) fn owner_let_go(texture: &ID3D12Resource) {
+/// `texture`'s owner has no more use for it; `last`: its note of the last slot.
+pub(crate) fn owner_let_go(texture: &ID3D12Resource, last: Option<&LastSlot>) {
     if on()
         && let Some(number) = number_of(texture)
     {
-        book().row(number).let_go = Some(When::now());
+        let slot = last.and_then(LastSlot::end);
+        let mut book = book();
+        let row = book.row(number);
+        row.let_go = Some(When::now());
+        row.slot = slot.or(row.slot);
     }
 }
 
@@ -228,6 +265,15 @@ mod tests {
         assert_eq!(b.said("a heap"), None);
         assert_eq!(b.said("unnamed"), None);
         assert!(b.sent.is_empty(), "a reset list is forgotten");
+    }
+
+    #[test]
+    fn the_last_slot_is_kept_with_the_texture_until_its_owner_lets_go() {
+        let last = LastSlot::default();
+        assert_eq!(LastSlot::default().end(), None, "in no slot");
+        assert!(last.note(0, at(1)) && last.note(41, at(3)));
+        assert_eq!(last.end(), Some((41, at(3))));
+        assert!(!last.note(42, at(4)), "after its owner the book is told");
     }
 
     #[test]

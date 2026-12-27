@@ -33,7 +33,7 @@ GPL.
 projects, which stay under their authors' own terms.)
 
 Builds made with the FidelityFX SDK's files (patches/README.md) contain changed
-versions of two frame interpolation shaders of the AMD FidelityFX SDK, which is
+versions of frame interpolation shaders of the AMD FidelityFX SDK, which is
 under this license:
 
 This file is part of the FidelityFX SDK.

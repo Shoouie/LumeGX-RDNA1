@@ -490,7 +490,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR makes one, MVFG up to three). With the frame generator mvfg also any step from 1.1x, and auto 30, 40 or 60: as many as it takes for that many pictures a second. Motion looks smoother, but the controls answer later. Needs DLSS or FSR upscaling.",
+        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR makes one, MVFG up to three). With the frame generator mvfg also any step from 1.1x; with mvfg, and fsr where it runs as version 3.1.6, also auto 30, 40 or 60: as many as it takes for that many pictures a second. Motion looks smoother, but the controls answer later. Needs DLSS or FSR upscaling.",
         target: Target::FrameGeneration,
         // Pictures to each frame, or from 10 up the pictures a second to reach
         // (`larp_gpu::dlssfg::ask_rate`). In the order of the F10 menu's slider.

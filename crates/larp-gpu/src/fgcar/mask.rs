@@ -21,7 +21,10 @@ const UNDER: usize = 6;
 const PASSES: usize = 7;
 
 /// Rounds of spreading the mark along rows, then columns.
-const SPREADS: usize = 4;
+pub(crate) const SPREADS: usize = 4;
+/// The same for pictures of any moment ([`crate::fsrfg`]): on recorded drives (`dr_0`, `road_0`, `lane_0` and
+/// `m_0`, 308 frames) one round gave the same pictures but for 0.1 points of the pixels.
+pub(crate) const SPREADS_MOMENT: usize = 1;
 /// The longest line a spread takes (1024 threads of 4 pixels).
 const LONGEST: u32 = 4096;
 
@@ -220,6 +223,8 @@ pub(crate) struct Inputs<'a> {
     pub reset: bool,
     /// Vertical field of view, in radians.
     pub fov: f32,
+    /// [`SPREADS`] or [`SPREADS_MOMENT`].
+    pub spreads: usize,
 }
 
 fn sane_fov(fov: f32) -> bool {
@@ -407,7 +412,7 @@ impl Mask {
             };
             dispatch(NEAREST, groups[0], groups[1]);
             dispatch(MARK, groups[0], groups[1]);
-            for _ in 0..SPREADS {
+            for _ in 0..f.spreads {
                 dispatch(ROWS, self.size[1], 1);
                 dispatch(COLUMNS, self.size[0], 1);
             }

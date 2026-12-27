@@ -18,6 +18,9 @@
 //!   edge interpolated instead of a flat line (`patches/fsr3-car-low-fps.patch`).
 //!   Only with the car fix.
 //!
+//! And the passes for a picture of any moment between two frames, which frame generation
+//! to a frame rate needs ([`crate::fsrfg`], [`crate::fgrate`]; `patches/fsr3-any-moment.patch`).
+//!
 //! Only the generators whose passes [`swap`] knows by checksum (FSR 3.1.6); any
 //! other version, FSR 4's network among them, runs as AMD made it.
 //!
@@ -72,15 +75,16 @@ pub(crate) fn wanted() -> swap::Wanted {
         }
         return swap::Wanted::default();
     }
-    swap::Wanted { car: on(), edge: edge_on(), low_fps: low_fps() }
+    swap::Wanted { car: on(), edge: edge_on(), low_fps: low_fps(), moment: false }
 }
 
-/// Hooks the new host `device` for the fixes that are on, before any other
-/// thread has it. With every fix off, or no folder of AMD's runtime named
-/// (`LARP_FSR_PATH`), it is left alone.
+/// Hooks the new host `device` for the fixes that are on and for pictures of any
+/// moment ([`crate::fsrfg::any_moment`]), before any other thread has it. In a build
+/// without our passes, or with no folder of AMD's runtime named (`LARP_FSR_PATH`), it
+/// is left alone.
 pub(crate) fn prepare(device: &ID3D12Device) {
     let runtime = std::env::var("LARP_FSR_PATH").is_ok_and(|folder| !folder.trim().is_empty());
-    if runtime && wanted().any() {
+    if runtime && (wanted().any() || swap::built()) {
         swap::install(device);
     }
 }

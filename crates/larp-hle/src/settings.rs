@@ -614,7 +614,7 @@ fn most_generated() -> u32 {
 fn offered(def: &Setting, i: usize) -> bool {
     match (def.target, &def.choices[i]) {
         (Target::FrameGenerator, c) if c.text == "helixsr" => larp_gpu::dlssfg::helix_found(),
-        (Target::FrameGeneration, c) if c.value.fract() != 0.0 || c.value >= 10.0 => larp_gpu::dlssfg::makes_any_rate(),
+        (Target::FrameGeneration, c) if c.value.fract() != 0.0 || c.value >= 10.0 => larp_gpu::dlssfg::makes_rate(c.value),
         (Target::FrameGeneration, c) => c.value <= f64::from(most_generated()),
         _ => true,
     }

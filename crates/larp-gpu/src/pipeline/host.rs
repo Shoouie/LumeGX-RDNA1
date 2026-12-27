@@ -840,6 +840,24 @@ pub(crate) struct TablePlan {
 }
 
 impl Plan {
+    /// The plan of a program that reads entries `named` of the table at root parameter 0 through lists.
+    #[cfg(test)]
+    pub(crate) fn of_table(named: &[(u32, larp_shader::ResourceType)]) -> Plan {
+        let used = named.iter().map(|&(k, kind)| larp_shader::UsedResource {
+            kind,
+            root: larp_shader::RootType::Table,
+            table_offset_dwords: 8 * k,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 8,
+            user_data: 0,
+            slot: 0,
+        });
+        let shader = own_pixel(&[]);
+        let empty = shader.translated.get().and_then(Option::as_ref).expect("translated");
+        Plan::of(&Translated { code: super::kept::Code::fixed(Vec::new()), host: empty.host.clone(), used: used.collect(), ..*empty })
+    }
+
     fn of(t: &Translated) -> Plan {
         use larp_shader::RootType;
         use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};

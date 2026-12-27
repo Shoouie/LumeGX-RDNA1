@@ -1212,6 +1212,14 @@ impl Drop for HostHeap {
 }
 
 impl HostHeap {
+    /// The heap view as if made over title memory `[start, end)`, for a test: its places alone.
+    #[cfg(test)]
+    pub(crate) fn heap_view_for_test(&self, start: u64, end: u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.heap_view.0[0].store(start, SeqCst);
+        self.heap_view.0[1].store(end, SeqCst);
+    }
+
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
     pub(crate) fn dynamic(&self, n: u32) -> Option<u32> {

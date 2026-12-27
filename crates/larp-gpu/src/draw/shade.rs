@@ -95,7 +95,7 @@ impl State {
             if (slot.table, slot.described) != (table, described) {
                 (slot.table, slot.described) = (table, described);
                 (slot.built.made, slot.built.prior) = (false, false);
-                slot.direct.published = None;
+                slot.direct.refilled();
             }
         }
     }

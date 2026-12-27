@@ -15415,6 +15415,13 @@ impl HostList {
         self.deferred().textures.insert(key)
     }
 
+    /// How much the list has to do and hold: steps, refreshes, copies held, objects held, textures written.
+    #[cfg(test)]
+    pub(crate) fn steps_for_test(&self) -> [usize; 5] {
+        let d = self.deferred();
+        [d.copies.len(), d.refreshed.len(), d.copies_held.len(), d.held.len(), d.wrote.len()]
+    }
+
     /// Runs `work` when the list is submitted, in order with its copies.
     /// `work` may write title memory (refreshes after it copy again).
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {

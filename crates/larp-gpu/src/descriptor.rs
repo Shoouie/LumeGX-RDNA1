@@ -164,9 +164,21 @@ const SHADER_VISIBLE: u32 = 1;
 
 #[cfg(test)]
 pub(crate) fn test_view_heap() -> Box<Heap> {
+    test_view_heap_of(0, 32)
+}
+
+/// [`test_view_heap`] of `count` records at `start`.
+#[cfg(test)]
+pub(crate) fn test_view_heap_of(start: u64, count: u32) -> Box<Heap> {
     Box::new(Heap { object: Object::new(&FUNCTIONS),
-        desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
-        start: 0, memory: None, host: Default::default(), pending: Default::default() })
+        desc: HeapDesc { kind: VIEWS_KIND, count, flags: SHADER_VISIBLE, nodes: 0 },
+        start, memory: None, host: Default::default(), pending: Default::default() })
+}
+
+/// `heap` among the shader-visible heaps, as its making puts it there.
+#[cfg(test)]
+pub(crate) fn heap_known_for_test(heap: &'static Heap) {
+    shader_heaps_change(|heaps| heaps.push((heap.start, heap.end(), std::ptr::from_ref(heap) as usize)));
 }
 
 /// Shader-visible heaps by address range, for mirroring descriptor writes:

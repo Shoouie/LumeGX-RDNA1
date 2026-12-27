@@ -2300,7 +2300,7 @@ impl SlotTable {
 
     /// Its list and those on its shelf emptied ([`Built::reuse`]), its published list let go.
     fn reuse_lists(&mut self) {
-        self.direct = direct::OnSlot::default();
+        self.direct.reuse();
         self.built.reuse();
         self.shelf.iter_mut().for_each(|b| b.reuse());
     }
@@ -4817,12 +4817,12 @@ impl State {
             (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
             // (Its list is published at its first bind that reads it, `crate::tabledirect`.)
             if crate::tabledirect::on() {
-                at.direct.published = None;
+                at.direct.refilled();
             }
         } else if at.table != handle || at.described == Described::None {
             (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
             if crate::tabledirect::on() {
-                at.direct.published = None;
+                at.direct.refilled();
             }
         }
         set(self.roots(compute), slot, Root::Table(handle));
@@ -11482,10 +11482,13 @@ fn entry_kind(entry: u32) -> ResourceType {
 
 pub(crate) mod published;
 mod direct;
+mod flat;
 mod shade;
 pub(crate) use shade::OwnView;
 #[cfg(test)]
 mod again_tests;
+#[cfg(test)]
+mod flatbench;
 #[cfg(test)]
 mod once_tests;
 

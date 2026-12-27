@@ -3250,6 +3250,36 @@ pub(crate) mod tests {
         }
     }
 
+    /// The first heap slot of the region of staged views.
+    pub(crate) fn region_base() -> u32 {
+        heap().expect("the region").base
+    }
+
+    /// A kept view at heap slot `index` that a use finds to be `texture`, put as its making puts it: of a
+    /// resource, by the entry of its record (`None`), or of placed memory, in the entry `r` carries. No
+    /// host view is made.
+    pub(crate) fn stage_texture(r: Option<&Record>, i: u32, index: u32, texture: super::super::host::TextureUse) -> Record {
+        let r = r.copied().unwrap_or(Record { i, generation: 7, carried: [0; 5] });
+        let (e, generation) = match r.generation >> KIND_SHIFT {
+            0 => (TABLE.entry(i).unwrap(), r.generation),
+            _ => {
+                let (i, generation) = carried_entry(&r).unwrap();
+                (PLACED_TABLE.made(i).unwrap(), generation)
+            }
+        };
+        let mut kept = fake_kept(u64::from(r.generation) << 32 | u64::from(r.i), None);
+        let k = Arc::get_mut(&mut kept).unwrap();
+        k.view = View::Shader(0x7e00_0000_0000 + i as usize * 64, None);
+        k.stamp = SEQ.load(SeqCst);
+        k.staged.index = index;
+        k.texture = Some(texture);
+        let mut held = e.kept.lock().unwrap();
+        let was = put_kept(e, &mut held, &kept, u64::from(generation | TEXTURE) << 32 | u64::from(index), 1);
+        // (Never let go: a made-up view has taken no slot of the region, and would give back one of another's.)
+        std::mem::forget(was);
+        r
+    }
+
     /// A record of a placed view with words `i`, carrying the entry given out for `place`.
     pub(crate) fn placed_record(i: u32, place: u64) -> Record {
         let mut r = Record { i, generation: PLACED << KIND_SHIFT | 7, carried: [0; 5] };

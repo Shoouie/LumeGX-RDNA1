@@ -511,7 +511,7 @@ fn texture_desc(size: [u32; 2], format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS
 const HISTORY_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
 /// A format a shader can read a texture of `format` through: depth formats and typeless ones by their data.
-fn read_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
+pub(crate) fn read_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
     match format {
         DXGI_FORMAT_D32_FLOAT | DXGI_FORMAT_R32_TYPELESS => DXGI_FORMAT_R32_FLOAT,
         DXGI_FORMAT_D32_FLOAT_S8X24_UINT | DXGI_FORMAT_R32G8X24_TYPELESS => DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
@@ -536,7 +536,7 @@ fn write_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
     }
 }
 
-fn render_motion_scale(scale: [f32; 2], render: [u32; 2], vectors: [u32; 2]) -> [f32; 2] {
+pub(crate) fn render_motion_scale(scale: [f32; 2], render: [u32; 2], vectors: [u32; 2]) -> [f32; 2] {
     [0, 1].map(|i| {
         let v = if scale[i] == 0.0 { 1.0 } else { scale[i] };
         v * (render[i] as f32 / vectors[i].max(1) as f32)

@@ -933,7 +933,7 @@ fn stay_through_reset(anew: bool) {
     PENDING_ANY.store(false, Relaxed);
     *held(&SUBMITTED) = None;
     if anew && ended == Drained::Reached {
-        (p.sets, p.feature, p.car) = ([None, None], None, None);
+        (p.sets, p.feature, p.car, p.turn) = ([None, None], None, None, None);
         *held(&COPIES) = None;
     }
     tracing::info!(?ended, anew, "frame generation: stays as the title makes its targets again");
@@ -1644,6 +1644,8 @@ struct Presenting {
     scope: crate::fgscope::Hold,
     /// The player's car's marks for FSR frame generation ([`crate::fgcar`]).
     car: Option<crate::fgcar::mask::Mask>,
+    /// FSR's vectors in a flick of the camera.
+    turn: Option<crate::fgcar::turn::Turn>,
     /// How the pictures given to [`Presenting::show`] now are sent.
     how: How,
 }
@@ -1849,6 +1851,7 @@ impl Presenting {
             steps: Steps::new(),
             scope: Default::default(),
             car: None,
+            turn: None,
             how: How::Clock,
         })
     }
@@ -2240,6 +2243,48 @@ pub(crate) fn pictures_for_test(size: [u32; 2], format: DXGI_FORMAT, count: usiz
 /// (`finished`: its completed value).
 pub(crate) fn release_finished(retiring: &mut Vec<(u64, Box<dyn std::any::Any + Send>)>, finished: u64) {
     retiring.retain(|(value, _)| !fgdrain::reached(finished, *value));
+}
+
+/// The motion vectors FSR is to go by in a flick of the camera ([`crate::fgcar::turn`]); none: the title's own.
+/// What the list names and is not in `turn` any more goes to `old` and `table`.
+#[expect(clippy::too_many_arguments, reason = "as `car_field`, with the two cameras")]
+fn flick_vectors<'a>(
+    turn: &'a mut Option<crate::fgcar::turn::Turn>,
+    old: &mut Option<crate::fgcar::turn::Turn>,
+    table: &mut Option<crate::fgcar::mask::Table>,
+    list: &ID3D12GraphicsCommandList,
+    inputs: &Inputs,
+    view: &View,
+    earlier: &View,
+    reset: bool,
+) -> Option<&'a ID3D12Resource> {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let said = |why: &String| {
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!("FSR frame generation: the title's vectors are taken as they are in a flick too ({why}; said once)");
+        }
+    };
+    if turn.as_ref().is_some_and(|t| t.vectors_size() != inputs.vectors_size) {
+        *old = turn.take();
+    }
+    if turn.is_none() {
+        *turn = crate::fgcar::turn::Turn::new(inputs.vectors_size).inspect_err(said).ok();
+    }
+    let from = crate::fgcar::turn::Inputs {
+        depth: &inputs.copies.depth,
+        vectors: &inputs.copies.vectors,
+        render: inputs.render,
+        vectors_size: inputs.vectors_size,
+        vectors_scale: inputs.vectors_scale,
+        jitter: inputs.jitter,
+        planes: inputs.planes,
+        depth_inverted: inputs.depth_inverted,
+        reset,
+        camera: [single(&view.clip_to_clip_of(earlier)), single(&earlier.clip_to_clip_of(view))],
+    };
+    let (vectors, held) = turn.as_mut()?.record(list, &from).inspect_err(said).ok()?;
+    *table = Some(held);
+    vectors
 }
 
 /// Records the car's marks into `list` ([`crate::fgcar`]) and returns the
@@ -2873,11 +2918,15 @@ pub(crate) fn present(
     if generator == Generator::Helix {
         crate::helixfg::watch(swap_chain, host.graphics_queue().as_raw(), &host.device, false);
     }
-    if generator != Generator::Fsr && let Some(mask) = p.car.take() {
-        // The last FSR list may still be reading the mask.
-        p.makes.retire(Box::new(mask));
+    if generator != Generator::Fsr && (p.car.is_some() || p.turn.is_some()) {
+        // The last FSR list may still be reading them.
+        let last = (p.car.take(), p.turn.take());
+        p.makes.retire(Box::new(last));
     }
     let mut car = p.car.take();
+    let mut turn = p.turn.take();
+    let mut turn_old = None;
+    let mut turn_table = None;
     let mut car_old = None;
     let mut car_table = None;
     let mut clock = p.clock.take();
@@ -2973,6 +3022,11 @@ pub(crate) fn present(
                         let even: Vec<f32> = (1..=makes).map(|k| k as f32 / (makes + 1) as f32).collect();
                         let at = if reset { &[] } else { phases.as_ref().map_or(&even[..], Phases::generated) };
                         // (Marked for a pair without a picture too: the next one's marks go by these.)
+                        // (Not for 2x: AMD takes such a flick for a cut and shows the frame itself.)
+                        let flicked = context
+                            .any_moment()
+                            .then(|| flick_vectors(&mut turn, &mut turn_old, &mut turn_table, list, &inputs, &view, &earlier, reset))
+                            .flatten();
                         let distortion = if context.patched.car() {
                             let spreads = if context.any_moment() { SPREADS_MOMENT } else { SPREADS };
                             car_field(&mut car, &mut car_old, &mut car_table, list, &inputs, reset, spreads)
@@ -2983,7 +3037,7 @@ pub(crate) fn present(
                         let frame = crate::fsrfg::Frame {
                             swap_chain,
                             depth: &inputs.copies.depth,
-                            vectors: &inputs.copies.vectors,
+                            vectors: flicked.unwrap_or(&inputs.copies.vectors),
                             picture: &pictures.kept,
                             outputs: &pictures.generated,
                             phases: at,
@@ -3060,10 +3114,11 @@ pub(crate) fn present(
     }
     p.clock = clock;
     p.car = car;
+    p.turn = turn;
     // What the list names, until it has run: the title's own textures too, as these lists are in no submission the
     // layer counts.
     p.makes.retire(Box::new(named_of(shown, over)));
-    p.makes.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), mvfg_retired, car_old, car_table)));
+    p.makes.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), mvfg_retired, car_old, car_table, turn_old, turn_table)));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {

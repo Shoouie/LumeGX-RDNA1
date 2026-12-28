@@ -31,6 +31,7 @@
 mod card;
 pub(crate) mod mask;
 pub(crate) mod swap;
+pub(crate) mod turn;
 
 use std::ffi::OsStr;
 use std::sync::OnceLock;

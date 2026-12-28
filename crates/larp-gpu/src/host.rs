@@ -17523,6 +17523,7 @@ impl Host {
                 // SAFETY: as said.
                 let resized = unsafe { p.swap_chain.ResizeBuffers(buffers, width, height, format, swap_chain_flags()) };
                 if let Err(e) = resized {
+                    shown_lost("ResizeBuffers", e.code());
                     tracing::warn!(error = %e, width, height, format = format.0, buffers, "swap chain: not resized; it goes on with the buffers it has");
                     if shape == wants && shape != has(p) {
                         // Asked for again after a while ([`shape_shown`]).
@@ -17587,8 +17588,12 @@ impl Host {
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
-            let Ok(buffer) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
-                return None;
+            let buffer = match p.swap_chain.GetBuffer::<ID3D12Resource>(index) {
+                Ok(buffer) => buffer,
+                Err(e) => {
+                    shown_lost("GetBuffer", e.code());
+                    return None;
+                }
             };
             // Drawn into a picture of ours where the buffer is another queue's.
             let own_queue = crate::presentqueue::own();
@@ -17740,6 +17745,7 @@ impl Host {
                 if let Some(own) = own_queue
                     && let Err(e) = own.copy_to(&buffer)
                 {
+                    shown_lost("own queue, given the frame,", e.code());
                     tracing::warn!(error = %e, "present: the frame was not copied to the swap chain's queue");
                     return None;
                 }
@@ -18250,7 +18256,13 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
 /// The result of a swap chain's Present: one other than plain success is
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.
+///
+/// Where the card is lost the run ends here ([`fail`]), with the present as
+/// the place: gone on from, the loss was met by whatever asked the card
+/// next, seconds later in some players' logs.
 pub(crate) fn presented(result: windows::core::HRESULT) {
+    // (Before all else: no lock another thread may keep is taken on the way.)
+    shown_lost("Present", result);
     crate::overlay::perf::presented();
     if result.0 == 0 {
         return;
@@ -18264,6 +18276,55 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
             message = %result.message(),
             "swap chain: Present did not plainly succeed (said once per result)"
         );
+    }
+}
+
+/// `result` came of the swap chain's `call`: the run ends if it says that a card is lost and ours
+/// is. The caller may hold the presenter: the report takes no lock a thread may keep
+/// (`crate::lastword`).
+pub(crate) fn shown_lost(call: &str, result: windows::core::HRESULT) {
+    if lost_by(result, is_lost) {
+        fail_with(format_args!("the swap chain's {call} said {:#010x}", result.0 as u32), crate::listguard::recent);
+    }
+}
+
+/// Whether `result` of a call of the swap chain means that our card is lost. `asks` whether it is,
+/// only where the result says that a card is: the swap chain can be another program's, on another
+/// device.
+fn lost_by(result: windows::core::HRESULT, asks: impl FnOnce() -> bool) -> bool {
+    [DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR].contains(&result)
+        && asks()
+}
+
+#[cfg(test)]
+mod shown_lost_tests {
+    use super::*;
+    use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, E_OUTOFMEMORY, S_OK};
+
+    /// The card is asked about only where the result says that one is lost, and its answer counts.
+    #[test]
+    fn a_present_ends_the_run_only_where_the_card_is_lost() {
+        let others = [
+            S_OK, DXGI_STATUS_OCCLUDED, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAS_STILL_DRAWING, DXGI_ERROR_ACCESS_LOST, E_OUTOFMEMORY,
+        ];
+        for result in others {
+            assert!(!lost_by(result, || panic!("{result:?}: the card is asked about")));
+        }
+        let lost =
+            [DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR];
+        for result in lost {
+            assert!(lost_by(result, || true), "{result:?}");
+            assert!(!lost_by(result, || false), "{result:?}: another device's");
+        }
+    }
+
+    /// A present that fails with the card still there is gone on from.
+    #[test]
+    fn a_present_that_fails_with_the_card_there_changes_nothing() {
+        for result in [DXGI_ERROR_INVALID_CALL, DXGI_STATUS_OCCLUDED, S_OK] {
+            presented(result);
+            presented(result);
+        }
     }
 }
 

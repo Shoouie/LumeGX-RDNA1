@@ -647,14 +647,8 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let file = file(hash, stage)?;
-    if !larp_shader::emit::host_ray_queries() && traces(&file.bytes) {
-        // (not a refusal: the host has no ray queries, and its translation's sites miss)
-        tracing::debug!(hash, stage, file = %file.path.display(), "shader replacement not used: it traces with ray queries, which the host has not");
-        return None;
-    }
-    if larp_shader::emit::host_uses_wave32() && wave_lanes(&file.bytes) > 32 {
-        // (the same: NVIDIA's waves are 32 lanes, and it refuses a pipeline that asks for 64)
-        tracing::debug!(hash, stage, file = %file.path.display(), "shader replacement not used: it asks for waves of 64 lanes, which the host has not");
+    if let Some(needs) = lacking(file) {
+        tracing::debug!(hash, stage, file = %file.path.display(), "shader replacement not used: it needs {needs}");
         return None;
     }
     let with = match with_views(host, &file.views) {
@@ -727,6 +721,28 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         "shader replaced"
     );
     Some(&file.path)
+}
+
+/// What the replacement for program `hash` of `stage` needs and this host has not or does not use: it is left out
+/// for that, which is no refusal ([`apply`]).
+pub fn needs(hash: &str, stage: &str) -> Option<&'static str> {
+    lacking(file(hash, stage)?)
+}
+
+fn lacking(file: &File) -> Option<&'static str> {
+    use larp_shader::emit::{host_ray_queries, host_uses_wave32};
+    missing(traces(&file.bytes), wave_lanes(&file.bytes), host_ray_queries(), host_uses_wave32())
+}
+
+/// What a replacement that traces (`traces`) in waves of at least `lanes` misses on a host with ray queries
+/// (`rays`), or whose waves are 32 lanes at most (`narrow`).
+fn missing(traces: bool, lanes: u32, rays: bool, narrow: bool) -> Option<&'static str> {
+    if traces && !rays {
+        // (the translation's own sites miss there)
+        return Some("ray queries, which are off or missing here");
+    }
+    // (NVIDIA's waves are 32 lanes, and it refuses a pipeline that asks for 64)
+    (narrow && lanes > 32).then_some("waves of 64 lanes, which the host has not")
 }
 
 /// Whether a compiled container uses inline ray queries: its `SFI0` feature flags ask for
@@ -1021,10 +1037,25 @@ mod tests {
     /// NVIDIA's waves have 32 lanes: a pipeline that asks for 64 is refused,
     /// and its dispatches did nothing.
     #[test]
-    fn the_fogs_program_alone_is_left_out() {
-        let fog = std::path::Path::new("x/577248728544d74b.compute.dxil");
-        let other = std::path::Path::new("x/002e93a6cc2aa355.compute.dxil");
-        assert!(super::left_out(fog, false) && !super::left_out(fog, true) && !super::left_out(other, false));
+    fn a_switch_leaves_its_own_program_out_alone() {
+        let shipped = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        for &program in super::ON_REQUEST.iter().flat_map(|(_, programs, _)| *programs).chain([&super::FOG_APPLY]) {
+            let of: Vec<_> = std::fs::read_dir(&shipped).unwrap().flatten().filter(|f| super::left_out(&f.path(), program)).collect();
+            assert_eq!(of.iter().filter(|f| f.path().extension().is_some_and(|e| e == "hlsl")).count(), 1, "{program} is one that ships");
+            assert!(of.iter().all(|f| f.file_name().to_str().unwrap().starts_with(program)));
+        }
+    }
+
+    /// A replacement left out for what the host lacks says so; one the host can run lacks nothing.
+    #[test]
+    fn what_a_replacement_lacks_is_named() {
+        for narrow in [false, true] {
+            assert!(super::missing(true, 0, false, narrow).unwrap().starts_with("ray queries"));
+            assert_eq!(super::missing(true, 32, true, narrow), None);
+            assert_eq!(super::missing(false, 32, false, narrow), None);
+        }
+        assert!(super::missing(false, 64, true, true).unwrap().starts_with("waves of 64"));
+        assert_eq!(super::missing(false, 64, true, false), None);
     }
 
     #[test]

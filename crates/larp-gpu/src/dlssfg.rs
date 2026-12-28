@@ -1856,7 +1856,7 @@ impl Presenting {
         // SAFETY: our swap chain.
         let back = unsafe {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
-            self.swap_chain.GetBuffer::<ID3D12Resource>(index)
+            self.swap_chain.GetBuffer::<ID3D12Resource>(index).inspect_err(|e| crate::host::shown_lost("GetBuffer", e.code()))
         };
         let Ok(back) = back else { return Duration::ZERO };
         let (size, format) = self.window;

@@ -451,6 +451,36 @@ mod tests {
         assert_eq!(report.claim(99, "late", 0, Instant::now()), Claim::Others);
     }
 
+    /// The thread that presents, with the presenter in its hand, and a submission find the loss at
+    /// once: one record, by whichever came first, and neither waits for the other.
+    #[test]
+    fn a_present_and_a_submission_that_meet_the_loss_give_one_record() {
+        for _ in 0..64 {
+            let (report, presenter, go) = (Report::new(), Mutex::new(()), std::sync::Barrier::new(2));
+            let says = |n: u32, what: &str| {
+                go.wait();
+                let mine = report.claim(n, what, 0x887A_0005, Instant::now()) == Claim::Mine;
+                (mine, mine && report.writes())
+            };
+            let begun = Instant::now();
+            let done = std::thread::scope(|s| {
+                let presents = s.spawn(|| {
+                    let _held = presenter.lock().unwrap();
+                    says(1, "the swap chain's Present said 0x887a0005")
+                });
+                let submits = s.spawn(|| says(2, "host GPU device removed after a submission of 3 lists"));
+                [presents.join().unwrap(), submits.join().unwrap()]
+            });
+            assert!(begun.elapsed() < Duration::from_secs(2));
+            assert_eq!(done.iter().filter(|d| d.0).count(), 1);
+            assert_eq!(done.iter().filter(|d| d.1).count(), 1);
+            let present = done[0].0;
+            assert_eq!(report.known().head.starts_with("the swap chain's Present"), present, "the first one's words");
+        }
+        let said = headline("the swap chain's Present said 0x887a0005", true, 7, "render");
+        assert_eq!(said, "host GPU device removed, first met by thread 7 \"render\", where the swap chain's Present said 0x887a0005");
+    }
+
     /// The owner hangs in the driver: the record has what was known before, and where it stood.
     #[test]
     fn a_report_that_hangs_is_cut_with_what_was_known() {

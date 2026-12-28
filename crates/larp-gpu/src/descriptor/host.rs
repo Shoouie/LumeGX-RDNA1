@@ -413,7 +413,7 @@ fn place_in(va: u64, start: u64, bytes: u64, step: u64) -> String {
     } else if va < start + bytes {
         return format!("inside, slot {}", (va - start) / step);
     } else {
-        format!("{:#x} past its end (slot {})", va - start - bytes, (va - start) / step)
+        format!("{:#x} past its end (slot {}), {:#x} from its start", va - start - bytes, (va - start) / step, va - start)
     };
     // (The heap may cross into the next 4 GB.)
     let at = (va % HALF + HALF - start % HALF) % HALF;
@@ -4623,14 +4623,14 @@ mod tests {
         for (va, start) in [(0x16_097f_4000, 0x1_0857_0000), (0x16_018c_4000, 0x1_0064_0000)] {
             assert_eq!(
                 place_in(va, start, views, 32),
-                "0x14ff3ff800 past its end (slot 2819179008), or maybe right low half, wrong high half: slots 606720 to 606847 \
+                "0x14ff3ff800 past its end (slot 2819179008), 0x1501284000 from its start, or maybe right low half, wrong high half: slots 606720 to 606847 \
                  with 0x16 for 0x1"
             );
             // The null slot that ends the title's slots and the heap view behind it are among them.
             assert!((606_720..=606_847).contains(&title_end(1_000_000)));
             // The sampler heap behind it is not named.
             let samplers = start + 0x1e8_5000;
-            assert_eq!(place_in(va, samplers, 0x8000, 16), "0x14ff3f7000 past its end (slot 5636357888)");
+            assert_eq!(place_in(va, samplers, 0x8000, 16), "0x14ff3f7000 past its end (slot 5636357888), 0x14ff3ff000 from its start");
         }
         // Below the heap, and a heap that crosses into the next 4 GB.
         assert_eq!(
@@ -4639,11 +4639,11 @@ mod tests {
         );
         assert_eq!(
             place_in(0x5_0000_0000, 0x1_ffff_0000, views, 32),
-            "0x2fe18b800 past its end (slot 402655232), or maybe right low half, wrong high half: slots 2048 to 2175 with 0x5 for 0x2"
+            "0x2fe18b800 past its end (slot 402655232), 0x300010000 from its start, or maybe right low half, wrong high half: slots 2048 to 2175 with 0x5 for 0x2"
         );
         // As before: inside, and outside by both halves.
         assert_eq!(place_in(0x1_0857_0040, 0x1_0857_0000, views, 32), "inside, slot 2");
-        assert_eq!(place_in(0x3_f000_0000, 0x1_0857_0000, views, 32), format!("{:#x} past its end (slot {})", 0x2_e7a9_0000u64 - views, 0x2_e7a9_0000u64 / 32));
+        assert_eq!(place_in(0x3_f000_0000, 0x1_0857_0000, views, 32), format!("{:#x} past its end (slot {}), 0x2e7a90000 from its start", 0x2_e7a9_0000u64 - views, 0x2_e7a9_0000u64 / 32));
     }
 
     /// The fog's list of 7,200 dwords takes the 80 entries written past it

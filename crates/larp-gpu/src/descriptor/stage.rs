@@ -573,6 +573,37 @@ fn let_go(ready: Vec<Ended>) {
 /// From this many at once the ended are released by the reaper ([`let_go`]).
 const REAPED_FROM: usize = 32;
 
+/// How long, in microseconds, the same list was the oldest at each look, by its serial and when it was first seen so. A
+/// list that runs is no such one for long: what stays was left open, or recorded and never sent.
+struct Oldest {
+    serial: u64,
+    since: u64,
+}
+
+impl Oldest {
+    /// The look at `now`, with `oldest` the oldest live list's serial.
+    fn look(&mut self, oldest: Option<u64>, now: u64) -> Option<u64> {
+        let serial = oldest?;
+        if self.serial != serial {
+            *self = Oldest { serial, since: now };
+        }
+        Some(now.saturating_sub(self.since))
+    }
+}
+
+/// For the card's memory line (every ten seconds, which is how exact the age is): the live lists, how long the oldest has
+/// been that, and what waits for them ([`retire`]).
+pub(crate) fn live_line() -> String {
+    static OLDEST: Mutex<Oldest> = Mutex::new(Oldest { serial: 0, since: 0 });
+    let (live, oldest, waiting) = {
+        let order = ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        (order.live.len(), order.live.first().copied(), order.ended.len())
+    };
+    let age = OLDEST.lock().unwrap_or_else(|e| e.into_inner()).look(oldest, crate::host::now_us());
+    let age = age.map_or(String::new(), |us| format!(" (the oldest for {} s or more)", us / 1_000_000));
+    format!("lists recorded and not finished {live}{age}, {waiting} ended views wait for them")
+}
+
 /// Ended views and sets waiting past which [`retire`] says so once.
 const WAITING_MOST: usize = 1 << 16;
 
@@ -3425,6 +3456,19 @@ pub(crate) mod tests {
         assert!(order.retire_batch(ended).is_empty());
         order.live.remove(&4);
         assert_eq!(order.ready().len(), 6);
+    }
+
+    #[test]
+    fn the_oldest_live_list_is_told_by_how_long_it_was_that() {
+        const S: u64 = 1_000_000;
+        let mut oldest = Oldest { serial: 0, since: 0 };
+        assert_eq!(oldest.look(None, 5 * S), None);
+        assert_eq!(oldest.look(Some(7), 10 * S), Some(0));
+        assert_eq!(oldest.look(Some(7), 30 * S), Some(20 * S));
+        // Another is the oldest: from then on.
+        assert_eq!(oldest.look(Some(9), 40 * S), Some(0));
+        assert_eq!(oldest.look(None, 50 * S), None);
+        assert_eq!(oldest.look(Some(9), 60 * S), Some(20 * S));
     }
 
     #[test]

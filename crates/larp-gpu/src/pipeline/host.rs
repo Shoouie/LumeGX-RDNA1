@@ -1883,6 +1883,7 @@ impl HostPipeline {
                 &state,
             ),
         };
+        let sky = bound.iter().any(|s| s.shader.hash == crate::lastchanges::SKY_PROGRAM);
         let create = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
@@ -1890,10 +1891,14 @@ impl HostPipeline {
             super::blobs::pipeline(
                 name,
                 "graphics",
-                // SAFETY: the description points at live data; the cached
-                // blob outlives the call.
-                |cached| unsafe {
-                    host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
+                |cached| {
+                    let began = if sky { crate::host::now_us() } else { 0 };
+                    // SAFETY: the description points at live data; the cached blob outlives the call.
+                    let made = unsafe { host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c)) };
+                    if sky && made.is_ok() {
+                        crate::lastchanges::SKY.note(began, cached.is_some());
+                    }
+                    made
                 },
             )
         };

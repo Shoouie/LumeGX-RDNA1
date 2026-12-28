@@ -3213,6 +3213,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         l.noted_barrier();
         // SAFETY: an open list.
         unsafe { l.list().ResourceBarrier(&[uav_barrier()]) };
+        crate::cardzones::own(l, "layer: indices and positions decoded for the builds");
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
             ready.decode.bind(l);
         }
@@ -3291,6 +3292,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
         // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
         unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+        crate::cardzones::own(l, "layer: instances readied for the builds");
         ready.copies.instances.bind(l);
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]
@@ -3613,6 +3615,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         passes = true;
     }
     crate::cardzones::own(l, "layer: ray-tracing structure builds");
+    crate::cardzones::card_marks(l).builds(descs.iter().map(|(desc, k, _)| build_noted(&jobs[*k], desc.Inputs.Flags.0 as u32 & 0x20 != 0, rehydrate)));
     // SAFETY: an open list; the structures, scratch and inputs live while the list holds
     // them; the geometry descriptions live through the calls.
     unsafe {

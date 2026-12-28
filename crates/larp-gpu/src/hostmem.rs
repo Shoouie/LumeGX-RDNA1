@@ -560,11 +560,12 @@ fn card_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     tracing::info!(
         "card memory in no pool: {} MB past the account and its rounding (the host's own: allocators, pipelines, view \
          heaps, swap chain, upscaler). Alive: command allocators {allocators} ({copies} of the copy queue; {reset} reset \
-         and free), host lists {} ({} kept idle); made since the start: pipelines {} ({} from the cache; {}), view heaps \
+         and free), host lists {} ({} kept idle), {}; made since the start: pipelines {} ({} from the cache; {}), view heaps \
          {heaps} with {views} views. Of the rounding, targets and depth {} MB in {} objects",
         (own[1] as i64 - a.total(Place::Card) as i64 - rounding as i64) / (1 << 20),
         crate::host::ALIVE[0].load(Ordering::Relaxed),
         crate::list::idle_lists(),
+        crate::descriptor::stage::live_line(),
         pipelines[0] + pipelines[1],
         pipelines[0],
         crate::pipeline::live::text(),

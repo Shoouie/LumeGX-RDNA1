@@ -15201,20 +15201,28 @@ impl<'a> Lower<'a> {
                 });
             }
             let h = self.handle(site, src, false, props)?;
+            // The final gather for every second pixel (`by_hash::GATHER_HALF_CODE`): what goes to the thread's pixel (v0, v1) goes
+            // to the other of its pair, the row above or below, too. (Its picture of half the size is stored by other registers.)
+            let pair = super::parts::here() == Some(super::parts::Part::GatherHalf) && regs.first() == Some(&0);
+            let other = pair.then(|| {
+                let one = self.s.m.i32(1);
+                self.s.m.bin(self.cur, Bin::Xor, cs[1], one)
+            });
             let at = self.begin_guarded(guard);
-            let mut args = vec![h];
-            args.extend(cs);
-            args.extend(vals);
-            args.push(self.s.m.i8(0xF));
-            let void = self.s.t.void;
-            self.s.op(
-                self.cur,
-                "textureStore.f32",
-                Attr::NoUnwind,
-                void,
-                67,
-                &args,
-            );
+            for y in std::iter::once(cs[1]).chain(other) {
+                let mut args = vec![h, cs[0], y, cs[2]];
+                args.extend(&vals);
+                args.push(self.s.m.i8(0xF));
+                let void = self.s.t.void;
+                self.s.op(
+                    self.cur,
+                    "textureStore.f32",
+                    Attr::NoUnwind,
+                    void,
+                    67,
+                    &args,
+                );
+            }
             self.end_guarded(at, &[]);
             return Ok(());
         }

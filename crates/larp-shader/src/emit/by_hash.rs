@@ -139,6 +139,10 @@ const OWN_HITS_CODE: &[Code] = include!("by_hash/own_hits.rs");
 pub(super) const ROOM_CELLS: u64 = 0x39f0_e9ae_b156_a61c;
 pub(super) const ROOM_CELLS_CODE: &[Code] = include!("by_hash/room_cells.rs");
 
+/// Those that hold only with [`super::parts::Part::GatherHalf`]: the two forms of CS_FinalGather in use.
+pub(super) const GATHER_HALF: &[u64] = &[0x2dc3_64df_5d32_78b8, 0x940c_2635_dc13_12f4];
+pub(super) const GATHER_HALF_CODE: &[Code] = include!("by_hash/gather_half.rs");
+
 /// Where a program of the fog and cloud march (`CS_Gather_Classified_*`) settles the length of its next step.
 #[derive(Debug)]
 struct FogStep {
@@ -206,9 +210,11 @@ pub(crate) fn replace_code(code: &mut [u8]) {
         rules.extend(OWN_HITS_CODE.iter().filter(|r| (r.len, r.fnv) == key));
     }
     // (the program's hash is not known here: its code names it)
-    if ROOM_CELLS_CODE[0].len == code.len() && super::parts::part_of(ROOM_CELLS) == Some(super::parts::Part::RoomCells) {
-        let key = (code.len(), code_key(code));
-        rules.extend(ROOM_CELLS_CODE.iter().filter(|r| (r.len, r.fnv) == key));
+    for list in super::parts::codes_on() {
+        if list.iter().any(|r| r.len == code.len()) {
+            let key = (code.len(), code_key(code));
+            rules.extend(list.iter().filter(|r| (r.len, r.fnv) == key));
+        }
     }
     if fog_steps() != 0 && FOG_STEPS.iter().any(|e| e.len == code.len()) {
         let key = code_key(code);
@@ -848,8 +854,8 @@ pub fn rules_for_code(container: &[u8], code: Option<(usize, u64)>) -> [u8; 32] 
     if let Some(part) = super::parts::part_of(h) {
         f.u64(20);
         f.u64(part as u64);
-        if part == super::parts::Part::RoomCells {
-            f.list(ROOM_CELLS_CODE, |f, rule| {
+        if let Some(code) = part.code() {
+            f.list(code, |f, rule| {
                 let Code { len, fnv, from, to, words, every_host } = rule;
                 f.usize(*len);
                 f.u64(*fnv);

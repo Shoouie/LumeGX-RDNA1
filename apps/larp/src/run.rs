@@ -274,6 +274,8 @@ pub fn run(
     crate::cascadeturns::install(&hash, image.base());
     // SAFETY: the title's image of this hash is mapped and nothing of it runs yet.
     unsafe { larp_gpu::lowhistory::install(&hash, image.base()) };
+    // SAFETY: as above.
+    unsafe { larp_gpu::cachehalf::install(&hash, image.base()) };
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::audio_mix_unlock(&hash, image.base());

@@ -120,6 +120,7 @@ pub mod swrtfigure;
 mod swrtstreet;
 mod lightset;
 mod swrtsun;
+pub mod cachehalf;
 pub mod lowhistory;
 mod swrtevery;
 mod swrttitle;

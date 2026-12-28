@@ -166,6 +166,7 @@ pub(crate) fn card_done(began: Instant) {
 
 /// A picture of the title's own was presented by `chain`: what that says of the screen.
 pub(crate) fn presented(chain: &IDXGISwapChain3) {
+    crate::cachehalf::each_frame();
     if !pacer_on() {
         return;
     }

@@ -1,5 +1,5 @@
 //! Parts of the translator that name the programs they change, each behind a switch of its own,
-//! on RDNA 1 (RX 5000) alone but for [`Part::RoomCells`], which is for every card ([`Part::holds_here`]): three are on there unless their switch is `0`, the others are tried
+//! on RDNA 1 (RX 5000) alone but for those with code of their own ([`Part::code`]), which are for every card ([`Part::holds_here`]): three are on there unless their switch is `0`, the others are tried
 //! one by one and off unless it is `1` ([`List::usual`]).
 //!
 //! A switch that is part of the global key ([`crate::SWITCHES`]) makes every program again.
@@ -37,6 +37,9 @@ pub enum Part {
     /// The question whether a cell around a probe's place is empty asked by 8 reads side by side instead of a tree of
     /// branches ([`by_hash::ROOM_CELLS_CODE`]).
     RoomCells = 8,
+    /// The light of the screen's probes summed for every second pixel a frame, in turn, and stored for both of the pair
+    /// ([`by_hash::GATHER_HALF_CODE`]).
+    GatherHalf = 9,
 }
 
 struct List {
@@ -48,7 +51,7 @@ struct List {
     programs: &'static [u64],
 }
 
-const LISTS: [List; 8] = [
+const LISTS: [List; 9] = [
     List { part: Part::CarExits, switch: "LARP_CAR_EXITS", usual: false, programs: include!("by_hash/car_exits.rs") },
     List { part: Part::KillSplits, switch: "LARP_KILL_SPLITS", usual: true, programs: include!("by_hash/kill_splits.rs") },
     List { part: Part::LoopExits, switch: "LARP_LOOP_EXITS", usual: true, programs: include!("by_hash/loop_exits.rs") },
@@ -60,6 +63,8 @@ const LISTS: [List; 8] = [
     List { part: Part::LightWalks, switch: "LARP_LIGHT_WALKS", usual: false, programs: include!("by_hash/light_walks.rs") },
     // CS_ScreenProbes_ActivateRays: which rays the screen probes of the title's ray-traced light send.
     List { part: Part::RoomCells, switch: "LARP_ROOM_CELLS", usual: false, programs: &[by_hash::ROOM_CELLS] },
+    // CS_FinalGather, both forms in use.
+    List { part: Part::GatherHalf, switch: "LARP_GATHER_HALF", usual: false, programs: by_hash::GATHER_HALF },
 ];
 
 /// The lists turned on beside the switches ([`turn_on`]), a bit each.
@@ -77,7 +82,13 @@ fn asked() -> [bool; LISTS.len()] {
     static ASKED: std::sync::OnceLock<[bool; LISTS.len()]> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
         let turned = TURNED_ON.load(std::sync::atomic::Ordering::Relaxed);
-        std::array::from_fn(|k| turned & 1 << k != 0 || is_on(LISTS[k].usual, std::env::var(LISTS[k].switch).ok().as_deref()))
+        let var = |name: &str| std::env::var(name).ok();
+        std::array::from_fn(|k| {
+            let own = var(LISTS[k].switch);
+            // (`LARP_LIGHT_HALF`: this and the light cache's half, `larp-gpu` `cachehalf`, unless its own switch says otherwise)
+            let value = if LISTS[k].part == Part::GatherHalf { own.or_else(|| var("LARP_LIGHT_HALF")) } else { own };
+            turned & 1 << k != 0 || is_on(LISTS[k].usual, value.as_deref())
+        })
     })
 }
 
@@ -111,8 +122,26 @@ pub(super) fn here() -> Option<Part> {
 impl Part {
     /// Whether this host's card is one it is for.
     fn holds_here(self) -> bool {
-        self == Part::RoomCells || super::lower::host_rdna1()
+        self.code().is_some() || super::lower::host_rdna1()
     }
+
+    /// The code it puts in place of the title's.
+    pub(super) fn code(self) -> Option<&'static [by_hash::Code]> {
+        match self {
+            Part::RoomCells => Some(by_hash::ROOM_CELLS_CODE),
+            Part::GatherHalf => Some(by_hash::GATHER_HALF_CODE),
+            _ => None,
+        }
+    }
+}
+
+/// The code of the parts that are on and have some.
+pub(super) fn codes_on() -> impl Iterator<Item = &'static [by_hash::Code]> {
+    #[cfg(test)]
+    if let Some(part) = TEST_PART.get() {
+        return part.and_then(Part::code).into_iter().collect::<Vec<_>>().into_iter();
+    }
+    LISTS.iter().zip(asked()).filter(|(_, on)| *on).filter_map(|(l, _)| l.part.code()).collect::<Vec<_>>().into_iter()
 }
 
 /// How many parts there are.
@@ -270,6 +299,122 @@ mod tests {
                     assert_eq!(gone, Some(end));
                 }
             }
+        }
+    }
+
+    /// Rule `k` of `Part::GatherHalf` as the decoder reads it: where each instruction is in the program, and its text.
+    fn gather_text(k: usize) -> Vec<(usize, String)> {
+        let rule = &by_hash::GATHER_HALF_CODE[k];
+        assert!(rule.from + 4 * rule.words.len() <= rule.to);
+        let bytes: Vec<u8> = rule.words.iter().copied().chain([0xBF81_0000; 4096]).flat_map(u32::to_le_bytes).collect();
+        let all = crate::gfx10::decode(&bytes).unwrap();
+        all.iter().filter(|i| i.offset < 4 * rule.words.len()).map(|i| (rule.from + i.offset, i.text(false).trim().to_owned())).collect()
+    }
+
+    /// What the scalar and vector instructions of `text` leave in the registers of one thread (`r`), up to the program's end.
+    /// False: the group ended there.
+    fn walk(text: &[(usize, String)], r: &mut std::collections::HashMap<String, u32>) -> bool {
+        let mut scc = false;
+        for (_, line) in text {
+            let (name, rest) = line.split_once(' ').unwrap_or((line, ""));
+            let a: Vec<&str> = rest.split(", ").map(str::trim).collect();
+            let v = |k: usize| a[k].parse::<u32>().unwrap_or_else(|_| *r.get(a[k]).unwrap_or_else(|| panic!("{line}: {} is not set", a[k])));
+            let out = match name {
+                "s_bitcmp1_b32" => {
+                    scc = v(0) >> v(1) & 1 == 1;
+                    continue;
+                }
+                "s_cbranch_scc1" if scc => return false,
+                // (loads: the tile and the frame's number stand in `r`)
+                "s_cbranch_scc1" | "s_waitcnt" | "buffer_load_format_x" | "s_buffer_load_dword" => continue,
+                "s_lshr_b32" => v(1) >> v(2),
+                "s_lshl_b32" => v(1) << v(2),
+                "s_and_b32" | "v_and_b32" => v(1) & v(2),
+                "s_mul_i32" => v(1).wrapping_mul(v(2)),
+                "s_add_i32" | "v_add_nc_u32" => v(1).wrapping_add(v(2)),
+                "v_lshl_add_u32" => (v(1) << v(2)).wrapping_add(v(3)),
+                "v_lshlrev_b32" => v(2) << v(1),
+                "v_add3_u32" => v(1).wrapping_add(v(2)).wrapping_add(v(3)),
+                // the tile, not its place in the list
+                "v_readfirstlane_b32" if a[1] == "v2" && r.contains_key("listed") => r["tile"],
+                "v_readfirstlane_b32" | "v_mov_b32" => v(1),
+                _ => panic!("{line}"),
+            };
+            if name == "v_mov_b32" {
+                r.insert("listed".into(), out);
+            }
+            r.insert(a[0].to_owned(), out);
+        }
+        true
+    }
+
+    /// Of a tile's eight groups four end at once; the threads of the others take one of every two pixels, one over the other,
+    /// and the other of each in the next frame. Both programs, and the place in the list of tiles is the title's.
+    #[test]
+    fn half_the_gathers_groups_take_every_second_pixel_in_turn() {
+        // each: the frame's number, where x and y come out, what x is short of (the title adds the tile's after)
+        for (k, frame, x, y) in [(0, "s79", "v3", "v1"), (3, "s95", "v23", "v1")] {
+            let text = gather_text(k);
+            assert!(text.iter().any(|l| l.1.starts_with(&format!("s_buffer_load_dword {frame}, ")) && l.1.ends_with("0x000028")), "{text:?}");
+            for (tile, number) in [(5u32, 7u32), (0, 8), (3, 9)] {
+                let place = [48 * tile, 16 * tile];
+                let mut taken = std::collections::HashMap::new();
+                for (group, thread) in (0..8u32).flat_map(|g| (0..32).map(move |t| (g, t))) {
+                    let mut r: std::collections::HashMap<String, u32> = Default::default();
+                    for (name, value) in [("s6", 8 * tile + group), ("v0", thread % 8), ("v1", thread / 8), ("v2", 100), ("tile", place[1] << 16 | place[0]), (frame, number)] {
+                        r.insert(name.into(), value);
+                    }
+                    if k == 3 {
+                        // the picture's size, from which this list's beginning comes: 100 x 52 pixels are 7 x 4 tiles
+                        r.insert("v3".into(), 52);
+                    }
+                    let runs = walk(&text, &mut r);
+                    assert_eq!(runs, group < 4, "group {group}");
+                    if runs {
+                        assert_eq!(r["listed"], tile + if k == 3 { 28 } else { 0 });
+                        assert!(taken.insert((place[0] + r[x], r[y]), ()).is_none());
+                    }
+                }
+                assert_eq!(taken.len(), 128);
+                for (px, py) in (0..16).flat_map(|px| (0..16).map(move |py| (px + place[0], py + place[1]))) {
+                    assert_eq!(taken.contains_key(&(px, py)), (px + py + number) % 2 == 0, "{px}, {py} in frame {number}");
+                }
+            }
+        }
+    }
+
+    /// Where the pixel shows sky (depth 0) and the other of its pair does not, the other is taken; with both sky, light 0 goes to
+    /// the picture the title writes it to, and the thread is done. The picture of half the size goes by columns alone.
+    #[test]
+    fn beside_the_sky_the_other_pixel_is_gathered() {
+        for (k, own, float, base) in [(1, "v5", "v2", "s[76:77]"), (4, "v4", "v3", "s[92:93]")] {
+            let text: Vec<String> = gather_text(k).into_iter().map(|l| l.1).collect();
+            let at = |what: &str| text.iter().position(|l| l.starts_with(what)).unwrap_or_else(|| panic!("no {what} in {text:#?}"));
+            let steps = [
+                at(&format!("image_load {own}, v[0:1], s[8:15]")),
+                at("v_mov_b32 v6, v0"),
+                at("v_xor_b32 v7, 1, v1"),
+                at("image_load v8, v[6:7], s[8:15]"),
+                at(&format!("v_cmp_eq_f32 vcc_lo, 0, {own}")),
+                at(&format!("v_cndmask_b32 {own}, {own}, v8, vcc_lo")),
+                at("v_cndmask_b32 v1, v1, v7, vcc_lo"),
+                at(&format!("v_cvt_f32_u32 {float}, v1")),
+                at(&format!("s_load_dwordx8 s[8:15], {base}, 0x0001c0")),
+                at(&format!("v_cmpx_eq_f32 exec_lo, 0, {own}")),
+                at("s_cbranch_execz"),
+                at("s_cmp_eq_u32 s1, 0"),
+                at("image_store v[2:5], v[0:1], s[16:23]"),
+                at("s_branch"),
+                at("image_store v[2:5], v[0:1], s[8:15]"),
+            ];
+            assert!(steps.is_sorted(), "{text:#?}");
+            // v2 to v5 are 0 at the stores: three set, the fourth the depth
+            for v in ["v2", "v3", "v4", "v5"].iter().filter(|v| **v != own) {
+                assert!(steps[10] < at(&format!("v_mov_b32 {v}, 0")), "{v}");
+            }
+        }
+        for k in [2, 5] {
+            assert_eq!(gather_text(k)[0].1, "v_mov_b32 v0, v0");
         }
     }
 }

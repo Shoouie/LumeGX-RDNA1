@@ -567,7 +567,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "texture_detail",
         page: Page::Picture,
         label: "Texture detail",
-        about: "If F9 shows VRAM is nearly full, drop 1–2 levels. Streamed textures soften at all distances, saving about 75% VRAM per step on nearby textures.",
+        about: "If F9 shows VRAM is nearly full, drop 1–2 levels. Streamed textures soften at all distances.",
         target: Target::TextureDetail,
         choices: &[c("full", 0.0), c("1 level down", 1.0), c("2 levels down", 2.0)],
         when: When::Now,

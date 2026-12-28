@@ -77,6 +77,14 @@ pub fn card_vendor() -> Option<u32> {
     Some(VENDOR.load(std::sync::atomic::Ordering::Acquire)).filter(|&v| v != 0)
 }
 
+/// Whether the card the title draws with is an RX 5000; false before the device is made.
+static RX5000: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the card the title draws with is an RX 5000, for what players' logs say of such cards.
+pub fn card_is_rx5000() -> bool {
+    RX5000.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// The vendor DXGI names for that card, 0 until it is asked: another than [`VENDOR`] where a
 /// program beside the game changes it.
 static TOLD_VENDOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -145,6 +153,7 @@ impl Caps {
             ids
         });
         let amd_generation = crate::amdgen::of_ids(ids);
+        RX5000.store(amd_generation == Some(AmdGen::Rdna1), std::sync::atomic::Ordering::Release);
         // SAFETY: as above.
         let driver = adapter.and_then(|a| unsafe { a.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok());
         if let Some(tell) = ON_CARD.get() {

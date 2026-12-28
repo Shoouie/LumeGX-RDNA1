@@ -49,7 +49,7 @@ mod barriers;
 mod byteviews;
 mod caps;
 mod tdr;
-pub use caps::{card_goes_as_nvidia, card_memory_mb, card_vendor, on_card};
+pub use caps::{card_goes_as_nvidia, card_is_rx5000, card_memory_mb, card_vendor, on_card};
 mod pix;
 mod lastchanges;
 mod made;

@@ -2476,6 +2476,9 @@ fn paint_with(
         let strong = (BODY_FACE, body.1, 600);
         hy += 18.0;
         c.text(geo.x(hx0), geo.y(hy), &v.words.options, strong, TEXT);
+        let room = geo.s(hx1 - hx0 - 26.0) - v.impact.draw_heads(&mut c, geo, hx1, geo.y(hy));
+        // One size for all the names: the one the longest of them asks for.
+        let size = v.options.iter().map(|(o, _)| c.fit_font(o, strong, room).1).min().unwrap_or(body.1);
         hy += step;
         let gap = step.min(38.0);
         let half = gap / 2.0;
@@ -2485,10 +2488,9 @@ fn paint_with(
                 c.rect(geo.x(hx0), geo.y(hy - half), geo.x(hx0 + 6.0), geo.y(hy + half), ACCENT, 1.0, true);
             }
             v.impact.draw_value(&mut c, geo, n, geo.x(hx0 + 13.0), geo.y(hy));
-            let (f, ink) = if *current { (strong, TEXT) } else { (body, if v.choosing == Some(n) { TEXT } else { SUB }) };
+            let (f, ink) = if *current { ((BODY_FACE, size, 600), TEXT) } else { ((BODY_FACE, size, 400), if v.choosing == Some(n) { TEXT } else { SUB }) };
             let from = hy - half;
-            let room = v.impact.draw_figure(&mut c, geo, n, hx1, geo.y(hy));
-            let f = c.fit_font(o, f, geo.s(hx1 - hx0 - 26.0) - room);
+            v.impact.draw_figure(&mut c, geo, n, hx1, geo.y(hy));
             c.text(geo.x(hx0 + 26.0), geo.y(hy), o, f, ink);
             hy += gap;
             if v.pressable {

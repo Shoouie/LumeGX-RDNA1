@@ -35,6 +35,14 @@ struct Meter {
     memory: Memory,
 }
 
+/// What a value takes more or less than another: the card's time, its memory, and which way that goes.
+#[derive(Clone, Debug, PartialEq)]
+struct Cost {
+    gpu: Option<String>,
+    vram: Option<String>,
+    more: Ordering,
+}
+
 /// What is known of the card's memory for the row picked (`crate::settings::vram`).
 #[derive(Clone, Default)]
 struct Memory {
@@ -42,7 +50,9 @@ struct Memory {
     line: Option<&'static str>,
     totals: Vec<Option<String>>,
     /// Beside each value listed, what it takes more or less than the value the option has.
-    figures: Vec<Option<(String, Ordering)>>,
+    figures: Vec<Option<Cost>>,
+    /// What players' logs of PCs like this one say of the row (`larp_game::impact::logged`), a line under the meter.
+    logged: Option<String>,
 }
 
 fn memory(s: &State, item: &Item) -> Memory {
@@ -74,10 +84,61 @@ fn memory(s: &State, item: &Item) -> Memory {
     };
     if slider {
         let totals = if measuring || dropped { Vec::new() } else { known.iter().map(|f| f.map(vram::text)).collect() };
-        return Memory { line, totals, figures: Vec::new() };
+        return Memory { line, totals, ..Memory::default() };
     }
-    let figures = known.iter().map(|f| f.map(|f| (vram::text(f), (f.0 + f.1).cmp(&0)))).collect();
-    Memory { line, totals: Vec::new(), figures }
+    let figures = known.iter().map(|f| f.map(|f| Cost { gpu: None, vram: Some(vram::text(f)), more: (f.0 + f.1).cmp(&0) })).collect();
+    Memory { line, figures, ..Memory::default() }
+}
+
+/// What stands beside a value: the card's time by players' logs, and its memory as this PC measured it (`own`), else
+/// by the logs too.
+fn beside(own: Option<Cost>, gpu: Option<i32>, mb: Option<i32>) -> Option<Cost> {
+    let own = own.or_else(|| mb.map(|v| Cost { gpu: None, vram: Some(vram::text((v, v))), more: v.cmp(&0) }));
+    let Some(gpu) = gpu else { return own };
+    Some(Cost { gpu: Some(format!("{gpu:+}%").replace('-', "−")), vram: own.and_then(|o| o.vram), more: gpu.cmp(&0) })
+}
+
+/// `memory` with what players' logs of PCs like this one say: the card's time, and its memory where this PC has not
+/// measured that itself.
+fn costs(s: &State, item: &Item) -> Memory {
+    let mut m = memory(s, item);
+    let &Item::Opt(o) = item else { return m };
+    let opt = &s.opts[o];
+    if opt.env.is_some() {
+        return m;
+    }
+    let output = Some(output_size(s));
+    let against = |to: &str, from: &str| impact::logged(opt.def.key, to, from, output, larp_gpu::card_is_rx5000());
+    let now = vram::name(opt, opt.wanted);
+    if is_slider(opt) {
+        // Its value now, against off; the measured line below has this PC's own memory.
+        let at = s.menu.look.choosing.map_or(Some(opt.wanted), |n| picks(opt).get(n).copied());
+        let to = at.and_then(|p| vram::name(opt, p));
+        let from = picks(opt).first().and_then(|&p| vram::name(opt, p));
+        if let (Some(to), Some(from)) = (to, from) {
+            let (gpu, mb) = against(&to, &from);
+            m.logged = beside(None, gpu, mb).map(|cost| {
+                let parts: Vec<String> = [("GPU", cost.gpu), ("VRAM", cost.vram)].into_iter().filter_map(|(of, v)| Some(format!("{of} {}", v?))).collect();
+                larp_core::i18n::format("look.impact.logged_off", &[&parts.join(", ")])
+            });
+        }
+        return m;
+    }
+    let Some(now) = now else { return m };
+    let own = std::mem::take(&mut m.figures);
+    let mut any = false;
+    m.figures = picks(opt)
+        .iter()
+        .enumerate()
+        .map(|(n, &p)| {
+            let own = own.get(n).cloned().flatten();
+            let (gpu, mb) = vram::name(opt, p).map_or((None, None), |to| against(&to, &now));
+            any |= gpu.is_some() || (mb.is_some() && own.is_none());
+            beside(own, gpu, mb)
+        })
+        .collect();
+    m.logged = any.then(|| t("look.impact.logged").to_owned());
+    m
 }
 
 fn impact_of(s: &State, item: &Item) -> Option<&'static Impact> {
@@ -124,7 +185,7 @@ pub(super) fn of(s: &State, tab: &Tab, at: usize) -> Impacts {
         let impact = *impact_of(s, item)?;
         let (values, default) = texts(s, item);
         let values = values.iter().map(|v| default.as_ref().filter(|d| !d.is_empty()).and_then(|d| impact.compare(v, d))).collect();
-        Some(Meter { impact, values, now: values_of(s, item).map_or(0, |v| v.1), memory: if impact.weight == Weight::None { Memory::default() } else { memory(s, item) } })
+        Some(Meter { impact, values, now: values_of(s, item).map_or(0, |v| v.1), memory: if impact.weight == Weight::None { Memory::default() } else { costs(s, item) } })
     });
     Impacts { rows, picked }
 }
@@ -232,6 +293,13 @@ impl Impacts {
             c.text(geo.x(x0), geo.y(y + high), &text, font, SUB);
             high += (27.0 * geo.text).max(28.0);
         }
+        if let Some(text) = &m.memory.logged {
+            let font = (BODY_FACE, geo.px(21.0), 400);
+            for l in c.wrap(text, font, geo.s(x1 - x0)) {
+                c.text(geo.x(x0), geo.y(y + high), &l, font, SUB);
+                high += (27.0 * geo.text).max(28.0);
+            }
+        }
         let total = m.memory.totals.get(choosing.unwrap_or(m.now)).and_then(Option::as_ref);
         let text = total.map(|mb| larp_core::i18n::format("look.vram.total", &[mb])).or_else(|| m.memory.line.map(|key| t(key).to_owned()));
         if let Some(text) = text {
@@ -244,19 +312,54 @@ impl Impacts {
         high + 10.0
     }
 
-    /// At the right of a value in the help's list, which ends at `x1`, what it takes of the card's memory more or
-    /// less than the value the option has, as measured. How much room of the line that takes.
-    pub(super) fn draw_figure(&self, c: &mut Canvas, geo: Geo, value: usize, x1: f32, mid: f32) -> f32 {
-        let Some((text, more)) = self.picked.as_ref().and_then(|m| m.memory.figures.get(value)?.as_ref()) else { return 0.0 };
-        let font = (BODY_FACE, geo.px(21.0), 600);
-        let width = c.width(text, font);
-        let rgb = match more {
+    /// The widths of the two columns beside the help's list of values, the card's time and its memory (0: none), with
+    /// their font.
+    fn columns(&self, c: &mut Canvas, geo: Geo) -> (f32, f32, Font) {
+        let Some(m) = &self.picked else { return (0.0, 0.0, (BODY_FACE, geo.px(21.0), 600)) };
+        let mut font = (BODY_FACE, geo.px(21.0), 600);
+        loop {
+            let mut widest = |of: fn(&Cost) -> Option<&String>, head: &str| {
+                let w = m.memory.figures.iter().flatten().filter_map(of).map(|t| c.width(t, font)).fold(0.0, f32::max);
+                if w > 0.0 { w.max(c.width(head, font)) + geo.s(20.0) } else { 0.0 }
+            };
+            let (gpu, vram) = (widest(|f| f.gpu.as_ref(), "GPU"), widest(|f| f.vram.as_ref(), "VRAM"));
+            // At most half the line: the name of the value has the rest.
+            if gpu + vram <= geo.s(330.0) || font.1 <= 8 {
+                return (gpu, vram, font);
+            }
+            font.1 -= 1;
+        }
+    }
+
+    /// The columns' heads at the right of the list's own, which ends at `x1`. How much room the columns take.
+    pub(super) fn draw_heads(&self, c: &mut Canvas, geo: Geo, x1: f32, mid: f32) -> f32 {
+        let (gpu, vram, font) = self.columns(c, geo);
+        let right = geo.x(x1) - geo.s(8.0);
+        for (text, width, x) in [("GPU", gpu, right - vram), ("VRAM", vram, right)] {
+            if width > 0.0 {
+                let w = c.width(text, font);
+                c.text(x - w, mid, text, font, SUB);
+            }
+        }
+        if gpu + vram > 0.0 { gpu + vram + geo.s(8.0) } else { 0.0 }
+    }
+
+    /// In those columns, what a value takes more or less than the value the option has.
+    pub(super) fn draw_figure(&self, c: &mut Canvas, geo: Geo, value: usize, x1: f32, mid: f32) {
+        let Some(cost) = self.picked.as_ref().and_then(|m| m.memory.figures.get(value)?.as_ref()) else { return };
+        let (_, vram, font) = self.columns(c, geo);
+        let right = geo.x(x1) - geo.s(8.0);
+        let rgb = match cost.more {
             Ordering::Less => LIGHTER,
             Ordering::Greater => HEAVIER,
             Ordering::Equal => SUB,
         };
-        c.text(geo.x(x1) - geo.s(8.0) - width, mid, text, font, rgb);
-        width + geo.s(24.0)
+        for (text, x) in [(&cost.gpu, right - vram), (&cost.vram, right)] {
+            if let Some(text) = text {
+                let w = c.width(text, font);
+                c.text(x - w, mid, text, font, rgb);
+            }
+        }
     }
 
     /// Beside a value in the help's list, whether it is lighter or heavier than the default.
@@ -312,7 +415,7 @@ mod tests {
         assert_eq!(than("draw_scale", None), (Weight::High, Some(Ordering::Equal)));
         assert_eq!(than("draw_scale", Some("60%")), (Weight::High, Some(Ordering::Less)));
         assert_eq!(than("draw_scale", Some("125%")), (Weight::High, Some(Ordering::Greater)));
-        assert_eq!(than("texture_detail", Some("1 level down")), (Weight::High, Some(Ordering::Less)));
+        assert_eq!(than("texture_detail", Some("1 level down")), (Weight::Medium, Some(Ordering::Less)));
         assert_eq!(than("lighting", Some("simple")), (Weight::Medium, Some(Ordering::Less)));
         // Not known what the title has, or nothing known of the option: nothing said.
         assert_eq!(than("lod_scale", Some("0.5")), (Weight::Medium, None));
@@ -348,7 +451,7 @@ mod tests {
         for lang in ["en", "de", "es", "fr", "pl", "pt-BR", "tr", "zh-CN", "zh-TW"] {
             larp_core::i18n::initialize(Some(lang));
             for text in ["small", "xlarge"] {
-                let mut s = measured(text);
+                let mut s = on(measured(text), "1920x1080");
                 let tabs = tabs(&s);
                 for (tab, page) in tabs.iter().enumerate() {
                     for (at, item) in rows(page).iter().enumerate() {
@@ -398,7 +501,7 @@ mod tests {
     fn the_memory_is_what_was_measured() {
         let memory = |s: &State| view(s).impact.picked.unwrap().memory;
         let m = memory(&measured("small"));
-        let texts: Vec<Option<&str>> = m.figures.iter().map(|f| f.as_ref().map(|f| f.0.as_str())).collect();
+        let texts: Vec<Option<&str>> = m.figures.iter().map(|f| f.as_ref().and_then(|f| f.vram.as_deref())).collect();
         assert_eq!(texts, [None, Some("−100 MB"), None, Some("+200 … +240 MB"), None]);
         assert_eq!(m.line, Some("look.vram.known"));
         let line = |key: &str, live: bool| {
@@ -408,10 +511,37 @@ mod tests {
             assert!(m.figures.iter().all(Option::is_none), "{key}");
             m.line
         };
-        assert_eq!(line("texture_detail", true), None);
         assert_eq!(line("resolution", true), None);
         assert_eq!(line("water_quality", true), None);
         assert_eq!(line("water_quality", false), None);
+    }
+
+    /// `s` on a screen of this size.
+    fn on(mut s: State, size: &str) -> State {
+        let o = s.opts.iter().position(|o| o.def.key == "resolution").unwrap();
+        s.opts[o].wanted = s.opts[o].def.choices.iter().position(|c| c.text == size);
+        s
+    }
+
+    /// Beside each value what players' logs say of PCs with this output; this PC's own memory comes first.
+    #[test]
+    fn the_values_have_what_players_logs_say() {
+        let _one = RATES.lock().unwrap_or_else(|e| e.into_inner());
+        larp_core::i18n::initialize(Some("en"));
+        let figures = |s: &State| -> Vec<Option<String>> { view(s).impact.picked.unwrap().memory.figures.into_iter().map(|f| f.map(|f| format!("{} {}", f.gpu.unwrap_or_default(), f.vram.unwrap_or_default()))).collect() };
+        let mut s = on(picked("upscaler_mode", Some("quality"), "small"), "2560x1440");
+        s.live = true;
+        let has = |s: &State, text: &str| figures(s).iter().flatten().any(|f| f == text);
+        assert!(has(&s, "+39% +755 MB"), "{:?}", figures(&s));
+        assert!(has(&s, "−19% −210 MB"), "{:?}", figures(&s));
+        let s = on(s, "3840x2160");
+        assert!(figures(&s).iter().all(Option::is_none), "{:?}", figures(&s));
+        let own = || Some(Cost { gpu: None, vram: Some("−700 MB".to_owned()), more: Ordering::Less });
+        assert_eq!(beside(own(), Some(-28), Some(-755)), own().map(|o| Cost { gpu: Some("−28%".to_owned()), ..o }));
+        assert_eq!(beside(own(), None, Some(-755)), own());
+        assert_eq!(beside(None, None, None), None);
+        let s = on(picked("frame_generation", Some("2x"), "small"), "1920x1080");
+        assert_eq!(view(&s).impact.picked.unwrap().memory.logged.as_deref(), Some("Against off: GPU +9%, VRAM +180 MB (players' logs)"));
     }
 
     /// Pictures of rows with a meter, as .ppm files in the folder `LARP_MENU_METERS`.
@@ -422,7 +552,10 @@ mod tests {
         let _one = RATES.lock().unwrap_or_else(|e| e.into_inner());
         for (n, (key, choice, lang, text, choosing)) in [
             ("draw_scale", Some("60%"), "en", "small", None),
-            ("upscaler_mode", Some("quality"), "en", "small", Some(0)),
+            ("upscaler_mode", Some("native"), "en", "small", None),
+            ("upscaler_mode", Some("native"), "de", "xlarge", None),
+            ("frame_generation", Some("2x"), "en", "small", None),
+            ("global_illumination_quality", None, "en", "small", None),
             ("upscaler_sharpening", Some("1.5"), "en", "small", None),
             ("texture_detail", Some("1 level down"), "de", "xlarge", None),
             ("field_of_view", None, "zh-CN", "medium", None),
@@ -436,6 +569,7 @@ mod tests {
         {
             larp_core::i18n::initialize(Some(lang));
             let mut s = if key == "local_shadow_quality" { measured(text) } else { picked(key, choice, text) };
+            s = on(s, "1920x1080");
             s.live = true;
             s.menu.look.choosing = choosing;
             let (w, h, px) = paint(&view(&s), 1920, 1080).unwrap();

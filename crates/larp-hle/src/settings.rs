@@ -92,7 +92,7 @@ impl Opt {
     fn text(&self, pick: Pick) -> String {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
-            None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
+            None if let Some(ours) = layer_default(self.def.target) => format!("default ({ours})"),
             None if self.def.key == "taa" && larp_gpu::dlss::external_active() && !keep_game_taa() => {
                 "default (0)".to_owned()
             }
@@ -107,7 +107,7 @@ impl Opt {
     fn display_text(&self, pick: Pick) -> String {
         match pick {
             Some(i) => display_choice(self.def.target, self.def.choices[i].text),
-            None if let Some(ours) = self.def.target.layer_default() => {
+            None if let Some(ours) = layer_default(self.def.target) => {
                 let default_word = larp_core::i18n::text("menu.value.default");
                 let ours_label = match self.def.target {
                     Target::Upscaler => larp_core::i18n::text("menu.default.dlss_or_fsr").to_owned(),
@@ -358,12 +358,49 @@ fn withdrawn_said(s: &Setting, value: &str) -> Option<String> {
     withdrawn(s, value).map(|w| format!("{} {value} is no longer offered ({}), taken as {}", s.key, w.why, w.now))
 }
 
+/// The light a value of `lighting` chooses, by its name or its number: whether it is the simple one. None is chosen by
+/// `default`, which the layer and the launcher write untouched, nor by anything else.
+fn light(value: &str) -> Option<bool> {
+    let value = value.trim();
+    let is = |name: &str, number: &str| value == number || value.eq_ignore_ascii_case(name);
+    if is("simple", "1") { Some(true) } else { is("normal", "0").then_some(false) }
+}
+
+/// The light the settings file at `settings` chooses ([`light`]), read before [`load`] as that reads it.
+pub fn light_chosen(settings: &Path) -> Option<bool> {
+    let text = read_text(settings).ok()?;
+    light(file::File::parse(&text).entries().filter(|e| e.key == "lighting").last()?.value)
+}
+
+/// What the layer does with one of its own options left at default: as the table has it, but for the light, which hangs on
+/// the card's memory.
+fn layer_default(target: Target) -> Option<&'static str> {
+    if target == Target::Lighting && light_by_card() { Some("simple") } else { target.layer_default() }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For the tests: a card whose memory asks for the simple light.
+    static LIGHT_BY_CARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn light_by_card() -> bool {
+    #[cfg(test)]
+    return LIGHT_BY_CARD.get();
+    #[cfg(not(test))]
+    larp_gpu::twolights::simple_by_card()
+}
+
 /// The choice of `s` whose text is `value` (any case) or whose number it
 /// is, or the one that took the place of a withdrawn value; `Some(None)`
 /// for `default`, `None` if it is none of these.
 fn parse(s: &Setting, value: &str) -> Option<Pick> {
     if value.eq_ignore_ascii_case("default") {
         return Some(None);
+    }
+    // One of two, whatever an older file has.
+    if s.target == Target::Lighting {
+        return Some(light(value).map(usize::from));
     }
     let value = withdrawn(s, value).map_or(value, |w| w.now);
     let lookup = if matches!(s.target, Target::OutputSize { .. }) {
@@ -484,7 +521,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // `off`, `auto`, `share` or any number of MB.
         Target::TextureMemory => larp_gpu::pager::limit::value_of(&text),
         // The same, or its number.
-        Target::ShaderNotice | Target::Lighting => parse(s, text.trim()).flatten().map(|i| s.choices[i].value),
+        Target::Lighting => Some(f64::from(u8::from(light(&text) == Some(true)))),
+        Target::ShaderNotice => parse(s, text.trim()).flatten().map(|i| s.choices[i].value),
         Target::RealFrameCap => match text.trim() {
             "0" => Some(0.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
@@ -591,7 +629,7 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::Lighting => {
             use larp_gpu::lighting::{self, Light};
-            lighting::ask(if value == Some(1.0) { Light::Simple } else { Light::Normal });
+            lighting::ask(if value.map_or_else(light_by_card, |v| v == 1.0) { Light::Simple } else { Light::Normal });
         }
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
@@ -694,7 +732,7 @@ fn display_choice(target: Target, text: &str) -> String {
         "auto" => Some("menu.choice.auto"),
         "needed" => Some("menu.choice.needed"),
         "always" => Some("menu.choice.always"),
-        "normal" => Some("menu.choice.normal"),
+        "normal" => Some("menu.choice.ray_light"),
         "simple" => Some("menu.choice.simple"),
         "helixsr" => Some("menu.choice.helixsr_fg"),
         _ => None,
@@ -2223,30 +2261,51 @@ mod tests {
         assert_eq!(parse(s, "0.62"), parse(s, "62%"));
     }
 
-    /// The light's choice, by its name or its number, is the same again from the file it is written to; no choice is the
-    /// normal light and holds no row. Only the variable does, by either name.
+    /// `lighting` has two lights, by name or number; what the layer and the launcher write untouched, and what is neither,
+    /// chooses none. It is read before the run as the menu reads it, and only the variable holds the row.
     #[test]
-    fn the_lights_choice_comes_back_from_the_file_and_only_the_variable_holds_it() {
+    fn the_lights_choice_is_told_from_none_and_only_the_variable_holds_it() {
         let s = SETTINGS.iter().find(|s| s.key == "lighting").expect("the light's option");
-        assert_eq!((s.when, s.env), (When::Now, Some("LARP_SCREEN_PROBES_LIGHT")));
-        for (i, name) in ["normal", "simple"].into_iter().enumerate() {
-            assert_eq!((parse(s, name), parse(s, &i.to_string())), (Some(Some(i)), Some(Some(i))), "{name}");
+        assert_eq!(s.env, Some("LARP_SCREEN_PROBES_LIGHT"));
+        assert!(matches!(s.when, When::Start(_)));
+        let row = || test_state().opts.into_iter().find(|o| o.def.key == s.key).expect("a row");
+        let path = std::env::temp_dir().join(format!("larp-two-lights-{}.ini", std::process::id()));
+        assert_eq!(light_chosen(&path), None, "no file");
+        std::fs::write(&path, file::default_text()).unwrap();
+        assert_eq!(light_chosen(&path), None, "the file as the layer makes it");
+        for (value, simple) in [
+            ("simple", Some(true)), ("Simple", Some(true)), ("1", Some(true)), ("normal", Some(false)), ("0", Some(false)), ("default", None), ("trace", None),
+        ] {
+            let pick = simple.map(usize::from);
+            assert_eq!(parse(s, value), Some(pick), "{value}");
             let mut file = file::File::parse(&file::default_text());
-            file.set(s.key, name, s.page);
-            let again = file::File::parse(&file.text());
-            let kept = again.entries().filter(|e| e.key == s.key).last().expect("written");
-            assert_eq!(parse(s, kept.value), Some(Some(i)), "{name}");
+            file.set(s.key, value, s.page);
+            std::fs::write(&path, file.text()).unwrap();
+            assert_eq!(light_chosen(&path), simple, "{value}");
+            let mut opt = row();
+            assert_eq!((take(&mut opt, value, 1), opt.wanted), (None, pick), "{value}: nothing to say of it");
         }
-        assert_eq!((parse(s, "default"), parse(s, "trace")), (Some(None), None));
-        let mut opt = test_state().opts.into_iter().find(|o| o.def.key == s.key).expect("a row");
+        let _ = std::fs::remove_file(&path);
+        let mut opt = row();
         assert!(opt.env.is_none() && opt.wanted.is_none() && opt.written().is_none());
-        assert_eq!(opt.when(false), When::Now);
         // From the file alone it is what runs, and nothing is fixed.
         opt.running = Some(1);
         assert_eq!((opt.written(), opt.env.is_none()), (Some(1.0), true));
         // Set by hand it goes before the file.
         opt.env = Some(("normal".to_owned(), 0.0));
         assert_eq!(opt.written(), Some(0.0));
+    }
+
+    /// Where the card asks for the simple light the row starts there, and the other one is written as a choice.
+    #[test]
+    fn on_a_card_with_little_memory_the_default_light_can_be_chosen() {
+        let opt = test_state().opts.into_iter().find(|o| o.def.key == "lighting").expect("a row");
+        for (small, at) in [(false, 0), (true, 1)] {
+            LIGHT_BY_CARD.set(small);
+            assert_eq!(look::default_choice(&opt), Some(at));
+            assert_eq!(opt.text(None), format!("default ({})", opt.def.choices[at].text));
+        }
+        LIGHT_BY_CARD.set(false);
     }
 
     #[test]

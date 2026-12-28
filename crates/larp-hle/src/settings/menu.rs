@@ -973,11 +973,6 @@ fn step(s: &State, o: usize, e: usize, by: usize) -> usize {
 /// once, and given to the title at once or at the next start.
 pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     if s.opts[o].wanted == to {
-        // Confirmed: a lighting there was no card memory for is tried again.
-        let opt = &s.opts[o];
-        if opt.def.target == Target::Lighting && opt.when(s.live) == When::Now {
-            super::ours(opt.def.target, to.map(|i| opt.def.choices[i].value));
-        }
         return;
     }
     let when = s.opts[o].when(s.live);

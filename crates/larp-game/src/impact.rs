@@ -120,9 +120,9 @@ pub const IMPACTS: &[Impact] = &[
     // 1920x1080); CHANGELOG, "Frame generation holds the game up less" (it did cost the game's own frames time).
     // How two rates compare is not measured.
     i("frame_generation", Medium, GPU_VRAM, Least("off")),
-    // CHANGELOG, "Simple lighting": in place of the probes' trace and the lighting set. Players' logs: 0.5 % of the
-    // card's time (-1.1 to 2.0, 21 PCs).
-    i("lighting", Low, GPU, Listed(&["simple", "normal"])),
+    // The flat fill in place of the game's own rays run as ordinary programs, measured on an RX 5700 XT: most of the
+    // light's time on the card and some 700 MB of its memory.
+    i("lighting", High, GPU_VRAM, Listed(&["simple", "normal"])),
     // docs/plano-fps-i3-10105-rx5700xt.md, "CompararAntiLag": 0.0025 ms a frame for the call itself; what the driver
     // does besides was not told apart, so no end is called the faster one.
     i("antilag2", Low, CPU, Unknown),
@@ -191,8 +191,8 @@ pub const START_IMPACTS: &[Impact] = &[
 /// Lines that differ on a card whose rays are traced: the players' logs behind [`IMPACTS`] are nearly all of cards
 /// that trace none (20 PCs of such cards, 12 with any change made), and these options are the ones rays do work for.
 const TRACED: &[Impact] = &[
-    // As before those logs: in place of the probes' trace and the lighting set.
-    i("lighting", Medium, GPU, Listed(&["simple", "normal"])),
+    // The flat fill in place of rays the card traces itself: how much that takes off was not measured apart.
+    i("lighting", Medium, GPU_VRAM, Listed(&["simple", "normal"])),
     i("global_illumination_quality", Unmeasured, GPU_VRAM, Listed(QUALITY)),
     i("reflection_quality", Unmeasured, GPU, Unknown),
 ];
@@ -286,7 +286,7 @@ mod tests {
 
     #[test]
     fn a_card_that_traces_rays_has_its_own_lines() {
-        for (key, plain, traced) in [("lighting", Low, Medium), ("global_illumination_quality", Medium, Unmeasured), ("reflection_quality", Low, Unmeasured), ("upscaler", Medium, Medium)] {
+        for (key, plain, traced) in [("lighting", High, Medium), ("global_illumination_quality", Medium, Unmeasured), ("reflection_quality", Low, Unmeasured), ("upscaler", Medium, Medium)] {
             assert_eq!((of(key, false).unwrap().weight, of(key, true).unwrap().weight), (plain, traced), "{key}");
         }
         assert!(TRACED.iter().all(|x| IMPACTS.iter().any(|y| y.key == x.key)));

@@ -665,8 +665,8 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
     file.push(("darner_mouse", if s.get("keyboard") == "darner" { "on" } else { "off" }.into()));
     // The default as no choice, so that nothing of the launcher's fixes the F10 row.
     file.push(("shader_notice", match s.get("shader_notice") { v @ ("off" | "always") => v, _ => "default" }.into()));
-    // The same for the light, which the console's profile may have chosen.
-    file.push(("lighting", if s.on("simple_light") { "simple" } else { "default" }.into()));
+    // The same for the light: `default` leaves it to the card's memory, `normal` is the game's ray light chosen.
+    file.push(("lighting", match s.get("simple_light") { "on" => "simple", "never" => "normal", _ => "default" }.into()));
     file.push(("borderless", if s.get("window_mode") == "windowed" { "off" } else { "on" }.into()));
     menu.push(("prompts", s.get("prompts").into()));
     menu.push(("controls", s.get("input").into()));
@@ -1138,6 +1138,12 @@ fn keys_scheme(layer: &Layer) -> String {
     }
 }
 
+/// Simple lighting switched off, on a card of so many GB: a choice where the card itself would ask for it, or is not known;
+/// elsewhere the same as none, so that a profile stays the one chosen.
+pub fn no_simple_light(vram_gb: Option<f64>) -> &'static str {
+    if vram_gb.is_some_and(|gb| gb >= crate::profiles::SMALL_CARD_GB) { "auto" } else { "never" }
+}
+
 /// The launcher's choices that F10 has too, beside the ones of [`HELD`]'s files: its built-in
 /// defaults put back these as well, which it cannot itself, as PLAY gives them by the command
 /// line and by variables.
@@ -1360,7 +1366,8 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
         _ => {}
     }
     match get(&file, "lighting") {
-        Some("default" | "normal" | "0") => put(s, "simple_light", "off".to_owned()),
+        Some("default") => put(s, "simple_light", "auto".to_owned()),
+        Some("normal" | "0") => put(s, "simple_light", no_simple_light(card().map(|c| c.1)).to_owned()),
         Some("simple" | "1") => put(s, "simple_light", "on".to_owned()),
         _ => {}
     }
@@ -2475,7 +2482,7 @@ mod tests {
             ("texture_memory", &["off", "auto", "400 MB", "1500 MB"]),
             ("first_person", &["on", "off"]),
             ("shader_notice", &["off", "needed", "always"]),
-            ("simple_light", &["on", "off"]),
+            ("simple_light", &["on", "auto", "never"]),
             ("keyboard", &["classic", "darner"]),
             ("window_mode", &["windowed", "borderless", "fullscreen"]),
         ] {
@@ -2788,7 +2795,7 @@ mod tests {
     fn simple_lighting_is_off_by_default_and_asks_for_the_simple_light() {
         let d = scratch("simple-light");
         let layer = layer_in(&d, true, false);
-        for (ini, value) in [("", "default"), ("simple_light = on\n", "simple")] {
+        for (ini, value) in [("", "default"), ("simple_light = off\n", "default"), ("simple_light = never\n", "normal"), ("simple_light = on\n", "simple")] {
             let s = Settings::parse(ini);
             assert!(menu_choices(&s, Some(&layer)).0.contains(&("lighting", value.into())), "{ini}");
             // Never as a variable, which would hold the F10 row; one the player set by hand goes along.
@@ -3161,14 +3168,23 @@ mod tests {
         let ini = layer.home.join("data").join("7952987A").join("settings.ini");
         let value = || ini_values(&ini).get("lighting").cloned();
         assert_eq!(value().as_deref(), Some("simple"));
-        for (f10, here) in [("normal", "off"), ("simple", "on"), ("default", "off"), ("simple", "on")] {
+        for (gb, off) in [(0.0, "never"), (6.0, "never"), (7.9, "auto")] {
+            CARD_GB.set(gb);
+            set_ini_values(&ini, &vec![("lighting", "simple".into())]).unwrap();
+            s = reopened(&s, &layer);
+            set_ini_values(&ini, &vec![("lighting", "normal".into())]).unwrap();
+            s = reopened(&s, &layer);
+            assert_eq!(s.get("simple_light"), off, "{gb} GB");
+        }
+        CARD_GB.set(0.0);
+        for (f10, here) in [("simple", "on"), ("normal", "never"), ("simple", "on"), ("default", "auto"), ("simple", "on")] {
             set_ini_values(&ini, &vec![("lighting", f10.into())]).unwrap();
             s = reopened(&s, &layer);
             assert_eq!(s.get("simple_light"), here);
             write_as_play(&mut s, &layer);
             assert_eq!(value().as_deref(), Some(f10), "not touched here");
         }
-        for (here, file) in [("off", "default"), ("on", "simple")] {
+        for (here, file) in [("auto", "default"), ("never", "normal"), ("on", "simple")] {
             s.set("simple_light", here);
             write_as_play(&mut s, &layer);
             assert_eq!(value().as_deref(), Some(file));

@@ -30,7 +30,7 @@ fn openings() -> bool {
 
 /// Whether the room's openings are read: by the set's term, or by the simple light, for those no camera has seen.
 fn openings_read() -> bool {
-    openings() || simple::on()
+    openings() || (simple::on() && !simple::flat::asked())
 }
 
 /// Whether an opening the grid shows covered at its own plane gives no light (`LARP_PROBE_OPENING_PLANE`, on; `0` leaves it out; with the
@@ -90,9 +90,9 @@ pub(super) fn wants_cube() -> bool {
     sky_term() || openings() || refl_share() > 0.0
 }
 
-/// Whether the occupancy grid is kept (it needs the frame constants' camera).
+/// Whether the occupancy grid is kept (it needs the frame constants' camera). The flat fill has none.
 pub(super) fn occ_wanted() -> bool {
-    sky_term() || openings()
+    (sky_term() || openings()) && !simple::flat::on()
 }
 
 /// Whether the ways of a probe inside whose own place in the grid is solid start in the air before it
@@ -362,6 +362,13 @@ pub(super) fn frame(
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| tracing::info!(sky_term = sky_term(), openings = openings(), cube, grid = occ.is_some(), "screen probes: the sky term (the set's sky term, the set's openings)"));
     Frame { constants, occ, records: kept }
+}
+
+/// The constants of a pass that reads the sky cube, where there is one, and nothing else of this.
+pub(super) fn cube_alone(cube: bool) -> [u32; G4_CONSTANTS as usize] {
+    let mut constants = [0; G4_CONSTANTS as usize];
+    constants[0] = if cube { G4_CUBE } else { 0 };
+    constants
 }
 
 impl Frame {

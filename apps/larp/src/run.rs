@@ -853,20 +853,35 @@ mod quiet_title_watchdog_tests {
     }
 }
 
+/// The layer's settings file of the title `exe` belongs to.
+fn settings_file(exe: &Path) -> Option<std::path::PathBuf> {
+    let cfg = larp_core::Config::load().ok()?;
+    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
+    let title = larp_hle::runtime::Title::from_manifest(&manifest);
+    let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id)).ok()?;
+    Some(storage.with_file_name("settings.ini"))
+}
+
+/// Whether `LARP_RT_LOWERED=1` is known for the build of the game at `exe`. (Reads all of it.)
+fn lowers(exe: &Path) -> bool {
+    std::fs::read(exe).is_ok_and(|image| larp_game::hooks::structure_memory_known(&blake3::hash(&image).to_hex()))
+}
+
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `larp_hle::settings`): each variable the
 /// environment does not set is set from it, each budget the command line
 /// does not give is taken from it. Also reads NVIDIA's shader heap for the
-/// menu. Run before anything reads them (the advisor, the mods, the title).
+/// menu. The light's switches too, by its setting (`larp_gpu::twolights`).
+/// Run before anything reads them (the advisor, the mods, the title).
 pub fn menu_choices(exe: &Path, stream: Option<StreamBudget>, card: Option<u64>) -> (Option<StreamBudget>, Option<u64>) {
     #[cfg(windows)]
     larp_hle::settings::shader_heap_is(crate::nvprofile::query_heap_mb("larp.exe"));
-    let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
-    let title_dir = exe.parent().unwrap_or(Path::new("."));
-    let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
-    let title = larp_hle::runtime::Title::from_manifest(&manifest);
-    let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
-    let settings = storage.with_file_name("settings.ini");
+    let settings = settings_file(exe);
+    // SAFETY: at the start, before any thread of ours reads the environment and anything the light's switches.
+    let light = unsafe { larp_gpu::twolights::choose(settings.as_deref().and_then(larp_hle::settings::light_chosen), || lowers(exe)) };
+    println!("{light}");
+    let Some(settings) = settings else { return (stream, card) };
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
     let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 8] = [
         ("prompts", "LARP_PROMPTS", |v| match v {

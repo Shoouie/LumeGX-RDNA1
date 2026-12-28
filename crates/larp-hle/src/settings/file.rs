@@ -175,6 +175,7 @@ fn localize_start_reason(why: &str) -> &str {
         "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
         "its shadow texture is made only as the title starts" => "setting.start_reason.shadow_texture",
         "the scene its rays are traced in is made once, as the title starts" => "setting.start_reason.shadow_scene",
+        "the shaders and buffers of a light are chosen once, as the title starts" => "setting.start_reason.light",
         _ => return why,
     };
     larp_core::i18n::text(key)

@@ -1556,6 +1556,7 @@ impl App {
             ("world_lod", _) => value.parse::<f64>().ok().map(|v| format!("{:.0}%", v * 100.)),
             ("recording_threads", _) if value.parse::<u8>().is_ok() => Some(fmt(self.t("v_threads"), &[value])),
             ("mouse_sens", _) if value.parse::<f64>().is_ok() => Some(format!("{}×", self.num(value))),
+            ("simple_light", _) => Some(self.t(if self.light_is_simple(value) { "v_on" } else { "v_off_f" }).to_owned()),
             ("frame_generation", _) if value == "off" => Some(self.t("v_off_f").to_owned()),
             ("frame_generation", Some(("helixsr", _))) => {
                 let name = play::fg_label(value);

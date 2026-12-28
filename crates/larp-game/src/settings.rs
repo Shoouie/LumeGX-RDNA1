@@ -117,6 +117,7 @@ impl Target {
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::FieldOfView => Some("100%"),
             Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
             Target::ShaderNotice => Some("needed"),
+            // (On a card with little memory the other: `larp_hle`'s settings ask the card.)
             Target::Lighting => Some("normal"),
         }
     }
@@ -335,6 +336,7 @@ const fn untested(
 /// once (+0x5AD09F0's copy, `frame_build_render_state`), which then reads the
 /// texture's size with no check: turned on in play, it crashed at +0x7B5799.
 /// Its frame reset would build the targets too.
+const LIGHT: When = When::Start("the shaders and buffers of a light are chosen once, as the title starts");
 const SHADOW_TEXTURE: When = When::Start("its shadow texture is made only as the title starts");
 
 /// The scene the local lights' rays are traced in is made once (title+0x5B28160,
@@ -684,10 +686,11 @@ pub const SETTINGS: &[Setting] = &[
         key: "lighting",
         page: Page::Picture,
         label: "Lighting",
-        about: "How light spreads without ray tracing: normal is our full lighting, simple a softer, simpler one; where ray tracing is in use this has no effect.",
+        about: "normal is the game's own ray-traced light, worked out by shaders on cards without ray tracing. simple is a flat, even light that takes much less time and memory of the card: for cards with little memory. With nothing chosen a card with 6 GB or less of its own memory starts with simple, any other with normal.",
         target: Target::Lighting,
+        // (`normal` is the default light chosen by the player, whatever the card; `default` leaves it to the card.)
         choices: &[c("normal", 0.0), c("simple", 1.0)],
-        when: When::Now,
+        when: LIGHT,
         env: Some("LARP_SCREEN_PROBES_LIGHT"),
     },
     Setting {

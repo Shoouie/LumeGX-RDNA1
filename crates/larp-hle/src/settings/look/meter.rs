@@ -94,7 +94,9 @@ fn impact_of(s: &State, item: &Item) -> Option<&'static Impact> {
     match *item {
         Item::Opt(o) | Item::Size(o) => {
             let def = s.opts[o].def;
-            impact::of(def.key, !larp_gpu::probes_lit_here()).or((def.page == Page::Untested).then_some(&impact::UNKNOWN))
+            // (The lights are told apart by whether the card itself traces; the game's rays also run without that.)
+            let traced = if def.target == larp_game::settings::Target::Lighting { larp_gpu::rays_traced() } else { !larp_gpu::probes_lit_here() };
+            impact::of(def.key, traced).or((def.page == Page::Untested).then_some(&impact::UNKNOWN))
         }
         Item::Start(i) => impact::of_start(crate::settings::extra::STARTS[i].key),
         Item::Console => impact::of_start("console"),

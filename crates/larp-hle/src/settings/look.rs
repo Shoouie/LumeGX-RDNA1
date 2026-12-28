@@ -1636,7 +1636,7 @@ fn is_switch(opt: &super::Opt) -> bool {
 
 /// The choice the layer takes for one of its own options left at default, where it is one of them.
 pub(super) fn default_choice(opt: &super::Opt) -> Option<usize> {
-    let text = match opt.def.target.layer_default()? {
+    let text = match super::layer_default(opt.def.target)? {
         "English" => "en",
         text => text.trim_end_matches(" EV"),
     };

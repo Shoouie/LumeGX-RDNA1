@@ -3500,6 +3500,11 @@ pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
 }
 
+/// Whether the places are known that `LARP_RT_LOWERED=1` needs in this build; a run with it ends at its start without them.
+pub fn structure_memory_known(blake3_hex: &str) -> bool {
+    hooks(blake3_hex).is_some_and(|h| h.bvh_alloc.is_some() && h.bvh_free.is_some() && h.bvh_arena.is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

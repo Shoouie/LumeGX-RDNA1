@@ -1834,6 +1834,11 @@ impl App {
         self.hw.as_ref().is_some_and(|h| h.vram_gb > 0. && h.vram_gb < profiles::SMALL_CARD_GB)
     }
 
+    /// Whether the game runs with simple lighting where the choice is `value`.
+    pub(crate) fn light_is_simple(&self, value: &str) -> bool {
+        value == "on" || value == "auto" && self.small_card()
+    }
+
     fn page_quality(&mut self, ui: &mut egui::Ui) {
         let fsr = play::has_fsr(self.root.layer.as_ref());
         let host = self.profile_host();
@@ -1979,16 +1984,14 @@ impl App {
                 banner(ui, &fmt(self.t("fg_queue_dxgi"), &[dll]), true);
             }
         }
-        // Simple lighting: the layer ignores it where ray tracing is used.
+        // Simple lighting: with nothing chosen a card with little memory has it.
         let row = slot(ui, 64.);
-        self.switch(
-            ui,
-            cell(row, 0, 2),
-            "simple_light",
-            "simple_light",
-            "simple_light_note",
-            "\u{e706}",
-        );
+        let on = self.light_is_simple(self.s.get("simple_light"));
+        self.switch_value(ui, cell(row, 0, 2), "simple_light", "simple_light", "simple_light_note", "\u{e706}", on);
+        if self.s.get("simple_light") == "off" {
+            let vram = self.hw.as_ref().map(|h| h.vram_gb);
+            self.s.set("simple_light", play::no_simple_light(vram));
+        }
         self.choose(
             ui,
             cell(row, 1, 2),

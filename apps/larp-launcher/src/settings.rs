@@ -56,7 +56,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("pipeline_wait", "auto"),
     ("cpu_reuse", "on"),
     ("mesh_defer", "on"),
-    ("simple_light", "off"),
+    ("simple_light", "auto"),
     // `auto`: the layer goes by the PC's processors; or 5 to 8. (Was `cpu_workers`: see `old_threads`.)
     ("recording_threads", "auto"),
     ("async_compute", "off"),
@@ -257,6 +257,11 @@ impl Settings {
         if s.get("pipeline_wait") == "off" {
             s.set("pipeline_wait", "auto");
         }
+        // So it was with the light: "off" is in every older file. Now that the card decides where nothing was chosen,
+        // "never" is the chosen one.
+        if s.get("simple_light") == "off" {
+            s.set("simple_light", "auto");
+        }
         s
     }
 
@@ -410,6 +415,14 @@ mod tests {
         assert_eq!(of("hide_on_play = off\r\nclose_on_play = on\r\n"), "off");
         // What it was taken as stays through a save.
         assert_eq!(of(&Settings::parse("close_on_play = off\r\n").text()), "off");
+    }
+
+    #[test]
+    fn the_old_default_of_the_light_leaves_it_to_the_card() {
+        for (saved, is) in [("off", "auto"), ("auto", "auto"), ("on", "on"), ("never", "never")] {
+            assert_eq!(Settings::parse(&format!("simple_light = {saved}\n")).get("simple_light"), is);
+        }
+        assert_eq!(Settings::default().get("simple_light"), "auto");
     }
 
     #[test]

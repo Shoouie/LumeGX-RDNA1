@@ -79,7 +79,7 @@ pub const PROFILES: &[Profile] = &[
             ("draw_scale", "80%"),
             ("crowd_density", "65%"),
             ("traffic_density", "65%"),
-            ("simple_light", "off"),
+            ("simple_light", "auto"),
         ],
     },
     Profile {
@@ -98,7 +98,7 @@ pub const PROFILES: &[Profile] = &[
             ("draw_scale", "125%"),
             ("crowd_density", "100%"),
             ("traffic_density", "100%"),
-            ("simple_light", "off"),
+            ("simple_light", "auto"),
         ],
     },
 ];
@@ -503,7 +503,7 @@ mod tests {
             "texture_detail" => one(&["full", "1 level down", "2 levels down"]),
             "stream_budget" => one(&["auto", "default", "3500", "3000", "2500", "2000"]),
             "world_lod" => one(&["keep", "default", "0.5"]),
-            "simple_light" => one(&["on", "off"]),
+            "simple_light" => one(&["on", "auto"]),
             "frame_generation" => value == "off",
             "draw_scale" => crate::settings::DRAW_STEPS.contains(&value),
             "crowd_density" | "traffic_density" => crate::settings::DENSITY_STEPS.contains(&value),

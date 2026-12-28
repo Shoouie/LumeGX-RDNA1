@@ -481,7 +481,9 @@ impl Bench {
                 (vec![own(s!("sky_mean"), [1, 1, 1])], street.into_iter().chain(kept_steps()).chain(trace).collect())
             }
         };
-        passes.extend(grid);
+        if way != Way::Flat {
+            passes.extend(grid);
+        }
         passes.extend(light);
         let sky = card.buffer(&vec![0u8; SKY_BYTES as usize]);
         let occ = card.buffer(&vec![0u8; OCC_BYTES]);

@@ -2409,10 +2409,10 @@ extern "system" fn own_upscaler_mask(run: usize) -> usize {
 }
 
 /// Changes the title's own upscaler's call for the mask of marked things in the image at `base`
-/// ([`own_upscaler_mask`]), for `LARP_OWN_UPSCALER_MASK=1`: without it Focus tints nothing where
+/// ([`own_upscaler_mask`]), unless `LARP_OWN_UPSCALER_MASK=0`: without it Focus tints nothing where
 /// that upscaler enlarges the picture, as it does on a Series S. Call before the title runs.
 pub fn own_upscaler_mask_kept(base: usize, mode: &larp_game::hooks::UpscalerMode) {
-    if !std::env::var("LARP_OWN_UPSCALER_MASK").is_ok_and(|v| v.trim() == "1") {
+    if !larp_core::switch::on_or("LARP_OWN_UPSCALER_MASK", true) {
         return;
     }
     let m = &mode.own_mask;

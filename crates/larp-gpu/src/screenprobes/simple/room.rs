@@ -42,9 +42,9 @@ pub(super) fn own() -> Option<f32> {
     })
 }
 /// What holds where `LARP_SIMPLE_ROOM_LEFT` is not set.
-const LEFT_DEFAULT: bool = false;
-/// Whether a brighter room's level is left behind on the way into a darker one, and an old one goes (`LARP_SIMPLE_ROOM_LEFT=1`;
-/// off: both stay).
+const LEFT_DEFAULT: bool = true;
+/// Whether a brighter room's level is left behind on the way into a darker one, and an old one goes (`LARP_SIMPLE_ROOM_LEFT=0`:
+/// both stay).
 pub(super) fn left() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| larp_core::switch::on_or("LARP_SIMPLE_ROOM_LEFT", LEFT_DEFAULT))

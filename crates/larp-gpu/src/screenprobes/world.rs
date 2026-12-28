@@ -61,7 +61,7 @@ unsafe impl Send for Passes {}
 unsafe impl Sync for Passes {}
 
 /// What holds where `LARP_SWRT_WORLD_HOLD` is not set.
-const HOLD_DEFAULT: bool = false;
+const HOLD_DEFAULT: bool = true;
 /// Whether a probe that was ours keeps what its rays met last while the tree is not whole about it, and while our rays rest for a
 /// moment ([`goes_on`]); and whether one that is partly in a room, by a large window or in a doorway, is told of what it meets there.
 /// Without it the title takes the sky for all rays of such a probe, and the glass near it reads that (`PS_Textured_Eight` reads these
@@ -85,7 +85,8 @@ pub(crate) fn goes_on() -> bool {
 fn bridged(last: u64, now: u64, anew: u64) -> bool {
     last >= anew && now.saturating_sub(last) <= PAUSE
 }
-/// The frame of the last cut of the camera or gap in the picture (a load): what was kept before it is let go.
+/// The frame of the last cut of the camera that the upscaler was told of, or gap in the picture (a load): what was kept before it is
+/// let go. (With the title's own upscaler a cut without a gap is not noticed.)
 pub(super) static ANEW: AtomicU64 = AtomicU64::new(0);
 /// There is one in this frame.
 pub(super) fn anew() {
@@ -498,7 +499,7 @@ impl Drop for Counted {
         // (One of them is counted, `crate::swrttitle::counts`.)
         let each = |k: usize| f64::from(since[k]);
         tracing::info!(
-            "world probes: a frame of the last {of}: {:.0} cells about our probes asked for (with repeats), {:.1} probes in the title's list, {:.1} of them walked, {:.1} of them in rooms and filled, {:.1} outdoors and filled (LARP_SWRT_STREET=1), {:.1} left out where the tree is not whole, {:.1} inside walls (LARP_SWRT_INSIDE=1); with LARP_SWRT_WORLD_HOLD=1 {:.2} kept what they had while the tree is not whole there, {:.2} went back to the title's and {:.2} are partly in a room; {:.0} of their rays met a surface, {:.1} left the tree (dark, but for {:.1} of rooms up to the sky: LARP_SWRT_DAYLIGHT=1). \
+            "world probes: a frame of the last {of}: {:.0} cells about our probes asked for (with repeats), {:.1} probes in the title's list, {:.1} of them walked, {:.1} of them in rooms and filled, {:.1} outdoors and filled (LARP_SWRT_STREET=1), {:.1} left out where the tree is not whole, {:.1} inside walls (LARP_SWRT_INSIDE=1); with LARP_SWRT_WORLD_HOLD {:.2} kept what they had while the tree is not whole there, {:.2} went back to the title's and {:.2} are partly in a room; {:.0} of their rays met a surface, {:.1} left the tree (dark, but for {:.1} of rooms up to the sky: LARP_SWRT_DAYLIGHT=1). \
              Of our rays {:.0} went farther than the title's, {:.0} of them ended there with a probe's light, {:.2e} on average in its picture's units; {:.0} went on. \
              Of these frames {} took the probes' pictures as seen under the same turn before, {} had none and let every ray go on. \
              Card times (LARP_CARD_TIMES=1) are under layer: title light, world probes' rays / rays end in world probes",

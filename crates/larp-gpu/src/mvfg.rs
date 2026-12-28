@@ -135,13 +135,13 @@ fn switches() -> u32 {
     })
 }
 
-/// The rules that count only when asked for, as the shader's flag bits: what lies on a window moves with the glass
-/// (`LARP_MVFG_PANES=1`), and light and shadow on the road go by its look about a place (`LARP_MVFG_ROAD=1`).
-fn asked_for() -> u32 {
+/// The rules with a switch of their own, as the shader's flag bits: what lies on a window moves with the glass
+/// (`LARP_MVFG_PANES`), and light and shadow on the road go by its look about a place (`LARP_MVFG_ROAD`). On; `0`: not.
+fn panes_and_road() -> u32 {
     static PANES: OnceLock<bool> = OnceLock::new();
     static ROAD: OnceLock<bool> = OnceLock::new();
-    let panes = crate::perf_flags::env_opt_in(&PANES, "LARP_MVFG_PANES", "MVFG frame generation: dirt on a window moves with the glass");
-    let road = crate::perf_flags::env_opt_in(&ROAD, "LARP_MVFG_ROAD", "MVFG frame generation: light on the road by its look about a place");
+    let panes = crate::perf_flags::env_bool(&PANES, "LARP_MVFG_PANES", "MVFG frame generation: dirt on a window moves with the glass");
+    let road = crate::perf_flags::env_bool(&ROAD, "LARP_MVFG_ROAD", "MVFG frame generation: light on the road by its look about a place");
     (if panes { F_PANES } else { 0 }) | (if road { F_ROAD } else { 0 })
 }
 
@@ -828,7 +828,7 @@ impl Context {
         // (Between a picture with the interface and one without it that would move with the scene.)
         let show_b = !history.valid || f.reset || history.render != f.render || history.bare != hudless.is_some()
             || history.vectors_size != f.vectors_size || history.depth_inverted != f.depth_inverted;
-        let mut flags = switches() | asked_for();
+        let mut flags = switches() | panes_and_road();
         if f.depth_inverted {
             flags |= F_DEPTH_INVERTED;
         }

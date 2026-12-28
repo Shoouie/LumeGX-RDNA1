@@ -144,6 +144,13 @@ pub(crate) fn any_moment() -> bool {
     ANY_MOMENT.load(Relaxed)
 }
 
+/// No more pictures of any moment in this run: FSR makes 2x where it is asked for a rate.
+pub(crate) fn no_moments(why: &str) {
+    if ANY_MOMENT.swap(false, Relaxed) {
+        tracing::warn!("FSR frame generation to a frame rate is off for the rest of the run, 2x takes over: {why}");
+    }
+}
+
 /// Whether AMD's runtime, which offers `versions` (the newest first), can make pictures of any moment on
 /// this card in this run: the version it will run is the one ours are for, with our passes in this build and the
 /// host device watched for its, and it is not AMD's swap chain that shows the pictures.

@@ -1698,6 +1698,12 @@ impl App {
                 if current.starts_with("mvfg ") && !v.iter().any(|(value, _)| *value == current) {
                     v.insert(mvfg, named(current.clone()));
                 }
+                // FSR's Auto, set on another card or in F10: what the layer makes of it here, where the card is known.
+                if current.starts_with("fsr auto ") && !v.iter().any(|(value, _)| *value == current) {
+                    let name = self.name_of(key, &current);
+                    let label = if self.hw.is_some() { fmt(self.t("v_runs_here_as"), &[&name, &self.name_of(key, "fsr 2x")]) } else { name };
+                    v.insert(2, (current.clone(), label));
+                }
                 let (actual, reason) = play::fg_actual(&current, self.has_rtx, self.hw.as_ref().map(Hardware::is_intel), play::has_xess(layer), upscaler, helix);
                 if reason.is_some() {
                     let runs = self.name_of(key, &actual);
@@ -3509,6 +3515,29 @@ mod choice_names {
                 }
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// FSR's Auto kept from another card: in the list by its name, with what runs in its place, and never chosen away.
+    #[test]
+    fn a_kept_fsr_auto_is_in_the_list_on_every_card() {
+        let (mut app, dir) = app("fsr-auto");
+        put(&dir, &["fsr/amd_fidelityfx_loader_dx12.dll", "fsr/amd_fidelityfx_upscaler_dx12.dll"]);
+        app.has_rtx = false;
+        app.s.set("upscaler", "fsr quality");
+        app.s.set("frame_generation", "fsr auto 40");
+        let shown = |app: &App| {
+            let (values, labels) = app.make_choices("frame_generation");
+            assert_eq!(values.iter().filter(|v| *v == "fsr auto 40").count(), 1);
+            (values.iter().filter(|v| v.starts_with("fsr auto ")).count(), labels[values.iter().position(|v| v == "fsr auto 40").unwrap()].clone())
+        };
+        app.hw = None;
+        assert_eq!(shown(&app), (1, "FSR Auto 40".to_owned()), "a card not known yet");
+        for (card, offered, label) in [("AMD Radeon RX 5700 XT", 3, "FSR Auto 40"), ("AMD Radeon RX 9070 XT", 1, "FSR Auto 40 (here: FSR 2\u{d7})")] {
+            app.hw = Some(Hardware { gpu: card.into(), vram_gb: 8., screen_w: 1920, screen_h: 1080, hz: 60, ram_gb: 16., cpu_cores: 8, cpu_threads: 16, card_refused: false, refused: Vec::new(), too_old: None, driver: None });
+            assert_eq!(shown(&app), (offered, label.to_owned()), "{card}");
+        }
+        assert_eq!(app.s.get("frame_generation"), "fsr auto 40");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

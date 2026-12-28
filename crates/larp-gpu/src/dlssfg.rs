@@ -2943,6 +2943,13 @@ pub(crate) fn present(
         p.show_out(host);
     }
     let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
+        if wanted.any_moment {
+            // Auto has up to four pictures a frame, 2x one: there may be room for that, once all that Auto has is let
+            // go. So it is off for some presents first.
+            crate::fsrfg::no_moments("no textures for its pictures");
+            HOLD.store(HOLD_PRESENTS, Relaxed);
+            return aside(p, failed);
+        }
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
     };

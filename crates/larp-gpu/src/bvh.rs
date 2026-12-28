@@ -231,7 +231,8 @@ fn centres_met() -> bool {
 /// The descriptions of a call as the builder is given them, `W` eight-byte words each: the title's,
 /// with the addresses of the triangles its programs read by address stood in for
 /// (`crate::memory::stand_in`). Those are the programs of an update and of an unpacking; a new
-/// structure's get their buffers as root views. And a new structure's scratch memory ([`scratch`]).
+/// structure's get their buffers as root views, all but the geometry's matrix ([`by_address`]). And a new
+/// structure's scratch memory ([`scratch`]).
 /// The builder copies the descriptions within the call.
 struct Given<const W: usize> {
     descs: Vec<[u64; W]>,
@@ -269,7 +270,11 @@ impl<const W: usize> Given<W> {
         for d in &mut out {
             // Destination; type and flags; count and layout; the geometries.
             let (bottom, flags, n, plain) = (d[1] as u32 == 1, (d[1] >> 32) as u32, d[2] as u32, d[2] >> 32 == 0);
-            if !bottom || !plain || !takes(flags) || n == 0 || n > 1 << 16 {
+            if !bottom || !plain || n == 0 || n > 1 << 16 {
+                continue;
+            }
+            let all_words = takes(flags);
+            if !all_words && !matrices_met() {
                 continue;
             }
             let read_one = |g: u64| -> Option<[u64; 7]> {
@@ -280,7 +285,10 @@ impl<const W: usize> Given<W> {
                 Some(w)
             };
             let Some(mut all) = (0..u64::from(n)).map(read_one).collect::<Option<Vec<_>>>() else { continue };
-            let stood = crate::list::with_recording(list as crate::object::This, |l, _| all.iter_mut().for_each(|g| stand_in(l, g)));
+            if !all.iter().any(|g| by_address(g, all_words).iter().any(Option::is_some)) {
+                continue;
+            }
+            let stood = crate::list::with_recording(list as crate::object::This, |l, _| all.iter_mut().for_each(|g| stand_in(l, g, all_words)));
             if stood.is_some() {
                 d[3] = all.as_ptr() as u64;
                 geometries.push(all);
@@ -310,8 +318,28 @@ fn ranges(g: &[u64; 7]) -> [Option<(usize, u64, u64)>; 3] {
     [of(1, 0, 48), of(4, 0, index), of(5, before, vertex)]
 }
 
-fn stand_in(list: &crate::host::HostList, g: &mut [u64; 7]) {
-    for (word, before, len) in ranges(g).into_iter().flatten() {
+/// `LARP_TREE_MATRIX` (on; 0: not): a new structure's programs reach a geometry's matrix as an update's do.
+fn matrices_met() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_TREE_MATRIX").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Of [`ranges`], those the programs read by address: `all` of an update's and an unpacking's, a new structure's matrix
+/// alone.
+///
+/// The matrix lies in a small buffer that shares its 64 KiB with others, and the directory of title memory by address
+/// shows one copy a page, which need not be that buffer's: the programs read what else had lain there. Of leaf cards of two
+/// crossed halves the second, the one with a matrix, came out 1e13 to 1e30 long, 45 to 50 of 56 such structures at some frame
+/// resets and none at others. Where that reached the scene's tree (193 of 3,801 parts), it stretched the box of all centres,
+/// in which nearly every part then had the same place on the builder's curve: a ray opened 242 boxes of that tree and
+/// not 20, until a reset had the cards built again.
+fn by_address(g: &[u64; 7], all: bool) -> [Option<(usize, u64, u64)>; 3] {
+    let [matrix, index, vertex] = ranges(g);
+    if all { [matrix, index, vertex] } else { [matrix, None, None] }
+}
+
+fn stand_in(list: &crate::host::HostList, g: &mut [u64; 7], all: bool) {
+    for (word, before, len) in by_address(g, all).into_iter().flatten() {
         let at = g[word] - before;
         let got = crate::memory::stand_in(list, at, len);
         crate::trees::stood(got.is_ok());
@@ -563,6 +591,10 @@ mod tests {
         assert_eq!(ranges(&g(57, 6, 30, 10, 0)), [None, Some((4, 0, 60)), Some((5, 0, 9 * 12 + 12))]);
         assert_eq!(ranges(&g(42, 16, 30, 10, 0x3000)), [Some((1, 0, 48)), Some((4, 0, 120)), Some((5, 32, 32 + 9 * 12 + 8))]);
         assert_eq!(ranges(&g(0, 6, 0, 0, 0)), [None; 3]);
+        // A new structure's programs read the matrix alone by address.
+        assert_eq!(by_address(&g(42, 16, 30, 10, 0x3000), false), [Some((1, 0, 48)), None, None]);
+        assert_eq!(by_address(&g(42, 16, 30, 10, 0x3000), true), ranges(&g(42, 16, 30, 10, 0x3000)));
+        assert_eq!(by_address(&g(57, 6, 30, 10, 0), false), [None; 3]);
         let mut boxes = g(57, 6, 30, 10, 0);
         boxes[0] = 1;
         assert_eq!(ranges(&boxes), [None; 3]);

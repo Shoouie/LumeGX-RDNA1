@@ -163,13 +163,13 @@ void fill_walk(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     uint level, tile = item.y & 0x7fff, root = tree.Load(0);
     float3 at = fill_place(item.x, level), way = fill_way(at, gi), face;
     // From the tree's camera: the title's places are from this frame's.
-    float3 from = at + asfloat(fill_grid.Load3(944)) - asfloat(tree.Load3(16));
+    float3 shift = asfloat(fill_grid.Load3(944)) - asfloat(tree.Load3(16)), from = at + shift;
     float most = on && root != 0 ? tree_open(from, way) : 0, t = most;
     tree_still = true;
     tree_mask = RAYS_WORLD;
     bool met = tree_walk(gi, most > 0, root, from, way, false, t, face);
     if (tree_unknown) most = t;
-    met = tree_beyond(gi, met, from, way, most, t, face);
+    met = tree_beyond(gi, met, from, shift, way, most, t, face);
     uint room = met ? tree.Load(tree_own + 56) & 0x1fff : 0;
     uint surface = met ? title_surface(face) : 0;
     [branch] if (cloth_behind) surface = cloth_lit(surface, face, at + asfloat(fill_grid.Load3(944)), gi, 8);

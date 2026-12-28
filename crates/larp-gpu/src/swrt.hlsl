@@ -251,16 +251,17 @@ bool tree_left(bool met, float most) { return !met && !tree_unknown && most > 0 
 // What stands still farther off, coarse (`swrt/ring.rs`): its header, as the tree's own.
 static const uint RING_AT = 655296;
 // Behind a walk to `most`: a ray that left what the tree knows goes on among what stands farther off, to the ring's end. `from`: from the
-// tree's camera; `most` is then how far the way is known, `t` and `face` as of the walk, if it meets anything there; `met`: what the walk
+// tree's camera; `shift`: from this frame's camera to that one, by the frame's constants as each pass has them bound; `most` is then
+// how far the way is known, `t` and `face` as of the walk, if it meets anything there; `met`: what the walk
 // said. All else that a walk leaves behind (`tree_own`, `tree_unknown`) is of the surface met, whichever it is.
-bool tree_beyond(uint lane, bool met, float3 from, float3 way, inout float most, inout float t, inout float3 face) {
+bool tree_beyond(uint lane, bool met, float3 from, float3 shift, float3 way, inout float most, inout float t, inout float3 face) {
     uint root = tree.Load(RING_AT);
     float3 o = from + asfloat(tree.Load3(16)) - asfloat(tree.Load3(RING_AT + 16));
     // (From a little before the tree's end: what is coarse may stand nearer than it does.)
     float start = max(most - 0.5, 0), reach = asfloat(tree.Load(RING_AT + 28)), ball = asfloat(tree.Load(RING_AT + 12));
     // The whole scene's (`swrt/whole.rs`): the title's far array, from where the ray leaves a ball about this frame's camera, as its programs go on.
     if (ball < reach) {
-        float3 seen = from - tree_shift();
+        float3 seen = from - shift;
         float along = dot(seen, way), within = ball * ball - dot(seen, seen);
         start = within > 0 ? sqrt(along * along + within) - along : 0;
     }
@@ -567,7 +568,7 @@ void swrt_rays(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
     float most = t;
     if ((b.w >> 8 & 255) != 0) tree_mask = b.w >> 8 & 255;
     bool met = tree_walk(gi, on && t > 0, tree.Load(0), a.xyz, asfloat(b.xyz), (b.w & 1) != 0, t, face);
-    if ((b.w & 16) != 0) met = tree_beyond(gi, met, a.xyz, asfloat(b.xyz), most, t, face);
+    if ((b.w & 16) != 0) met = tree_beyond(gi, met, a.xyz, tree_shift(), asfloat(b.xyz), most, t, face);
     if (on) words.Store4(id.x * 32, asuint(float4(met ? t : tree_unknown || most <= 0 ? -2 : (b.w & 4) != 0 && tree_left(met, most) ? -3 : -1, face)));
     if (on) words.Store(id.x * 32 + 28, asuint(t));
 }

@@ -125,6 +125,8 @@ struct Numbered {
     held: Arc<Held>,
     /// Its title buffer is released ([`let_go_of`]), but such a list has not run yet: let go once it has.
     leaving: std::cell::Cell<bool>,
+    /// A shader came to it by a pointer it had read, when it had no number: it keeps this one ([`Memory::windows`]).
+    missed: std::cell::Cell<bool>,
 }
 
 impl Numbered {
@@ -162,6 +164,15 @@ struct HeapRun {
 /// reaches the copy through the directory (they find the page empty, note
 /// a fault, and it gets a number again).
 const IDLE_FRAMES: u64 = 8;
+
+/// Frames nothing named a window of title memory for, after which it gives its number back ([`Memory::windows`]).
+const WINDOW_FRAMES: u64 = 300;
+
+/// `LARP_WINDOWS_LET_GO` (on; 0: not): [`Memory::windows`] runs.
+fn windows_let_go() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_WINDOWS_LET_GO").is_ok_and(|v| v.trim() == "0"))
+}
 
 /// Whether what ended in frame `end` (as frame + 1; 0: never was) did so [`IDLE_FRAMES`] frames ago. (A title list recorded in
 /// parts has its stand-ins with the part they were asked in: the later parts run with it, and have these frames to end.)
@@ -509,6 +520,7 @@ impl Memory {
                     section,
                     held: Arc::default(),
                     leaving: std::cell::Cell::new(false),
+                    missed: std::cell::Cell::new(false),
                 });
                 n
             }
@@ -578,6 +590,7 @@ impl Memory {
                     section: Some((at, SECTION.min(len - at))),
                     held: Arc::default(),
                     leaving: std::cell::Cell::new(false),
+                    missed: std::cell::Cell::new(false),
                 });
                 n
             }
@@ -728,6 +741,25 @@ impl Memory {
         self.left(crate::frame::current())
     }
 
+    /// Takes the numbers from the windows of title memory outside buffers that nothing named for
+    /// [`WINDOW_FRAMES`] frames, and gives their copies to the caller as [`Memory::orphans`] does.
+    ///
+    /// The structure builder is told of triangles all over streamed memory, each time in another
+    /// window of 4 MiB. The number, and the view of it in each heap's run, kept the window from
+    /// `crate::shadow::let_go_idle` until all [`COPIES`] numbers were out: 350 windows, 1.4 GB of the PC's
+    /// memory, after ten minutes, and 4 GB in the end. One the card alone holds (`Shadow::owned`) stays.
+    fn windows(&mut self) -> Vec<Arc<Shadow>> {
+        let now = self.now;
+        let goes = |c: &Numbered| {
+            c.shadow.window() && !c.shadow.owned() && !c.missed.get() && c.used.get() + WINDOW_FRAMES <= now && c.idle(now)
+        };
+        let numbers: Vec<usize> = (0..self.copies.len()).filter(|&n| self.copies[n].as_ref().is_some_and(goes)).collect();
+        let gone: Vec<Arc<Shadow>> = numbers.into_iter().filter_map(|n| self.take_back(n)).map(|c| c.shadow).collect();
+        // (The heaps' slots of them show the null view from their next look on.)
+        self.handed += u64::from(!gone.is_empty());
+        gone
+    }
+
     /// Those of [`Memory::numbered_of`] no list has a stand-in of any more.
     fn left(&mut self, now: u64) -> Vec<Arc<Shadow>> {
         let numbers: Vec<usize> =
@@ -766,6 +798,10 @@ impl Memory {
         }
         for page in pages {
             let outcome = self.map(u64::from(page) * PAGE);
+            let n = usize::from(self.copy_number(u64::from(page).min(u64::from(MEMORY_PAGES) - 1)));
+            if let Some(Some(c)) = n.checked_sub(1).and_then(|n| self.copies.get(n)) {
+                c.missed.set(true);
+            }
             if larp_shader::emit::lowered_walks() {
                 note_fault(page, outcome.err().unwrap_or("copied now"), self.now);
             }
@@ -1032,6 +1068,9 @@ pub(crate) fn ready(
         m.refused.clear();
         m.take_faults();
         let_go.0.extend(m.left(frame));
+        if windows_let_go() {
+            let_go.0.extend(m.windows());
+        }
         if orphans_let_go() {
             let_go.0.extend(m.orphans());
         }
@@ -1276,6 +1315,48 @@ mod tests {
         crate::shadow::register(0x1234_5679, at + len - 0x1000, 0x800);
         crate::shadow::register(0x1234_567A, at + len - 0x800, 0x800);
         assert!(stand_in_with_views(&list, at, len).is_err());
+    }
+
+    /// A window nothing names gives its number back, and is held by its own table alone; not one a list has a
+    /// stand-in of, nor one a shader came to by a pointer.
+    #[test]
+    fn a_window_nothing_names_gives_its_number_back() {
+        if crate::host::host().is_none() {
+            assert!(std::env::var_os("LARP_WARP").is_none(), "LARP_WARP is set, and no software device was made");
+            return;
+        }
+        let at = (0x9_0000_0000usize..0xF_0000_0000)
+            .step_by(1 << 28)
+            .find_map(|at| {
+                use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+                // SAFETY: new memory at an address that is free, or none.
+                let got = unsafe { VirtualAlloc(at as *const _, CELL as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+                (!got.is_null()).then_some(got as u64)
+            })
+            .expect("addresses below 64 GiB");
+        let mut m = Memory::new().expect("the directory");
+        (m.now, m.stood) = (1000, STANDS / 2);
+        m.map(at).expect("a copy");
+        let copy = crate::shadow::find(at, 1).expect("the window");
+        assert!(copy.window() && !copy.owned());
+        m.now += WINDOW_FRAMES - 1;
+        assert!(m.windows().is_empty());
+        m.now += 1;
+        let held = m.copies[0].as_ref().unwrap().held.clone();
+        assert!(m.windows().is_empty(), "a list has a stand-in of it");
+        drop(held);
+        let (gone, handed) = (m.windows(), m.handed);
+        assert!(gone.len() == 1 && Arc::ptr_eq(&gone[0], &copy) && m.copy_number(at / PAGE) == 0);
+        drop(gone);
+        // (Its table's, and this one.)
+        assert_eq!(Arc::strong_count(&copy), 2);
+        // Come to by a pointer: there again, and it stays.
+        // SAFETY: inside the faults' mapping.
+        unsafe { m.faults.1.add(1).write_volatile((at / PAGE) as u32) };
+        m.take_faults();
+        assert!(m.copy_number(at / PAGE) != 0 && m.handed == handed + 1);
+        m.now += 10 * WINDOW_FRAMES;
+        assert!(m.windows().is_empty() && m.copy_number(at / PAGE) != 0);
     }
 
     /// Pages are given out in turn, never ones a list has or one let go of just now, and none if there are none.

@@ -153,13 +153,13 @@ void world_walk(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     item = on ? item : 0;
     uint root = tree.Load(0);
     float3 at = world_place(item.x >> 29, world_cell(item.x, level)), way = world_way(at, uint2(ray & 15, ray >> 4)), face;
-    float3 from = at + asfloat(world_grid.Load3(944)) - asfloat(tree.Load3(16));
+    float3 shift = asfloat(world_grid.Load3(944)) - asfloat(tree.Load3(16)), from = at + shift;
     float most = on && root != 0 ? tree_open(from, way) : 0, t = most;
     tree_still = true;
     tree_mask = RAYS_WORLD;
     bool met = tree_walk(gi, most > 0, root, from, way, false, t, face);
     if (tree_unknown) most = t;
-    met = tree_beyond(gi, met, from, way, most, t, face);
+    met = tree_beyond(gi, met, from, shift, way, most, t, face);
     uint room = met ? tree.Load(tree_own + 56) & 0x1fff : 0;
     uint surface = met ? title_surface(face) : 0;
     [branch] if (cloth_behind) surface = cloth_lit(surface, face, at + asfloat(world_grid.Load3(944)), ray, 16);

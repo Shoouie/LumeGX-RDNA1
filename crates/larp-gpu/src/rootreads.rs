@@ -394,6 +394,17 @@ fn without_an_end(shader: &str, rust: &[(String, String)]) -> Vec<String> {
     }
     bad
 }
+/// A file's text up to its tests: the first `#[cfg(test)]` before a module that has them in it. One before a constant or a function ends nothing.
+fn without_tests(text: &str) -> &str {
+    let from = text.match_indices("#[cfg(test)]").map(|(at, _)| at).find(|&at| text[at..].lines().nth(1).is_some_and(|l| l.contains("mod ") && l.trim_end().ends_with('{')));
+    &text[..from.unwrap_or(text.len())]
+}
+#[test]
+fn a_constant_for_tests_does_not_end_a_file() {
+    let text = "a\r\n#[cfg(test)]\r\nconst B: u32 = 1;\r\nb\r\n#[cfg(test)]\r\nmod street;\r\nc\r\n#[cfg(test)]\r\npub(super) mod tests {\r\nd";
+    assert!(without_tests(text).ends_with("c\r\n"));
+    assert_eq!(without_tests("a\nb"), "a\nb");
+}
 /// Every pass that asks one of the title's tables says how long it is (`places::C_ENTRIES`): a root view has no end, and a constant that
 /// was not set is any number.
 #[test]
@@ -405,7 +416,7 @@ fn whoever_asks_the_titles_tables_says_how_long_they_are() {
                 all(&path, into);
             } else if name.ends_with(".rs") && !name.ends_with("rootreads.rs") {
                 let text = std::fs::read_to_string(&path).expect("a source");
-                into.push((name, text.split("#[cfg(test)]\n").next().unwrap_or("").split("#[cfg(test)]\r\n").next().unwrap_or("").to_owned()));
+                into.push((name, without_tests(&text).to_owned()));
             }
         }
     }

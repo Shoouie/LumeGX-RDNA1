@@ -911,6 +911,11 @@ pub fn rules_for_code(container: &[u8], code: Option<(usize, u64)>) -> [u8; 32] 
         }
         any = true;
     }
+    // a count test made once ([`super::lower::folds_count_test`])
+    if super::lower::folds_count_test(h) {
+        f.u64(29);
+        any = true;
+    }
     // [`WHOLE`]
     if let Some(rule) = rule_of(h) {
         f.u64(3);

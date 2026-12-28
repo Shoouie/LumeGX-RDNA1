@@ -45,6 +45,9 @@
 
 use std::hash::{Hash, Hasher};
 
+#[path = "count_test.rs"]
+mod count_test;
+
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
     V, for_each_operand, pred, successors,
@@ -476,6 +479,10 @@ impl Module {
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
                 let mut changed = self.merge(passes);
+                // (`prune` takes the branch away)
+                if passes & FACTS != 0 && crate::emit::lower::folds_count_test_here() {
+                    changed |= self.fold_count_test();
+                }
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }

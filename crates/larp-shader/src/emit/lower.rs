@@ -2712,6 +2712,42 @@ pub(super) fn host_rdna1() -> bool {
     HOST_RDNA1.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The compute program that skins people and animals for ray tracing (CSComputeSkinningPedVelocity),
+/// whose second count test AMD's compiler answers the wrong way (`bitcode::opt::count_test`).
+pub(super) const SKINNING: u64 = 0xdd24_ff46_af3a_e6ee;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_FOLDS_COUNT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the count test the program of hash `h` makes twice is decided here, not by the driver:
+/// [`SKINNING`] alone, by `LARP_FOLD_COUNT_TEST` (unset: on AMD, whose compiler
+/// does it for every generation, for RDNA 4 in the older of two drivers looked at).
+/// The same answers either way. The key of a kept translation takes it for its own program
+/// (`by_hash::rules_for`).
+pub(super) fn folds_count_test(h: u64) -> bool {
+    if h != SKINNING {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(on) = TEST_FOLDS_COUNT.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_FOLD_COUNT_TEST").ok().as_deref().map(str::trim) {
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        _ => None,
+    });
+    asked.unwrap_or_else(|| HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// [`folds_count_test`], for the program being emitted on this thread.
+pub(super) fn folds_count_test_here() -> bool {
+    folds_count_test(super::by_hash::current_hash())
+}
+
 /// The wave size a console compute program of 64-lane waves asks for where its translation runs in
 /// waves of any size: nothing in it depends on the size, so its code and results are the same with
 /// and without. None by default, the driver chooses, but for the programs of

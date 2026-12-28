@@ -45,6 +45,10 @@ pub(super) struct Place {
     scroll: RefCell<Vec<f32>>,
     /// The row whose slider the mouse holds.
     dragging: Option<usize>,
+    /// The render size is shown as waiting for the title's frame reset ([`was_taken`]).
+    waits: std::cell::Cell<bool>,
+    /// A render size was chosen and the player has not settled on it yet ([`settle`]).
+    pub(super) unsettled: bool,
 }
 
 /// What a press of the mouse on a part of the picture is for.
@@ -100,6 +104,8 @@ pub(super) enum Pointer {
     /// Moved with the left button held.
     Dragged,
     Pressed,
+    /// The left button let go.
+    Released,
     /// Notches of the wheel, away from the player positive.
     Wheel(i32),
 }
@@ -108,6 +114,9 @@ pub(super) enum Pointer {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Item {
     Opt(usize),
+    /// The slider of the upscaler's render size: the value of the option `upscaler_mode` (its index), which has a row
+    /// of its own too, in percent.
+    Size(usize),
     Style,
     Console,
     See,
@@ -155,7 +164,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "menu.page.picture",
         &[
             ("look.section.output", &["*console", "resolution", "borderless", "+stretch", "+tearing"]),
-            ("look.section.upscaler", &["upscaler", "upscaler_mode", "upscaler_sharpening", "manual_mip_bias", "taa"]),
+            ("look.section.upscaler", &["upscaler", "upscaler_mode", "*size", "upscaler_sharpening", "manual_mip_bias", "taa"]),
             ("look.section.image", &["exposure", "gamma", "lighting"]),
             ("look.section.effects", &["motion_blur", "motion_blur_scale", "motion_blur_limit", "vignette", "film_grain", "lens_flares"]),
         ],
@@ -237,6 +246,8 @@ fn tabs(s: &State) -> Vec<Tab> {
         for section in &mut t.sections {
             section.items.retain(|i| match *i {
                 Item::Opt(o) => !hidden(s, &s.opts[o]),
+                // (Fixed by the variable, the row above says the size.)
+                Item::Size(o) => !hidden(s, &s.opts[o]) && s.opts[o].env.is_none(),
                 // Nothing for it to do with frame generation off, nor with XeSS's, for which the file has the layer's own off.
                 Item::Start(i) if super::extra::STARTS[i].key == super::extra::FG_QUEUE => is_on(s, "frame_generation") != Some(false),
                 // (One that is on stays in sight, with the note why it does nothing, until it is turned off.)
@@ -268,6 +279,9 @@ fn all_tabs(s: &State) -> Vec<Tab> {
                         .filter_map(|&k| {
                             if k == "*style" {
                                 return Some(Item::Style);
+                            }
+                            if k == "*size" {
+                                return find("upscaler_mode").map(Item::Size);
                             }
                             if k == "*see" {
                                 return Some(Item::See);
@@ -373,6 +387,7 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
             let picks = picks(&s.opts[o]);
             Some((picks.len(), picked_of(&s.opts[o], &picks)))
         }
+        Item::Size(o) if s.opts[o].env.is_none() => Some((sizes().count(), size_at(&s.opts[o]))),
         Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
         Item::Heap => {
@@ -398,6 +413,12 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             let picks = picks(&s.opts[o]);
             if picked_of(&s.opts[o], &picks) != to {
                 menu::change(s, o, picks[to]);
+            }
+        }
+        Item::Size(o) => {
+            if size_at(&s.opts[o]) != to {
+                let to = sizes().nth(to).filter(|&i| Some(i) != default_choice(&s.opts[o]));
+                menu::change(s, o, to);
             }
         }
         Item::Style => {
@@ -489,6 +510,58 @@ pub(super) fn pointer(s: &mut State, x: f32, y: f32, what: Pointer) -> bool {
 }
 
 fn point(s: &mut State, hit: Option<Hit>, what: Pointer) -> bool {
+    let taken = matches!((what, hit), (Pointer::Pressed, Some(Hit::Value(_)))) || s.menu.look.dragging.is_some();
+    let news = point_at(s, hit, what);
+    settle(s, taken);
+    news
+}
+
+/// After every press and move: a render size chosen is taken now where the choice was `confirmed` or its rows are left,
+/// and not at all while the mouse holds its slider. Else it is a moment after the last change
+/// (`larp_gpu::dlss::reset_change_tuned`): taking it is a stop of the game.
+fn settle(s: &mut State, confirmed: bool) {
+    if !s.menu.look.unsettled {
+        return;
+    }
+    if s.menu.look.dragging.is_some() {
+        larp_gpu::dlss::reset_change_held();
+    } else if confirmed || !on_size(s) {
+        s.menu.look.unsettled = false;
+        larp_gpu::dlss::reset_change_settled();
+    }
+}
+
+/// Whether the row picked is the upscaler's mode or its render size.
+fn on_size(s: &State) -> bool {
+    let tabs = tabs(s);
+    let tab = s.menu.look.tab.min(tabs.len() - 1);
+    let list = rows(&tabs[tab]);
+    let at = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
+    matches!(list.get(at), Some(&(Item::Opt(o) | Item::Size(o))) if s.opts[o].def.target == Target::UpscalerScale)
+}
+
+/// The menu closes: a render size chosen in it is taken now.
+pub(super) fn leave(s: &mut State) {
+    s.menu.look.dragging = None;
+    settle(s, true);
+}
+
+/// The mouse holds no slider any more though nothing said so: the button was let go over another window.
+pub(super) fn let_go_unseen(s: &mut State) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    // SAFETY: plain queries. (Both: Windows can have them swapped.)
+    let up = |key| unsafe { GetAsyncKeyState(i32::from(key)) } >= 0;
+    if s.menu.look.dragging.is_some() && up(VK_LBUTTON) && up(VK_RBUTTON) {
+        leave(s);
+    }
+}
+
+/// The render size shown as waiting was taken since: the menu is to be shown again.
+pub(super) fn was_taken(s: &State) -> bool {
+    s.menu.look.waits.get() && !larp_gpu::dlss::scale_waits() && s.menu.look.waits.replace(false)
+}
+
+fn point_at(s: &mut State, hit: Option<Hit>, what: Pointer) -> bool {
     let tabs = tabs(s);
     s.menu.look.row.resize(tabs.len(), 0);
     let tab = s.menu.look.tab.min(tabs.len() - 1);
@@ -622,6 +695,17 @@ fn marks(opt: &super::Opt, picks: &[super::Pick]) -> Vec<usize> {
     (0..picks.len()).filter(|&n| picks[n].is_none_or(|i| marked(opt.def.choices[i].value))).collect()
 }
 
+/// The render sizes in the slider's order, the smallest first, as places among the option's choices.
+fn sizes() -> impl Iterator<Item = usize> {
+    larp_game::settings::RENDER_PERCENTS.filter_map(larp_game::settings::render_choice)
+}
+
+/// Where the option's render size is on its slider.
+fn size_at(opt: &super::Opt) -> usize {
+    let now = opt.wanted.or_else(|| default_choice(opt));
+    sizes().position(|i| Some(i) == now).unwrap_or(0)
+}
+
 /// A row's height in the list, and what is before a heading but the first.
 const ROW: f32 = 68.0;
 const HEADING_GAP: f32 = 30.0;
@@ -685,6 +769,11 @@ impl Rows {
 }
 
 pub(super) fn act_on(s: &mut State, act: u32) {
+    press(s, act);
+    settle(s, act & CONFIRM != 0);
+}
+
+fn press(s: &mut State, act: u32) {
     let tabs = tabs(s);
     let n = tabs.len();
     s.menu.look.row.resize(n, 0);
@@ -750,6 +839,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         && let Some((n, now)) = list.get(at).and_then(|i| values_of(s, i))
         && n > 2
         && !matches!(list[at], Item::Opt(o) if is_slider(&s.opts[o]))
+        && !matches!(list[at], Item::Size(_))
     {
         s.menu.look.choosing = Some(now);
     } else if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
@@ -770,6 +860,16 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     let kind = if *item == Item::RestoreLaunch { super::restore::Kind::Launch } else { super::restore::Kind::Builtin };
                     let again = t(kind.again()).to_owned();
                     s.menu.note = Some(if prev_note.as_deref() == Some(again.as_str()) { super::restore::run(s, kind) } else { again });
+                }
+            }
+            // (Enter only has it taken at once; the row above goes from mode to mode.)
+            Some(&Item::Size(o)) => {
+                if act & RESET != 0 {
+                    let default = s.default_pick(o);
+                    menu::change(s, o, default);
+                } else if act & CONFIRM == 0 {
+                    let now = size_at(&s.opts[o]);
+                    set_to(s, Item::Size(o), if back { now.saturating_sub(1) } else { (now + 1).min(sizes().count() - 1) });
                 }
             }
             Some(Item::Restart) => {
@@ -1012,6 +1112,8 @@ fn view(s: &State) -> View {
     let mut picked = 0;
     let mut n = 0;
     let mut pending_any = false;
+    let size_waits = larp_gpu::dlss::scale_waits();
+    s.menu.look.waits.set(size_waits);
     for section in &tabs[tab].sections {
         lines.push(Line::Heading(upper(t(section.title), chinese)));
         for item in &section.items {
@@ -1172,6 +1274,23 @@ fn view(s: &State) -> View {
                         pending,
                     }
                 }
+                Item::Size(o) => {
+                    let opt = &s.opts[o];
+                    let choices = opt.def.choices;
+                    let values: Vec<String> = sizes()
+                        .map(|i| with_size(s, opt, Some(i), format!("{}%", larp_game::settings::render_percent(&choices[i]))))
+                        .collect();
+                    let at = size_at(opt);
+                    let marks = sizes().enumerate().filter(|&(_, i)| larp_game::settings::is_mode(&choices[i])).map(|(n, _)| n).collect();
+                    Line::Row {
+                        label: t("look.render_size.label").to_owned(),
+                        value: values[at].clone(),
+                        values,
+                        control: Control::Slider { at, marks },
+                        dim: false,
+                        pending: size_waits || opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_)),
+                    }
+                }
                 Item::Opt(o) => {
                     let opt = &s.opts[o];
                     let label = menu::setting_label(opt.def).to_owned();
@@ -1197,6 +1316,7 @@ fn view(s: &State) -> View {
                             };
                             let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
                             pending_any |= pending;
+                            let pending = pending || size_waits && opt.def.target == Target::UpscalerScale;
                             let value = values[now].clone();
                             Line::Row { label, value, values, control, dim: false, pending }
                         }
@@ -1331,8 +1451,9 @@ fn view(s: &State) -> View {
                 notes,
             )
         }
-        Some(&Item::Opt(o)) => {
+        Some(&(item @ (Item::Opt(o) | Item::Size(o)))) => {
             let opt = &s.opts[o];
+            let size = item == Item::Size(o);
             let picks = picks(opt);
             let now = picked_of(opt, &picks);
             let options: Vec<(String, bool)> = picks
@@ -1348,7 +1469,7 @@ fn view(s: &State) -> View {
                 .collect();
             // A slider shows its own; a list of them all would fill the page.
             // (So it would of the real frame cap where the variable fixes it; the note below says its value.)
-            let options = if is_slider(opt) || opt.def.target == Target::RealFrameCap { Vec::new() } else { options };
+            let options = if size || is_slider(opt) || opt.def.target == Target::RealFrameCap { Vec::new() } else { options };
             let mut notes = Vec::new();
             if opt.def.target == Target::FrameGeneration && is_slider(opt) && !larp_gpu::dlssfg::makes_any_rate() {
                 let kind = opt_of(s, "frame_generator").map_or("", |o| menu::setting_label(o.def));
@@ -1386,7 +1507,12 @@ fn view(s: &State) -> View {
             if s.manager.is_none() && opt.def.target.in_block() {
                 notes.push(t("menu.status.no_hooks").to_owned());
             }
-            (menu::setting_label(opt.def).to_owned(), menu::setting_about(opt.def).to_owned(), options, notes)
+            let (label, about) = if size {
+                (t("look.render_size.label"), t("look.render_size.about"))
+            } else {
+                (menu::setting_label(opt.def), menu::setting_about(opt.def))
+            };
+            (label.to_owned(), about.to_owned(), options, notes)
         }
         None => (String::new(), String::new(), Vec::new(), Vec::new()),
     };
@@ -1525,7 +1651,7 @@ fn picks(opt: &super::Opt) -> Vec<super::Pick> {
     // note under it what runs and why, and it counts again with a generator that makes as many. So with a
     // saved generator that cannot run here: it is the choice again on a card, or with files, that it runs on.)
     let kept = |i| matches!(opt.def.target, Target::FrameGeneration | Target::FrameGenerator) && opt.wanted == Some(i);
-    let all = (0..opt.def.choices.len()).filter(|&i| super::offered(opt.def, i) || kept(i));
+    let all = (0..opt.def.choices.len()).filter(|&i| super::listed(opt, i) || kept(i));
     match default_choice(opt) {
         Some(d) => all.map(|i| (i != d).then_some(i)).collect(),
         None if is_switch(opt) && opt.title.is_some() => all.map(Some).collect(),
@@ -1540,7 +1666,7 @@ fn picked_of(opt: &super::Opt, picks: &[super::Pick]) -> usize {
         .position(|&p| p == opt.wanted)
         // The default chosen by its name, or a switch of the title's left as the title has it.
         .or_else(|| match opt.wanted {
-            Some(_) => default_choice(opt),
+            Some(_) => picks.iter().position(Option::is_none),
             None => picks.iter().position(|&p| is_default(opt, p)),
         })
         .unwrap_or(0)
@@ -1591,6 +1717,8 @@ fn choice_text(opt: &super::Opt, i: usize) -> String {
         ("frame_rate", text) => format!("{text} fps"),
         ("real_frame_cap", text) if text != "off" => format!("{text} fps"),
         ("exposure", text) => format!("{text} EV"),
+        // (In percent on the slider under it.)
+        ("upscaler_mode", _) if !larp_game::settings::is_mode(c) => t("menu.choice.custom").to_owned(),
         (_, text) => super::display_choice(opt.def.target, text),
     }
 }
@@ -1616,8 +1744,7 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
                 Some((_, v)) => *v,
                 None => pick.map_or(0.5, |i| opt.def.choices[i].value),
             };
-            let side = |x: u32| grid_side(x, r);
-            Some((side(w), side(h)))
+            Some(larp_gpu::dlss::size_of_part(r, w, h))
         }
         _ => None,
     };
@@ -1631,14 +1758,6 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
 /// (title+0x7E9440), not on the grid.
 fn own_side(x: u32) -> u32 {
     (x as f32 * (2.0 / 3.0)) as u32
-}
-
-/// One side of the render size the menu shows for an output side `x` at
-/// scale `r`: the title's 16-pixel grid, never past the output side
-/// (`larp_gpu::dlss::render_size` is the same arithmetic; the menu must
-/// not promise a render size the layer will not ask for).
-fn grid_side(x: u32, r: f64) -> u32 {
-    ((((x as f64 * r) / 16.0).round() as u32).min(x / 16) * 16).max(16)
 }
 
 /// Shows the menu as it stands in the new look, from the next present on.
@@ -2566,14 +2685,6 @@ fn paint_with(
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_menu_render_size_never_passes_the_output() {
-        assert_eq!(grid_side(1920, 0.58), 1120);
-        assert_eq!(grid_side(1080, 0.58), 624);
-        assert_eq!(grid_side(1366, 1.0), 1360);
-        assert_eq!(grid_side(1930, 1.0), 1920);
-    }
-
     /// Every part the mouse can press at every size: on the picture, the arrows and the value over
     /// their row, and the row under the mouse the one whose name is there.
     #[test]
@@ -2754,6 +2865,115 @@ mod tests {
         }
         larp_gpu::frame::real::set(0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The upscaler's mode and its render size are one value in two rows: a mode moves the slider, a percentage of no
+    /// mode's makes the mode's row read custom, and from there it goes on to the next mode on either side.
+    #[test]
+    fn the_mode_and_the_render_size_are_one_value() {
+        let dir = std::env::temp_dir().join(format!("larp-render-size-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = crate::settings::test_state();
+        s.path = dir.join("settings.ini");
+        s.menu.values = Some(Default::default());
+        let o = at(&s, "upscaler_mode");
+        let list = rows(&tabs(&s)[0]);
+        let mode = list.iter().position(|r| *r == Item::Opt(o)).expect("the mode's row");
+        assert_eq!(list[mode + 1], Item::Size(o), "under it");
+        s.menu.look.row = vec![0; tabs(&s).len()];
+        let text = |s: &State| s.opts[o].text(s.opts[o].wanted).to_owned();
+        let shown = |s: &State| {
+            let v = view(s);
+            let mut values = v.lines.iter().filter_map(|l| if let Line::Row { value, .. } = l { Some(value.split(" · ").next().unwrap().to_owned()) } else { None });
+            (values.nth(mode).unwrap(), values.next().unwrap())
+        };
+        let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        assert_eq!(shown(&s), pair("Performance", "50%"));
+        // A mode by its row moves the slider; the slider by a step leaves the mode, and comes back to it.
+        s.menu.look.row[0] = mode;
+        act_on(&mut s, LEFT);
+        assert_eq!((text(&s).as_str(), shown(&s)), ("balanced", pair("Balanced", "58%")));
+        s.menu.look.row[0] = mode + 1;
+        for want in ["59%", "60%"] {
+            act_on(&mut s, RIGHT);
+            assert_eq!((text(&s).as_str(), shown(&s)), (want, pair("Custom", want)));
+            let saved = std::fs::read_to_string(&s.path).expect("saved");
+            let file = crate::settings::file::File::parse(&saved);
+            assert_eq!(file.entries().filter(|e| e.key == "upscaler_mode").last().map(|e| e.value.to_owned()).as_deref(), Some(want));
+        }
+        // Enter takes it, and changes nothing.
+        act_on(&mut s, CONFIRM);
+        assert_eq!((text(&s).as_str(), s.menu.look.choosing), ("60%", None));
+        // From custom to the mode on either side; custom is in the list only while it is the value.
+        for (key, want) in [(LEFT, "quality"), (RIGHT, "balanced")] {
+            s.opts[o].wanted = larp_game::settings::render_choice(60);
+            assert_eq!(picks(&s.opts[o]).len(), 6);
+            s.menu.look.row[0] = mode;
+            act_on(&mut s, key);
+            assert_eq!(text(&s), want);
+            assert_eq!(picks(&s.opts[o]).len(), 5);
+        }
+        s.menu.look.row[0] = mode + 1;
+        act_on(&mut s, LEFT);
+        act_on(&mut s, RIGHT);
+        assert_eq!(text(&s), "balanced", "a mode again on its percentage");
+        // The default by its name in the file is the default.
+        s.opts[o].wanted = larp_game::settings::render_choice(50);
+        assert_eq!(shown(&s), pair("Performance", "50%"));
+        // The mouse: every percentage has its place; held, the change waits, and let go it is due.
+        let (_, _, parts) = paint_with(&view(&s), 1920, 1080, true).unwrap();
+        let hits = Hits { size: (1920, 1080), parts };
+        for (k, n) in larp_game::settings::RENDER_PERCENTS.enumerate() {
+            let ((x0, y0, x1, y1), _) = *hits.parts.iter().find(|p| p.1 == Hit::Set(mode + 1, k)).expect("a place");
+            assert!(x1 - x0 >= 4.0, "{n} is {} wide", x1 - x0);
+            point(&mut s, hits.at((x0 + x1) / 2.0 / 1920.0, (y0 + y1) / 2.0 / 1080.0), Pointer::Pressed);
+            assert_eq!(size_at(&s.opts[o]), k);
+            assert!(larp_gpu::dlss::reset_waits());
+            assert_eq!(s.menu.look.dragging, Some(mode + 1));
+            point(&mut s, None, Pointer::Released);
+            assert!(!larp_gpu::dlss::reset_waits() && s.menu.look.dragging.is_none());
+        }
+        // A mode from the list by a press of the mouse is due at once too, as by Enter; a step by its arrow waits.
+        point(&mut s, Some(Hit::Act(mode)), Pointer::Pressed);
+        assert!(s.menu.look.choosing.is_some());
+        point(&mut s, Some(Hit::Value(2)), Pointer::Pressed);
+        assert_eq!((text(&s).as_str(), s.menu.look.unsettled), ("balanced", false));
+        point(&mut s, Some(Hit::Step(mode, false)), Pointer::Pressed);
+        assert_eq!((text(&s).as_str(), s.menu.look.unsettled), ("quality", true));
+        act_on(&mut s, DOWN);
+        assert!(s.menu.look.unsettled, "the slider's row is of the same value");
+        act_on(&mut s, DOWN);
+        assert!(!s.menu.look.unsettled, "left");
+        s.menu.look.row[0] = mode + 1;
+        s.opts[o].wanted = larp_game::settings::render_choice(100);
+        // The slider's ends, and its reset.
+        assert_eq!(text(&s), "native");
+        act_on(&mut s, RIGHT);
+        assert_eq!(text(&s), "native");
+        act_on(&mut s, RESET);
+        assert_eq!(s.opts[o].wanted, None);
+        // Not there with the upscaler off.
+        let up = at(&s, "upscaler");
+        s.opts[up].wanted = Some(0);
+        assert!(!rows(&tabs(&s)[0]).contains(&Item::Size(o)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The size in the row is the one the title is given, for every percentage and at every output.
+    #[test]
+    fn the_render_size_shown_is_the_one_used() {
+        let mut s = crate::settings::test_state();
+        let (o, res) = (at(&s, "upscaler_mode"), at(&s, "resolution"));
+        for i in 0..s.opts[res].def.choices.len() {
+            s.opts[res].wanted = Some(i);
+            let (w, h) = output_size(&s);
+            for n in sizes() {
+                let (a, b) = larp_gpu::dlss::size_of_part(s.opts[o].def.choices[n].value, w, h);
+                assert_eq!(with_size(&s, &s.opts[o], Some(n), String::new()), format!(" · {a} × {b}"));
+            }
+        }
+        // (A tie in the choice's own number, just under it in the card side's.)
+        assert_eq!(larp_gpu::dlss::size_of_part(0.7, 3840, 2160), (2688, 1504));
     }
 
     /// Frame generation turned on with the upscaler off brings the upscaler back, and the menu says so.
@@ -2940,7 +3160,7 @@ mod tests {
         static CALLS: AtomicU32 = AtomicU32::new(0);
         fn question() -> bool {
             // What a message handled inside ShellExecuteW comes to.
-            menu::pointer_taken();
+            menu::pointer(0.5, 0.5, Pointer::Released);
             // Refused, then given.
             CALLS.fetch_add(1, Ordering::SeqCst) == 1
         }
@@ -3402,7 +3622,8 @@ mod tests {
                     // And the one with the values and a small card's note.
                     let mode = at(&s, "upscaler_mode");
                     let mode = list.iter().position(|i| *i == Item::Opt(mode));
-                    for at in [0, n - 1].into_iter().chain(long).chain(slider).chain(mode) {
+                    let size = list.iter().position(|i| matches!(i, Item::Size(_)));
+                    for at in [0, n - 1].into_iter().chain(long).chain(slider).chain(mode).chain(size) {
                         s.menu.look.row = vec![at; count];
                         let mut v = view(&s);
                         for (w, h) in OUTPUTS {

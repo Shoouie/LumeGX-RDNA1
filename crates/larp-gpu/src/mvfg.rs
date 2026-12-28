@@ -14,7 +14,7 @@
 //!
 //! The passes are recorded on [`crate::dlssfg`]'s list, with a root signature, pipelines and a shader-visible heap of
 //! their own; the shaders are compiled by `D3DCompile` when the first context is made (`crate::host::compile`,
-//! cs_5_1). A failure there makes no context, and [`crate::dlssfg`] says why. That took 5 to 40 s in players' logs the
+//! cs_5_1). A failure there makes no context, and [`crate::dlssfg`] says why. That took 5 to 40 s the
 //! first time, inside the title's present: they are made at the start where MVFG is the player's choice ([`warm`]), and
 //! on a thread of ours else ([`ready`]; `LARP_MVFG_MAKE_ASIDE=0`: in that present).
 

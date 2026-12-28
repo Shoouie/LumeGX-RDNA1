@@ -18448,7 +18448,7 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
 ///
 /// Where the card is lost the run ends here ([`fail`]), with the present as
 /// the place: gone on from, the loss was met by whatever asked the card
-/// next, seconds later in some players' logs.
+/// next, seconds later at times.
 pub(crate) fn presented(result: windows::core::HRESULT) {
     // (Before all else: no lock another thread may keep is taken on the way.)
     shown_lost("Present", result);

@@ -370,6 +370,69 @@ mod rate_slider {
         assert_eq!(app.s.get("real_frame_cap"), "off");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// The render size's slider and the upscaler's list are one value: a mode's percentage is the mode by its name, the
+    /// upscaler stays, and with the game's own anti-aliasing there is no slider.
+    #[test]
+    fn the_render_size_is_the_upscalers_mode_or_its_own() {
+        let dir = std::env::temp_dir().join(format!("larp-rendersize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new(Root::at(&dir), Some("en".into()), None);
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        let mut time = 0.;
+        let mut frame = |app: &mut App, events: Vec<egui::Event>| {
+            time += 0.05;
+            let input = egui::RawInput { time: Some(time), screen_rect: Some(area(0., 0., 800., 200.)), events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| app.size_slider(ui));
+            out.textures_delta.clear();
+            out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some((t.galley.text().to_owned(), t.visual_bounding_rect())) } else { None }).collect::<Vec<_>>()
+        };
+        app.s.set("upscaler", "game taa");
+        assert!(frame(&mut app, vec![]).is_empty());
+        app.s.set("upscaler", "xess quality");
+        let seen = frame(&mut app, vec![]);
+        assert_eq!(app.s.get("upscaler"), "xess quality", "drawn, not changed");
+        assert_eq!(seen.iter().filter(|(t, _)| t == "67%").count(), 2, "its value and its mark: {seen:?}");
+        // Pressed on a mark: the mode of that name.
+        let mark = seen.iter().find(|(t, _)| t == "58%").unwrap().1.center() - vec2(0., 17.);
+        frame(&mut app, vec![egui::Event::PointerMoved(mark)]);
+        for pressed in [true, false] {
+            frame(&mut app, vec![egui::Event::PointerButton { pos: mark, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+        }
+        frame(&mut app, vec![]);
+        assert_eq!(app.s.get("upscaler"), "xess balanced");
+        // And tuned from there by the arrows, through every size to both ends.
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        for n in 59..=100 {
+            frame(&mut app, vec![key(egui::Key::ArrowRight)]);
+            assert_eq!(app.s.get("upscaler"), format!("xess {}", crate::profiles::mode_at(n)));
+        }
+        for n in (33..100).rev().chain([33]) {
+            frame(&mut app, vec![key(egui::Key::ArrowLeft)]);
+            assert_eq!(app.s.get("upscaler"), format!("xess {}", crate::profiles::mode_at(n)));
+        }
+        for key in ["render_size", "render_size_note"] {
+            let all: std::collections::HashSet<_> = Lang::ALL.iter().map(|&l| text(l, key)).collect();
+            assert_eq!(all.len(), Lang::ALL.len(), "{key}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+/// What a slider over a row of places is ([`App::track`]).
+struct Track {
+    id: &'static str,
+    /// The keys of its name and of the text beside the mouse.
+    label: &'static str,
+    note: &'static str,
+    glyph: &'static str,
+    /// The last place; the first is 0.
+    end: u32,
+    /// The first place is off.
+    off: bool,
+    /// The places marked under the track, and their names.
+    marks: Vec<(u32, String)>,
 }
 impl App {
     fn color(&self) -> Color32 {
@@ -583,28 +646,55 @@ impl App {
             self.s.set("frame_generation", &choice);
         }
     }
-    /// The real frame cap: off at the track's start, then every rate from 15 to 60. Dragged or pressed with the
-    /// mouse, and one step at a time by the arrow keys, which repeat while held.
+    /// The real frame cap: off at the track's start, then every rate from 15 to 60.
     fn cap_slider(&mut self, ui: &egui::Ui, r: Rect) {
         const KEY: &str = "real_frame_cap";
-        let tone = self.color();
-        let p = ui.painter();
         // Its place on the track, 0 for off.
         let (first, last) = (*play::REAL_CAPS.start(), *play::REAL_CAPS.end());
-        let end = last - first + 1;
         let was = self.s.get(KEY).parse::<u32>().map_or(0, |n| n.clamp(first, last) - first + 1);
+        let off = self.t("v_off_f");
+        let mut marks = vec![(0, off.to_owned())];
+        marks.extend([20, 30, 40, 50, 60].map(|n| (n - first + 1, n.to_string())));
+        let track = Track { id: "real_cap", label: "real_cap", note: "real_cap_note", glyph: "\u{e9d9}", end: last - first + 1, off: true, marks };
+        let shown = |at| if at == 0 { off.to_owned() } else { format!("{} FPS", first + at - 1) };
+        let at = self.track(ui, r, &track, was, shown);
+        if at != was {
+            self.s.set(KEY, if at == 0 { "off".to_owned() } else { (first + at - 1).to_string() });
+        }
+    }
+    /// The upscaler's render size in percent, the same value as the list over it has: a mode moves the slider, and off
+    /// the modes' marks the list reads custom. Not there with the game's own anti-aliasing.
+    fn size_slider(&mut self, ui: &mut egui::Ui) {
+        let Some((kind, percent)) = self.s.get("upscaler").split_once(' ').and_then(|(kind, mode)| Some((kind.to_owned(), profiles::mode_percent(mode)?))) else {
+            return;
+        };
+        let r = slot(ui, 64.);
+        let (first, last) = (*profiles::PERCENTS.start(), *profiles::PERCENTS.end());
+        let marks = profiles::MODE_PERCENTS.map(|n| (n - first, format!("{n}%"))).to_vec();
+        let track = Track { id: "render_size", label: "render_size", note: "render_size_note", glyph: "\u{e740}", end: last - first, off: false, marks };
+        let at = self.track(ui, r, &track, percent - first, |at| format!("{}%", first + at));
+        if at + first != percent {
+            self.s.set("upscaler", format!("{kind} {}", profiles::mode_at(first + at)));
+        }
+    }
+    /// A slider with a place for every value, `was` the one it has; the one it is moved to. Dragged or pressed with
+    /// the mouse, and one step at a time by the arrow keys, which repeat while held.
+    fn track(&self, ui: &egui::Ui, r: Rect, of: &Track, was: u32, shown: impl Fn(u32) -> String) -> u32 {
+        let tone = self.color();
+        let p = ui.painter();
+        let end = of.end;
         let mut at = was;
-        let whole = ui.interact(r, ui.scope_id().with("real_cap"), Sense::hover());
+        let whole = ui.interact(r, ui.scope_id().with(of.id), Sense::hover());
         panel(p, r, tone, false, whole.contains_pointer());
-        whole.on_hover_text(self.t("real_cap_note"));
+        whole.on_hover_text(self.t(of.note));
         let cy = r.center().y;
-        center(p, pos2(r.left() + 26., cy), "\u{e9d9}", icon(15.), tone);
+        center(p, pos2(r.left() + 26., cy), of.glyph, icon(15.), tone);
         let x = r.left() + 50.;
-        fit(p, area(x, cy - 21., 190., 18.), Align2::LEFT_CENTER, self.t("real_cap"), face("semibold", 12.5), c::SUB);
+        fit(p, area(x, cy - 21., 190., 18.), Align2::LEFT_CENTER, self.t(of.label), face("semibold", 12.5), c::SUB);
         let track = Rect::from_min_max(pos2(x + 212., cy - 7.), pos2(r.right() - 26., cy - 2.));
         let place = |n: u32| track.left() + track.width() * n as f32 / end as f32;
         let grab = ui
-            .interact(track.expand2(vec2(12., 18.)), ui.scope_id().with("real_cap_track"), Sense::click_and_drag())
+            .interact(track.expand2(vec2(12., 18.)), ui.scope_id().with((of.id, "track")), Sense::click_and_drag())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         if grab.dragged() || grab.clicked() {
             grab.request_focus();
@@ -619,20 +709,17 @@ impl App {
             at = (at + up).saturating_sub(down).min(end);
         }
         p.rect_filled(track, 2.5, c::OFF);
-        for n in [0, 20, 30, 40, 50, 60] {
-            let (n, name) = if n == 0 { (0, self.t("v_off_f").to_owned()) } else { (n - first + 1, n.to_string()) };
-            center(p, pos2(place(n), track.bottom() + 15.), &name, face("semibold", 11.), if at == n { c::WHITE } else { c::SUB });
+        for (n, name) in &of.marks {
+            center(p, pos2(place(*n), track.bottom() + 15.), name, face("semibold", 11.), if at == *n { c::WHITE } else { c::SUB });
         }
+        let lit = at > 0 || !of.off;
         let knob = pos2(place(at), track.center().y);
         p.rect_filled(Rect::from_min_max(track.min, pos2(knob.x, track.bottom())), 2.5, tone);
         let f = ease_hover(&grab).max(if grab.has_focus() { 1. } else { 0. });
-        p.circle_filled(knob, 8. + 1.5 * f, if at > 0 { tone } else { c::OFF });
-        p.circle_filled(knob, 5.5 + 1.5 * f, if at > 0 { c::WHITE } else { c::SUB });
-        let shown = if at == 0 { self.t("v_off_f").to_owned() } else { format!("{} FPS", first + at - 1) };
-        fit(p, area(x, cy - 2., 190., 24.), Align2::LEFT_CENTER, &shown, face("head", 16.), c::WHITE);
-        if at != was {
-            self.s.set(KEY, if at == 0 { "off".to_owned() } else { (first + at - 1).to_string() });
-        }
+        p.circle_filled(knob, 8. + 1.5 * f, if lit { tone } else { c::OFF });
+        p.circle_filled(knob, 5.5 + 1.5 * f, if lit { c::WHITE } else { c::SUB });
+        fit(p, area(x, cy - 2., 190., 24.), Align2::LEFT_CENTER, &shown(at), face("head", 16.), c::WHITE);
+        at
     }
     fn choose(
         &mut self,
@@ -1812,6 +1899,7 @@ impl App {
             // It is the upscaler's: DLSS and XeSS run without it.
             fsr && self.s.get("upscaler").starts_with("fsr "),
         );
+        self.size_slider(ui);
         if self.small_card() {
             banner(ui, self.t("small_card_upscaler"), false);
         }

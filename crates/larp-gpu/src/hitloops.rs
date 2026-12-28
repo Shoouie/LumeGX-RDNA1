@@ -10,7 +10,7 @@
 //!
 //! The loops of the title's light cache (0x143575930, 0x14357B990, 0x143582A00) stay.
 //!
-//! The idea is ReVIctory's (`nort_prune.rs`, GPL-3.0); the places and the code are our own.
+//! The idea and the two places are as in ReVIctory (`nort_prune.rs`, GPL-3.0); the code is our own.
 
 use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 

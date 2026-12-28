@@ -51,6 +51,8 @@ pub enum Order {
     Rising,
     /// The smaller number.
     Falling,
+    /// The one of the larger value, by the option's own table.
+    Value,
     /// The later one here (all the choices, the lightest first).
     Listed(&'static [&'static str]),
     /// Every other one than this; how those compare is not known.
@@ -95,7 +97,7 @@ pub const IMPACTS: &[Impact] = &[
     // faster"; docs/launcher-profiles.md (what the profiles change first). High for its range, 9 times the pixels
     // from end to end. One step is little where draws are the limit: docs/plano-fps-i3-10105-rx5700xt.md,
     // "Quality e Balanced", 3 to 5 % of a frame at like draw counts, in scenes that were not the same.
-    i("upscaler_mode", High, GPU_VRAM, Listed(&["ultra performance", "performance", "balanced", "quality", "native"])),
+    i("upscaler_mode", High, GPU_VRAM, Value),
     // locales, setting.scaling_mode.about: "Lower is faster and softer"; the render size, as above.
     i("scaling_mode", High, GPU, Rising),
     // docs/environment-variables.md, LARP_SHARPENING: above 1 a second pass takes a copy of the picture and "a
@@ -228,6 +230,11 @@ impl Impact {
         match self.order {
             Unknown => Option::None,
             Rising => numbers().and_then(|(a, b)| a.partial_cmp(&b)),
+            Value => {
+                let choices = crate::settings::SETTINGS.iter().find(|s| s.key == self.key)?.choices;
+                let value = |text| choices.iter().find(|c| c.text == text).map(|c| c.value);
+                value(now)?.partial_cmp(&value(other)?)
+            }
             Falling => numbers().and_then(|(a, b)| b.partial_cmp(&a)),
             Above(limit) => numbers().map(|(a, b)| (a > limit).cmp(&(b > limit))),
             Listed(list) => {
@@ -291,6 +298,8 @@ mod tests {
         let cmp = |key: &str, a, b| of(key, false).unwrap().compare(a, b);
         assert_eq!(cmp("resolution", "1280x720", "1920x1080"), Some(Less));
         assert_eq!(cmp("upscaler_mode", "native", "performance"), Some(Greater));
+        assert_eq!(cmp("upscaler_mode", "62%", "balanced"), Some(Greater));
+        assert_eq!(cmp("upscaler_mode", "62%", "quality"), Some(Less));
         assert_eq!(cmp("scaling_mode", "1/2", "2/3"), Some(Less));
         assert_eq!(cmp("draw_scale", "90%", "100%"), Some(Less));
         assert_eq!(cmp("texture_detail", "1 level down", "full"), Some(Less));

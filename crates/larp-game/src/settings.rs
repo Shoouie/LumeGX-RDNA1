@@ -266,6 +266,39 @@ const REAL_FRAME_CAP: &[Choice] = {
     }
     rates!(15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60)
 };
+/// The upscaler's render size as a part of each side of the output's, the largest first: the five modes by name, and
+/// between them every whole percentage that is none of theirs.
+const RENDER_SCALE: &[Choice] = {
+    macro_rules! parts {
+        ($($mode:literal = $part:expr, $($n:literal)*;)*) => {
+            &[$(c($mode, $part), $(c(concat!($n, "%"), $n as f64 / 100.0),)*)*]
+        };
+    }
+    parts! {
+        "native" = 1.0, 99 98 97 96 95 94 93 92 91 90 89 88 87 86 85 84 83 82 81 80 79 78 77 76 75 74 73 72 71 70 69 68;
+        "quality" = 2.0 / 3.0, 66 65 64 63 62 61 60 59;
+        "balanced" = 0.58, 57 56 55 54 53 52 51;
+        "performance" = 0.5, 49 48 47 46 45 44 43 42 41 40 39 38 37 36 35 34;
+        "ultra performance" = 1.0 / 3.0, ;
+    }
+};
+/// The render sizes there are, in percent of each side.
+pub const RENDER_PERCENTS: std::ops::RangeInclusive<u32> = 33..=100;
+
+/// Whether a choice of `upscaler_mode` is one of the modes, not a percentage of its own.
+pub fn is_mode(choice: &Choice) -> bool {
+    !choice.text.ends_with('%')
+}
+
+/// A choice of `upscaler_mode` in whole percent: quality, two thirds, is 67.
+pub fn render_percent(choice: &Choice) -> u32 {
+    (choice.value * 100.0).round() as u32
+}
+
+/// The place among the choices of `upscaler_mode` of `percent`: the mode's where it is a mode's.
+pub fn render_choice(percent: u32) -> Option<usize> {
+    RENDER_SCALE.iter().position(|c| render_percent(c) == percent)
+}
 const DENSITY_SCALE: &[Choice] = &[
     c("0%", 0.0),
     c("10%", 0.10),
@@ -435,15 +468,9 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS or FSR upscales, each side as a part of the output's: native 1 (the upscaler only smooths edges: FSR native AA, DLAA), quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        about: "Render size while DLSS or FSR upscales, each side as a part of the output's: native 1 (the upscaler only smooths edges: FSR native AA, DLAA), quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, or a percentage between them, to the nearest multiple of 16 pixels.",
         target: Target::UpscalerScale,
-        choices: &[
-            c("native", 1.0),
-            c("quality", 2.0 / 3.0),
-            c("balanced", 0.58),
-            c("performance", 0.5),
-            c("ultra performance", 1.0 / 3.0),
-        ],
+        choices: RENDER_SCALE,
         when: When::Reset,
         env: Some("LARP_UPSCALER_SCALE"),
     },
@@ -1062,11 +1089,17 @@ mod table_tests {
     fn the_scales_run_the_way_their_names_say() {
         // Upscaler modes, sharpest first: each renders fewer pixels than the one before.
         let modes = setting("upscaler_mode").choices;
-        let names: Vec<&str> = modes.iter().map(|c| c.text).collect();
-        assert_eq!(names, ["native", "quality", "balanced", "performance", "ultra performance"]);
         assert!(modes.windows(2).all(|w| w[0].value > w[1].value));
-        assert_eq!(modes[0].value, 1.0);
-        assert!((modes[1].value - 2.0 / 3.0).abs() < 1e-12, "quality is the title's two thirds");
+        let named: Vec<(&str, f64)> = modes.iter().filter(|c| is_mode(c)).map(|c| (c.text, c.value)).collect();
+        // (Quality is the title's two thirds, not 0.67.)
+        assert_eq!(named, [("native", 1.0), ("quality", 2.0 / 3.0), ("balanced", 0.58), ("performance", 0.5), ("ultra performance", 1.0 / 3.0)]);
+        // Every whole percentage once, by its mode's name where it is one's.
+        assert_eq!(modes.iter().rev().map(render_percent).collect::<Vec<_>>(), RENDER_PERCENTS.collect::<Vec<_>>());
+        for n in RENDER_PERCENTS {
+            let c = &modes[render_choice(n).expect("a choice")];
+            assert!(is_mode(c) || c.text == format!("{n}%") && c.value == f64::from(n) / 100.0, "{n}");
+        }
+        assert_eq!((render_choice(32), render_choice(101)), (None, None));
 
         // Texture detail: full, then levels down, in order.
         let textures = setting("texture_detail").choices;

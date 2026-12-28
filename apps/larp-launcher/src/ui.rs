@@ -1545,6 +1545,12 @@ impl App {
                     _ => self.t(&format!("v_fsr_{mode}")).to_owned(),
                 })
             }
+            // A render size of its own: "FSR Custom (62%)".
+            ("upscaler", Some((up @ ("dlss" | "fsr" | "xess"), mode))) if profiles::mode_percent(mode).is_some() => {
+                let kind = if up == "xess" { "XeSS".to_owned() } else { up.to_uppercase() };
+                let helix = if up == "dlss" && !self.has_rtx { " (HelixSR)" } else { "" };
+                Some(format!("{kind} {} ({mode}){helix}", self.t("prof_custom")))
+            }
             ("fsr_version", _) if value == "helix" => Some("FSR 4 (HelixSR)".to_owned()),
             ("sharpening", _) => value.parse::<f64>().ok().map(|v| format!("{:.0}%", v * 100.)),
             ("world_lod", _) => value.parse::<f64>().ok().map(|v| format!("{:.0}%", v * 100.)),
@@ -3496,7 +3502,8 @@ mod choice_names {
                     // Kept from another card or with its files gone: by name too.
                     let kept = profiles::MODES.iter().flat_map(|m| ["dlss", "fsr", "xess"].map(|up| ("upscaler", format!("{up} {m}"))));
                     let more = ["fsr 3x", "fsr auto 30", "dlss 4x", "xess 3x", "mvfg 1.2x", "mvfg auto 60", play::HELIX_FG].map(|v| ("frame_generation", v.to_owned()));
-                    for (key, value) in kept.chain(more).chain([("fsr_version", "helix".to_owned()), ("sharpening", "1.25".to_owned()), ("world_lod", "0.5".to_owned()), ("recording_threads", "7".to_owned())]) {
+                    let own = ["dlss 62%", "fsr 62%", "xess 34%"].map(|v| ("upscaler", v.to_owned()));
+                    for (key, value) in kept.chain(more).chain(own).chain([("fsr_version", "helix".to_owned()), ("sharpening", "1.25".to_owned()), ("world_lod", "0.5".to_owned()), ("recording_threads", "7".to_owned())]) {
                         assert!(is_name(&value, &app.name_of(key, &value)), "{lang:?} {key}: {value}");
                     }
                 }

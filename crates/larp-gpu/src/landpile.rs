@@ -6,8 +6,6 @@
 //! the limit of lists in the air leaves out those that landed. On a very busy PC it fell behind, and
 //! with no list coming back every recording made new ones: some 7,400 lists were alive where 900
 //! are usual, the descriptor slots ran out, and draws and dispatches were left out one after another.
-//! Three players' logs of 1.0.14 and 1.0.16 show the same shortage, two of them with 9,020 and
-//! 14,773 lists waiting.
 //!
 //! So past [`MOST`] lists the title's thread that submitted gives some back itself ([`helps`],
 //! `LARP_LAND_HELP`), at the end of its call, where it holds no lock of the queues or of the host.

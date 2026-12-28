@@ -396,9 +396,9 @@ const AGILITY: u16 = 620;
 /// An ordered list of `key = value` choices.
 pub type Values = Vec<(&'static str, String)>;
 
-fn mode_of(upscaler: &str, prefix: &str) -> Option<&'static str> {
-    let mode = upscaler.strip_prefix(prefix)?;
-    crate::profiles::MODES.into_iter().find(|m| *m == mode)
+/// The upscaler's mode, or its render size of its own in percent.
+fn mode_of<'a>(upscaler: &'a str, prefix: &str) -> Option<&'a str> {
+    upscaler.strip_prefix(prefix).filter(|mode| crate::profiles::mode_percent(mode).is_some())
 }
 
 /// The pictures a second MVFG can be asked to reach.
@@ -1231,9 +1231,9 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
     if s.get("world_lod") != "keep" && let Some(v) = get(&file, "lod_scale") {
         put(s, "world_lod", if matches!(v, "0.5" | "default") { v } else { "keep" }.to_owned());
     }
-    match (get(&file, "upscaler"), get(&file, "upscaler_mode")) {
-        (Some(up @ ("fsr" | "dlss" | "xess")), Some(mode)) if mode_of(&format!("x {mode}"), "x ").is_some() => {
-            put(s, "upscaler", format!("{up} {mode}"));
+    match (get(&file, "upscaler"), get(&file, "upscaler_mode").and_then(crate::profiles::mode_percent)) {
+        (Some(up @ ("fsr" | "dlss" | "xess")), Some(n)) => {
+            put(s, "upscaler", format!("{up} {}", crate::profiles::mode_at(n)));
         }
         (Some("off"), _) => put(s, "upscaler", "game taa".to_owned()),
         _ => {}
@@ -1523,8 +1523,9 @@ pub fn environment(s: &Settings, layer: &Layer, files_written: bool, stamp: &str
         for (k, v) in file.iter().chain(menu.iter()) {
             if *k == "upscaler_mode" {
                 // The mode's own name: the layer takes it exactly
-                // (quality is 2/3, not 0.667), ultra performance too.
-                if !crate::profiles::MODES.contains(&v.as_str()) {
+                // (quality is 2/3, not 0.667), ultra performance too;
+                // or its percentage.
+                if crate::profiles::mode_percent(v).is_none() {
                     continue;
                 }
                 set(&mut e, "LARP_UPSCALER_SCALE", v.clone());
@@ -3261,6 +3262,16 @@ mod tests {
         write_as_play(&mut s, &layer);
         assert_eq!(ini_values(&ini).get("upscaler_mode").map(String::as_str), Some("ultra performance"));
         assert!(environment(&s, &layer, false, "").contains(&("LARP_UPSCALER_SCALE".into(), "ultra performance".into())));
+        s.set("upscaler", "fsr performance");
+        write_as_play(&mut s, &layer);
+        // A render size of its own from F10 is kept, goes back to the game as it is, and to its variable.
+        set_ini_values(&ini, &vec![("upscaler_mode", "62%".into())]).unwrap();
+        s = reopened(&s, &layer);
+        assert_eq!(s.get("upscaler"), "fsr 62%");
+        s.set("upscaler", "fsr 71%");
+        write_as_play(&mut s, &layer);
+        assert_eq!(ini_values(&ini).get("upscaler_mode").map(String::as_str), Some("71%"));
+        assert!(environment(&s, &layer, false, "").contains(&("LARP_UPSCALER_SCALE".into(), "71%".into())));
         s.set("upscaler", "fsr performance");
         write_as_play(&mut s, &layer);
         // The same option changed in both: the game's, the later one.

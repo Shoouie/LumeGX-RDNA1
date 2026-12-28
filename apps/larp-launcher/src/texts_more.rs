@@ -3,7 +3,7 @@
 //! key, as `texts.rs`'s own; the second (`_INLINE`) by the English of a text written in the code.
 //! Machine translated, not yet read by a native speaker. A text missing here shows in English.
 #![allow(clippy::all)]
-pub static FR: [(&str, &str); 455] = [
+pub static FR: [(&str, &str); 457] = [
     ("achievement_popup", "Notification en jeu"),
     ("achievement_popup_note", "Affiche une notification sonore par-dessus le jeu quand un succès se déverrouille. Ils sont conservés même si ceci est désactivé."),
     ("agility_missing", "manquant (requis)"),
@@ -326,6 +326,8 @@ pub static FR: [(&str, &str); 455] = [
     ("reco_ram", "Moins de 16 Go de RAM : fermez les autres programmes pendant le jeu."),
     ("reco_strip", "Réglages conseillés pour ce PC ({0})"),
     ("reco_wait", "Analyse de ce PC..."),
+    ("render_size", "Taille de rendu"),
+    ("render_size_note", "La taille de rendu par côté, en pourcentage de la sortie. C'est la même valeur que le mode ci-dessus : un mode déplace le curseur, puis on peut l'affiner. Plus grand : plus net, plus de mémoire graphique ; plus petit : plus rapide."),
     ("resolution", "Résolution de sortie"),
     ("resolution_note", "Par défaut : celle du jeu"),
     ("restart_failed", "Le jeu n'a pas pu être relancé.\n\n{0}\n\nLe journal est logs\\play.log."),
@@ -659,7 +661,7 @@ pub static FR_INLINE: [(&str, &str); 197] = [
     ("one of the game's .rpf archives: which one is not known", "l'une des archives .rpf du jeu : on ne sait pas laquelle"),
     ("{0} (opened last: check this one first)", "{0} (ouvert en dernier : à vérifier d'abord)"),
 ];
-pub static PL: [(&str, &str); 455] = [
+pub static PL: [(&str, &str); 457] = [
     ("achievement_popup", "Powiadomienie w grze"),
     ("achievement_popup_note", "Pokazuje nad grą powiadomienie z dźwiękiem, gdy odblokujesz osiągnięcie. Są zapisywane także po wyłączeniu."),
     ("agility_missing", "brak (wymagane)"),
@@ -982,6 +984,8 @@ pub static PL: [(&str, &str); 455] = [
     ("reco_ram", "Poniżej 16 GB RAM: zamknij inne programy na czas gry."),
     ("reco_strip", "Sugerowane ustawienia dla tego komputera ({0})"),
     ("reco_wait", "Odczytywanie danych komputera..."),
+    ("render_size", "Rozmiar renderowania"),
+    ("render_size_note", "Rozmiar renderowania na bok w procentach wyjścia. To ta sama wartość co tryb powyżej: tryb przesuwa suwak, a stąd można go dostroić. Większy jest ostrzejszy i zużywa więcej pamięci karty, mniejszy jest szybszy."),
     ("resolution", "Rozdzielczość wyjściowa"),
     ("resolution_note", "Domyślnie: ustawiona przez grę"),
     ("restart_failed", "Nie udało się ponownie uruchomić gry.\n\n{0}\n\nDziennik: logs\\play.log."),
@@ -1315,7 +1319,7 @@ pub static PL_INLINE: [(&str, &str); 197] = [
     ("one of the game's .rpf archives: which one is not known", "jedno z archiwów .rpf gry: nie wiadomo które"),
     ("{0} (opened last: check this one first)", "{0} (otwarte jako ostatnie: sprawdź najpierw to)"),
 ];
-pub static RU: [(&str, &str); 455] = [
+pub static RU: [(&str, &str); 457] = [
     ("achievement_popup", "Уведомление в игре"),
     ("achievement_popup_note", "Показывает поверх игры уведомление со звуком, когда открывается достижение. Они сохраняются и при выключенном уведомлении."),
     ("agility_missing", "нет (обязателен)"),
@@ -1638,6 +1642,8 @@ pub static RU: [(&str, &str); 455] = [
     ("reco_ram", "Меньше 16 ГБ RAM: закройте другие программы на время игры."),
     ("reco_strip", "Рекомендуемые настройки для этого ПК ({0})"),
     ("reco_wait", "Изучаем этот ПК..."),
+    ("render_size", "Размер рендеринга"),
+    ("render_size_note", "Размер рендеринга по каждой стороне в процентах от вывода. Это то же значение, что и режим выше: режим сдвигает ползунок, а дальше его можно подстроить. Больше — чётче и больше видеопамяти; меньше — быстрее."),
     ("resolution", "Разрешение вывода"),
     ("resolution_note", "По умолчанию: как в игре"),
     ("restart_failed", "Не удалось запустить игру снова.\n\n{0}\n\nЖурнал: logs\\play.log."),
@@ -1971,7 +1977,7 @@ pub static RU_INLINE: [(&str, &str); 197] = [
     ("one of the game's .rpf archives: which one is not known", "один из архивов .rpf игры: какой именно, неизвестно"),
     ("{0} (opened last: check this one first)", "{0} (открыт последним: сначала проверьте его)"),
 ];
-pub static DE: [(&str, &str); 455] = [
+pub static DE: [(&str, &str); 457] = [
     ("achievement_popup", "Hinweis im Spiel"),
     ("achievement_popup_note", "Zeigt über dem Spiel einen Hinweis mit Ton, wenn ein Erfolg freigeschaltet wird. Gespeichert werden sie auch, wenn dies aus ist."),
     ("agility_missing", "fehlt (erforderlich)"),
@@ -2294,6 +2300,8 @@ pub static DE: [(&str, &str); 455] = [
     ("reco_ram", "Unter 16 GB RAM: andere Programme beim Spielen schließen."),
     ("reco_strip", "Vorgeschlagene Einstellungen für diesen PC ({0})"),
     ("reco_wait", "PC wird erkannt..."),
+    ("render_size", "Rendergröße"),
+    ("render_size_note", "Die Rendergröße pro Seite in Prozent der Ausgabe. Es ist derselbe Wert wie der Modus darüber: Ein Modus verschiebt den Regler, von dort lässt er sich fein einstellen. Größer ist schärfer und braucht mehr Grafikspeicher, kleiner ist schneller."),
     ("resolution", "Ausgabeauflösung"),
     ("resolution_note", "Standard: die des Spiels"),
     ("restart_failed", "Das Spiel konnte nicht neu gestartet werden.\n\n{0}\n\nDas Protokoll ist logs\\play.log."),
@@ -2627,7 +2635,7 @@ pub static DE_INLINE: [(&str, &str); 197] = [
     ("one of the game's .rpf archives: which one is not known", "eines der .rpf-Archive des Spiels: welches, ist nicht bekannt"),
     ("{0} (opened last: check this one first)", "{0} (zuletzt geöffnet: diese Datei zuerst prüfen)"),
 ];
-pub static TR: [(&str, &str); 455] = [
+pub static TR: [(&str, &str); 457] = [
     ("achievement_popup", "Oyun içi bildirim"),
     ("achievement_popup_note", "Bir başarım açıldığında oyunun üzerinde sesli bir bildirim gösterir. Bu kapalıyken de kaydedilirler."),
     ("agility_missing", "eksik (gerekli)"),
@@ -2950,6 +2958,8 @@ pub static TR: [(&str, &str); 455] = [
     ("reco_ram", "16 GB'tan az RAM: oynarken diğer programları kapatın."),
     ("reco_strip", "Bu bilgisayar için önerilen ayarlar ({0})"),
     ("reco_wait", "Bu bilgisayar okunuyor..."),
+    ("render_size", "İşleme boyutu"),
+    ("render_size_note", "Kenar başına işleme boyutu, çıkışın yüzdesi olarak. Yukarıdaki modla aynı değerdir: bir mod kaydırıcıyı taşır, oradan ince ayar yapılabilir. Büyük olan daha keskindir ve daha çok ekran belleği kullanır; küçük olan daha hızlıdır."),
     ("resolution", "Çıkış çözünürlüğü"),
     ("resolution_note", "Varsayılan: oyunun kendisininki"),
     ("restart_failed", "Oyun yeniden başlatılamadı.\n\n{0}\n\nGünlük: logs\\play.log."),
@@ -3283,7 +3293,7 @@ pub static TR_INLINE: [(&str, &str); 197] = [
     ("one of the game's .rpf archives: which one is not known", "oyunun .rpf arşivlerinden biri: hangisi olduğu bilinmiyor"),
     ("{0} (opened last: check this one first)", "{0} (en son açılan: önce bunu denetleyin)"),
 ];
-pub static ZH_CN: [(&str, &str); 455] = [
+pub static ZH_CN: [(&str, &str); 457] = [
     ("achievement_popup", "游戏内提示"),
     ("achievement_popup_note", "解锁成就时，在游戏画面上显示带音效的提示。关闭此项后成就仍会保存。"),
     ("agility_missing", "缺失（必需）"),
@@ -3606,6 +3616,8 @@ pub static ZH_CN: [(&str, &str); 455] = [
     ("reco_ram", "RAM 不足 16 GB：游戏时请关闭其他程序。"),
     ("reco_strip", "这台电脑（{0}）的建议设置"),
     ("reco_wait", "正在读取这台电脑..."),
+    ("render_size", "渲染尺寸"),
+    ("render_size_note", "每边的渲染尺寸，以输出尺寸的百分比表示。它与上面的模式是同一个值：选择模式会移动滑块，之后可再微调。越大越清晰、占用显存越多；越小越快。"),
     ("resolution", "输出分辨率"),
     ("resolution_note", "默认：游戏自身的"),
     ("restart_failed", "游戏未能重新启动。\n\n{0}\n\n日志位于 logs\\play.log。"),
@@ -3939,7 +3951,7 @@ pub static ZH_CN_INLINE: [(&str, &str); 197] = [
     ("one of the game's .rpf archives: which one is not known", "游戏的某个 .rpf 档案：无法确定是哪一个"),
     ("{0} (opened last: check this one first)", "{0}（最后打开的文件：请先检查它）"),
 ];
-pub static ZH_TW: [(&str, &str); 455] = [
+pub static ZH_TW: [(&str, &str); 457] = [
     ("achievement_popup", "遊戲內提示"),
     ("achievement_popup_note", "解鎖成就時，在遊戲畫面上顯示帶音效的提示。關閉此項後成就仍會保存。"),
     ("agility_missing", "缺少（必要）"),
@@ -4262,6 +4274,8 @@ pub static ZH_TW: [(&str, &str); 455] = [
     ("reco_ram", "RAM 不足 16 GB：遊戲時請關閉其他程式。"),
     ("reco_strip", "這台電腦（{0}）的建議設定"),
     ("reco_wait", "正在讀取這台電腦..."),
+    ("render_size", "算圖尺寸"),
+    ("render_size_note", "每邊的算圖尺寸，以輸出尺寸的百分比表示。它與上面的模式是同一個值：選擇模式會移動滑桿，之後可再微調。越大越清晰、佔用顯示記憶體越多；越小越快。"),
     ("resolution", "輸出解析度"),
     ("resolution_note", "預設：遊戲本身的"),
     ("restart_failed", "遊戲未能重新啟動。\n\n{0}\n\n記錄檔位於 logs\\play.log。"),

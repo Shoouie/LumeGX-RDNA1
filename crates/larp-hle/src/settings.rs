@@ -378,6 +378,12 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     {
         return Some(Some(i));
     }
+    // (A mode's own percentage is the mode: 67% is quality, two thirds.)
+    if s.target == Target::UpscalerScale
+        && let Some(i) = value.strip_suffix('%').and_then(|n| n.trim().parse().ok()).and_then(larp_game::settings::render_choice)
+    {
+        return Some(Some(i));
+    }
     let n = value.parse::<f64>().ok()?;
     s.choices
         .iter()
@@ -653,6 +659,13 @@ fn offered(def: &Setting, i: usize) -> bool {
         (Target::FrameGeneration, c) => c.value <= f64::from(most_generated()),
         _ => true,
     }
+}
+
+/// Whether the lists show a choice of `opt`: what is [`offered`], and of the render sizes the modes; another one,
+/// set by its percentage, only while it is the one set.
+fn listed(opt: &Opt, i: usize) -> bool {
+    let own_size = opt.def.target == Target::UpscalerScale && !larp_game::settings::is_mode(&opt.def.choices[i]);
+    offered(opt.def, i) && (!own_size || opt.wanted == Some(i))
 }
 
 fn display_choice(target: Target, text: &str) -> String {
@@ -1237,7 +1250,7 @@ pub(crate) fn menu_mouse(hwnd: windows_sys::Win32::Foundation::HWND, message: u3
         }
         wm::WM_LBUTTONDOWN | wm::WM_LBUTTONDBLCLK => menu::pointer(x, y, Pointer::Pressed),
         // Of a press the menu took: the title sees neither.
-        wm::WM_LBUTTONUP => menu::pointer_taken(),
+        wm::WM_LBUTTONUP => menu::pointer(x, y, Pointer::Released),
         wm::WM_RBUTTONDOWN => menu::pointer_back(),
         _ => {
             let turned = WHEEL.fetch_add(i32::from((wparam >> 16) as u16 as i16), Ordering::Relaxed) + i32::from((wparam >> 16) as u16 as i16);
@@ -2188,6 +2201,26 @@ mod tests {
             assert_eq!(parse(s, kept.value), Some(Some(i)), "{}", c.text);
         }
         assert_eq!((parse(s, "default"), parse(s, "14"), parse(s, "61"), parse(s, "24.5")), (Some(None), None, None, None));
+    }
+
+    /// The upscaler's render size: every percentage is the same again from the file and by the variable, a mode's own is
+    /// the mode, and what no list has is refused.
+    #[test]
+    fn every_render_size_comes_back_from_the_file_and_the_variable() {
+        use larp_game::settings::{RENDER_PERCENTS, render_choice};
+        let s = SETTINGS.iter().find(|s| s.key == "upscaler_mode").expect("the option");
+        for n in RENDER_PERCENTS {
+            let i = render_choice(n).expect("a choice");
+            let mut file = file::File::parse(&file::default_text());
+            file.set(s.key, s.choices[i].text, s.page);
+            let again = file::File::parse(&file.text());
+            let kept = again.entries().filter(|e| e.key == s.key).last().expect("written");
+            assert_eq!((parse(s, kept.value), parse(s, &format!("{n}%"))), (Some(Some(i)), Some(Some(i))), "{n}");
+            // (The variable takes a text of the list as that choice.)
+            assert!(s.choices.iter().filter(|c| c.text.eq_ignore_ascii_case(kept.value)).count() == 1);
+        }
+        assert_eq!((parse(s, "32%"), parse(s, "101%"), parse(s, "62.5%"), parse(s, "custom")), (None, None, None, None));
+        assert_eq!(parse(s, "0.62"), parse(s, "62%"));
     }
 
     /// The light's choice, by its name or its number, is the same again from the file it is written to; no choice is the

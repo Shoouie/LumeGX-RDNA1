@@ -64,7 +64,7 @@ impl Lang {
     }
 }
 
-static ES: [(&str, &str); 434] = [
+static ES: [(&str, &str); 436] = [
     ("achievement_popup", "Aviso en el juego"),
     ("achievement_popup_note", "Muestra un aviso con sonido sobre el juego al desbloquear un logro. Se guardan igual con esto apagado."),
     ("agility_missing", "Falta este componente obligatorio"),
@@ -373,6 +373,8 @@ static ES: [(&str, &str); 434] = [
     ("reco_ram", "Con menos de 16 GB de RAM, cierra las demás aplicaciones al jugar."),
     ("reco_strip", "Ajustes sugeridos para este equipo ({0})"),
     ("reco_wait", "Detectando el equipo…"),
+    ("render_size", "Tamaño de render"),
+    ("render_size_note", "El tamaño de render por lado, en porcentaje de la salida. Es el mismo valor que el modo de arriba: un modo mueve el control, y desde ahí se puede afinar. Más es más nítido y usa más memoria de la tarjeta; menos es más rápido."),
     ("resolution", "Resolución de salida"),
     ("resolution_note", "El valor predeterminado usa la del juego."),
     ("restart_failed", "El juego no pudo volver a iniciarse.\n\n{0}\n\nEl registro está en logs\\play.log."),
@@ -501,7 +503,7 @@ static ES: [(&str, &str); 434] = [
     ("xess_missing", "Sin instalar o incompleto. Descarga 73 MB para usar Intel XeSS (reescalado y generación de fotogramas)."),
 ];
 
-static EN: [(&str, &str); 434] = [
+static EN: [(&str, &str); 436] = [
     ("achievement_popup", "Popup in the game"),
     ("achievement_popup_note", "Shows a popup with a chime over the game when an achievement unlocks. They are kept all the same with this off."),
     ("agility_missing", "missing (required)"),
@@ -810,6 +812,8 @@ static EN: [(&str, &str); 434] = [
     ("reco_ram", "Under 16 GB of RAM: close other programs while playing."),
     ("reco_strip", "Suggested settings for this PC ({0})"),
     ("reco_wait", "Reading this PC..."),
+    ("render_size", "Render size"),
+    ("render_size_note", "The render size per side in percent of the output's. It is the same value as the mode above: a mode moves the slider, and from there it can be tuned. Larger is sharper and uses more graphics memory; smaller is faster."),
     ("resolution", "Output resolution"),
     ("resolution_note", "Default: the game's own"),
     ("restart_failed", "The game could not be started again.\n\n{0}\n\nIts log is logs\\play.log."),
@@ -938,7 +942,7 @@ static EN: [(&str, &str); 434] = [
     ("xess_missing", "not there or incomplete: Get it (73 MB) for the Intel XeSS upscaler and frame generation choices"),
 ];
 
-static PT: [(&str, &str); 434] = [
+static PT: [(&str, &str); 436] = [
     ("achievement_popup", "Aviso no jogo"),
     ("achievement_popup_note", "Mostra um aviso com som sobre o jogo quando uma conquista desbloqueia. Elas são guardadas mesmo com isto desligado."),
     ("agility_missing", "faltando (obrigatório)"),
@@ -1247,6 +1251,8 @@ static PT: [(&str, &str); 434] = [
     ("reco_ram", "Menos de 16 GB de RAM: feche outros programas enquanto joga."),
     ("reco_strip", "Configurações sugeridas para este PC ({0})"),
     ("reco_wait", "Lendo este PC..."),
+    ("render_size", "Tamanho de renderização"),
+    ("render_size_note", "O tamanho de renderização por lado, em porcentagem da saída. É o mesmo valor do modo acima: um modo move o controle, e dali dá para ajustar. Maior é mais nítido e usa mais memória de vídeo; menor é mais rápido."),
     ("resolution", "Resolução de saída"),
     ("resolution_note", "Padrão: a do próprio jogo"),
     ("restart_failed", "Não foi possível iniciar o jogo de novo.\n\n{0}\n\nO registro está em logs\\play.log."),

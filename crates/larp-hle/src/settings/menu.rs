@@ -583,6 +583,11 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         if s.menu.open {
             show(s);
         }
+    } else {
+        super::look::let_go_unseen(s);
+        if super::look::was_taken(s) {
+            show(s);
+        }
     }
     true
 }
@@ -616,11 +621,6 @@ pub(super) fn pointer_back() -> bool {
     true
 }
 
-/// Whether the mouse is the menu's now.
-pub(super) fn pointer_taken() -> bool {
-    state().as_ref().is_some_and(takes_mouse)
-}
-
 /// Whether the menu shown takes the mouse now.
 fn takes_mouse(s: &State) -> bool {
     s.menu.open
@@ -632,6 +632,7 @@ fn takes_mouse(s: &State) -> bool {
 }
 
 pub(super) fn close(s: &mut State) {
+    super::look::leave(s);
     s.menu.open = false;
     s.menu.look.choosing = None;
     super::set_menu_open(false);
@@ -962,10 +963,10 @@ fn act_on_controls(s: &mut State, act: u32) {
     keep_cursor_in_view(s);
 }
 
-/// The next place after `e` of option `o`'s values, `by` further each time, that is offered.
+/// The next place after `e` of option `o`'s values, `by` further each time, that is listed.
 fn step(s: &State, o: usize, e: usize, by: usize) -> usize {
     let n = s.opts[o].def.choices.len() + 1;
-    (1..=n).map(|k| (e + k * by) % n).find(|&at| pick(at).is_none_or(|i| super::offered(s.opts[o].def, i))).unwrap_or(e)
+    (1..=n).map(|k| (e + k * by) % n).find(|&at| pick(at).is_none_or(|i| super::listed(&s.opts[o], i))).unwrap_or(e)
 }
 
 /// The file's value of option `o` becomes `to`: written to the file at
@@ -987,6 +988,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let before = opt.wanted;
     let (was, def) = (opt.text(opt.wanted), opt.def);
     opt.wanted = to;
+    s.menu.look.unsettled |= def.target == Target::UpscalerScale;
     let text = to.map_or("default", |i| def.choices[i].text);
     s.file.set(def.key, text, def.page);
     let saved = match save(&s.path, &s.file.text()) {
@@ -996,7 +998,11 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let opt = &mut s.opts[o];
     let when = opt.when(s.live);
     if when == When::Reset {
-        larp_gpu::dlss::reset_change_made();
+        if def.target == Target::UpscalerScale {
+            larp_gpu::dlss::reset_change_tuned();
+        } else {
+            larp_gpu::dlss::reset_change_made();
+        }
     }
     let when = match when {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {

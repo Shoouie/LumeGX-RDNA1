@@ -47,6 +47,9 @@ struct Memory {
 
 fn memory(s: &State, item: &Item) -> Memory {
     let line = |line| Memory { line: Some(line), ..Memory::default() };
+    if let Item::Size(_) = item {
+        return Memory::default();
+    }
     let &Item::Opt(o) = item else { return line("look.vram.start") };
     let opt = &s.opts[o];
     if opt.env.is_some() {
@@ -89,7 +92,7 @@ fn memory(s: &State, item: &Item) -> Memory {
 
 fn impact_of(s: &State, item: &Item) -> Option<&'static Impact> {
     match *item {
-        Item::Opt(o) => {
+        Item::Opt(o) | Item::Size(o) => {
             let def = s.opts[o].def;
             impact::of(def.key, !larp_gpu::probes_lit_here()).or((def.page == Page::Untested).then_some(&impact::UNKNOWN))
         }
@@ -110,6 +113,11 @@ fn texts(s: &State, item: &Item) -> (Vec<String>, Option<String>) {
                 None => picks(opt).iter().map(|p| p.map_or_else(|| default.clone().unwrap_or_default(), |i| opt.def.choices[i].text.to_owned())).collect(),
             };
             (values, default)
+        }
+        Item::Size(o) => {
+            let opt = &s.opts[o];
+            let text = |i: usize| opt.def.choices[i].text.to_owned();
+            (super::sizes().map(text).collect(), default_choice(opt).map(text))
         }
         Item::Start(i) => {
             let values = crate::settings::extra::STARTS[i].values;

@@ -140,11 +140,30 @@ pub struct Host {
 /// The upscalers' modes, the lightest last. The layer runs each with DLSS, FSR and XeSS.
 pub const MODES: [&str; 5] = ["native", "quality", "balanced", "performance", "ultra performance"];
 
-/// The mode one lighter; none below performance. Ultra performance draws a third of each side:
+/// The modes' render sizes in percent of each side, as the slider under the list has them.
+pub const MODE_PERCENTS: [u32; 5] = [100, 67, 58, 50, 33];
+
+/// The render sizes there are, in percent.
+pub const PERCENTS: std::ops::RangeInclusive<u32> = 33..=100;
+
+/// The percentage of an upscaler's mode: one of [`MODES`], or its own as text (`62%`).
+pub fn mode_percent(mode: &str) -> Option<u32> {
+    match MODES.iter().position(|m| *m == mode) {
+        Some(i) => Some(MODE_PERCENTS[i]),
+        None => mode.strip_suffix('%')?.parse().ok().filter(|n| PERCENTS.contains(n)),
+    }
+}
+
+/// The mode of a percentage as it is saved: by its name where it is one of [`MODES`] (quality is two thirds, not 67%).
+pub fn mode_at(percent: u32) -> String {
+    MODE_PERCENTS.iter().position(|n| *n == percent).map_or_else(|| format!("{percent}%"), |i| MODES[i].to_owned())
+}
+
+/// The mode one lighter, of a percentage the next mode under it; none below performance. Ultra performance draws a third of each side:
 /// only a card that needs it is given it ([`TINY_CARD`]), and never by a step down.
 fn step_lighter(mode: &str) -> Option<&'static str> {
-    let i = MODES.iter().position(|m| *m == mode)?;
-    MODES[..4].get(i + 1).copied()
+    let now = mode_percent(mode)?;
+    MODES[..4].iter().zip(MODE_PERCENTS).find(|(_, n)| *n < now).map(|(m, _)| *m)
 }
 
 fn family_of(upscaler: &str) -> Option<&'static str> {
@@ -512,7 +531,9 @@ mod tests {
     fn the_next_lighter_mode_stays_with_its_upscaler() {
         assert_eq!(lighter_mode("fsr native").as_deref(), Some("fsr quality"));
         assert_eq!(lighter_mode("dlss balanced").as_deref(), Some("dlss performance"));
-        for none in ["xess performance", "fsr ultra performance", "game taa", "off", "", "taa quality"] {
+        assert_eq!(lighter_mode("fsr 62%").as_deref(), Some("fsr balanced"));
+        assert_eq!(lighter_mode("fsr 51%").as_deref(), Some("fsr performance"));
+        for none in ["fsr 49%", "xess performance", "fsr ultra performance", "game taa", "off", "", "taa quality"] {
             assert_eq!(lighter_mode(none), None, "{none}");
         }
     }
@@ -999,6 +1020,17 @@ mod tests {
         assert_eq!(texts("traffic_density"), crate::settings::DENSITY_STEPS);
         assert_eq!(texts("texture_detail"), ["full", "1 level down", "2 levels down"]);
         // The launcher's modes are the title's option's, all of them.
-        assert_eq!(texts("upscaler_mode"), MODES);
+        let sizes = SETTINGS.iter().find(|s| s.key == "upscaler_mode").unwrap().choices;
+        assert_eq!(sizes.iter().filter(|c| larp_game::settings::is_mode(c)).map(|c| c.text).collect::<Vec<_>>(), MODES);
+        // And its percentages the slider's.
+        assert_eq!(PERCENTS, larp_game::settings::RENDER_PERCENTS);
+        for n in PERCENTS {
+            let mode = mode_at(n);
+            assert_eq!(mode, sizes[larp_game::settings::render_choice(n).unwrap()].text);
+            assert_eq!(mode_percent(&mode), Some(n));
+        }
+        for none in ["32%", "101%", "62", "62.5%", "custom", ""] {
+            assert_eq!(mode_percent(none), None, "{none}");
+        }
     }
 }

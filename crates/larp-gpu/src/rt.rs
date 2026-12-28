@@ -307,7 +307,7 @@ fn make_ready() -> Option<Ready> {
 }
 
 /// Whether `card` (vendor, device) is a Navi 23, the chip of the RX 6600 cards (6600, 6600 XT, 6600M, 6650 XT): the one chip lost
-/// while structures were built, by the players' logs of 1.0.14 to 1.0.16. (0x73f0 is a Navi 33.)
+/// while structures were built, from 1.0.14 to 1.0.16. (0x73f0 is a Navi 33.)
 fn navi23(card: Option<(u32, u32)>) -> bool {
     matches!(card, Some((0x1002, 0x73e0..=0x73ef | 0x73ff)))
 }

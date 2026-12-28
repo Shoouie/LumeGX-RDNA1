@@ -5039,7 +5039,11 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         }
     }
     // Freed outside the lock.
-    drop(freed);
+    if !freed.is_empty() {
+        let started = std::time::Instant::now();
+        drop(freed);
+        FREE_LONGEST.fetch_max(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    }
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -7832,6 +7836,9 @@ static LANDER_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 
 /// Lists the submitting threads gave back ([`help_land`]) since the start.
 static HELPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The longest since the start, us: one such call; one freeing of scratch memory, on any thread ([`give_chunks`]).
+static HELP_LONGEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FREE_LONGEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Gives a landed flight's lists back, with no lock held, and then says so.
 fn give_back(lot: crate::landpile::Lot<Landed>) {
@@ -7871,11 +7878,17 @@ pub(crate) fn help_land() {
         give_back(lot);
     }
     HELPED.fetch_add(done.lists as u64, Ordering::Relaxed);
+    HELP_LONGEST.fetch_max(started.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
 /// Lists the submitting threads gave back since the start.
 pub(crate) fn helped() -> u64 {
     HELPED.load(Ordering::Relaxed)
+}
+
+/// The longest call of [`help_land`] and the longest freeing of scratch memory since the start, ms.
+pub(crate) fn help_longest() -> [f64; 2] {
+    [&HELP_LONGEST, &FREE_LONGEST].map(|us| us.load(Ordering::Relaxed) as f64 / 1000.0)
 }
 
 /// What waits to be given back, for the line of `crate::slotsout`; none where the line is locked

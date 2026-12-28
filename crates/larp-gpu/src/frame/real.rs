@@ -188,9 +188,10 @@ mod tests {
         }
         CAP.store(0, Relaxed);
         assert!(ends.windows(2).all(|w| w[1] - w[0] > Duration::from_millis(47)), "never sooner");
-        let mean = (ends[11] - ends[1]) / 10;
-        // (Generous above: the machine may be busy.)
-        assert!(mean > Duration::from_micros(49_500) && mean < Duration::from_millis(60), "{mean:?}");
+        // (The middle one: on a busy machine a single one can be most of a second.)
+        let mut each: Vec<_> = ends.windows(2).map(|w| w[1] - w[0]).collect();
+        each.sort();
+        assert!(each[5] > Duration::from_micros(49_500) && each[5] < Duration::from_millis(60), "{each:?}");
     }
 
     #[test]

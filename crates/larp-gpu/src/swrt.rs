@@ -1502,6 +1502,36 @@ impl Pace {
         }
     }
 }
+/// The camera's speed over the rounds since the last line of the log: how many, their sum in metres a second, the fastest, those at
+/// [`DRIVES`] and more, and the cuts, which have none.
+#[derive(Clone, Copy, Debug, Default)]
+struct Speeds {
+    rounds: u32,
+    sum: f32,
+    most: f32,
+    fast: u32,
+    cuts: u32,
+}
+/// From where on the street has none of our light by night (`STREET_FAST` in `swrt_cache.hlsli`).
+const DRIVES: f32 = 14.0;
+impl Speeds {
+    fn saw(&mut self, speed: f32, pace: Pace) {
+        if pace == Pace::Cut {
+            self.cuts += 1;
+            return;
+        }
+        self.rounds += 1;
+        self.sum += speed;
+        self.most = self.most.max(speed);
+        self.fast += u32::from(speed >= DRIVES);
+    }
+}
+impl std::fmt::Display for Speeds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let n = self.rounds.max(1) as f32;
+        write!(f, "the camera at {:.0} m/s, at most {:.0}, in {:.0} % of the rounds at {DRIVES:.0} or more, {} cuts", self.sum / n, self.most, 100.0 * self.fast as f32 / n, self.cuts)
+    }
+}
 const CALM: u32 = 2 * WAITS;
 /// Rounds in which the title lists what is at a new place.
 const CUTS: u32 = 60;
@@ -1676,6 +1706,7 @@ struct Work {
     turns: Turns,
     /// The camera of the round before.
     camera: Option<(V, Instant)>,
+    speeds: Speeds,
     /// When the first round was, for the line that says when the rays start.
     began: Option<Instant>,
     /// Since when they do not run, and after how many seconds of it the log says why.
@@ -1761,6 +1792,7 @@ impl Work {
             stand: Stand::default(),
             turns: Turns::default(),
             camera: None,
+            speeds: Speeds::default(),
             began: None,
             without: None,
             times: HashMap::new(),
@@ -2524,16 +2556,19 @@ impl Work {
         // (Nearest first: what else was read waits for its turn, unless it is wanted no more.)
         self.fresh.retain(|&i, _| self.known[i].as_ref().is_some_and(|k| k.wanted == round && k.lacks(round)));
         let was = self.stand;
-        let pace = self.camera.replace((camera, began)).map_or(Pace::Calm, |(from, at)| {
-            Pace::of((0..3).map(|k| (camera[k] - from[k]).powi(2)).sum::<f32>().sqrt(), began.duration_since(at).as_secs_f32())
+        let (pace, speed) = self.camera.replace((camera, began)).map_or((Pace::Calm, 0.0), |(from, at)| {
+            let (far, s) = ((0..3).map(|k| (camera[k] - from[k]).powi(2)).sum::<f32>().sqrt(), began.duration_since(at).as_secs_f32());
+            (Pace::of(far, s), far / s.max(0.01))
         });
         self.turns.titles = crate::screenprobes::title::able();
         self.stand = self.turns.after(was, have, &lack, pace);
+        self.speeds.saw(speed, pace);
         if was.on != self.stand.on {
             let s = self.began.map_or(0.0, |b| b.elapsed().as_secs_f32());
             tracing::info!(
-                "software rays: {} {s:.1} s after the first round, with the tree whole to {:.1} m: {have} instances in it, {} missing{}; {} starts and {} stops so far",
+                "software rays: {} {s:.1} s after the first round, with the tree whole to {:.1} m: {have} instances in it, {} missing{}; {} starts and {} stops so far; the camera {}",
                 if self.stand.on { "they start" } else { "they stop" }, self.stand.whole, lack.count, self.missing(&lack), self.turns.starts, self.turns.stops,
+                if pace == Pace::Cut { "was cut to here".to_owned() } else { format!("at {speed:.0} m/s") },
             );
         }
         if self.stand.on {
@@ -2784,7 +2819,7 @@ impl Work {
             "software rays: over {n} rounds: {} records looked up, {} without inputs or names, {} told as structures (known {}, left out: moving {}, without \
              triangles {}, other {}, not readable {}; geometries dropped from structures taken: format {}, size {}, memory {}); {} top levels at the hook; a round: {:.0} instances, {:.0} with a structure, {:.0} with a \
              known one, {:.0} near; on the title's thread at most {:.2} ms a frame ({:.2} of it off the processor, {} structures told in it), {:.3} on average; \
-             word of the panes of {} structures, {} with some, {} asked for",
+             word of the panes of {} structures, {} with some, {} asked for; {}",
             s[0], s[1], s[2],
             self.known.iter().flatten().count(),
             LEFT[Not::Moves as usize].load(Relaxed),
@@ -2800,6 +2835,7 @@ impl Work {
             longest[1],
             took[1] / 1e3 / took[2].max(1.0),
             panes[0], panes[1], panes[2],
+            std::mem::take(&mut self.speeds),
         );
     }
 

@@ -49,6 +49,12 @@ pub(super) const COUNTS_AT: u64 = LIST_AT + PROBES as u64 * 8;
 /// The words of the counts (`title_count`, `TITLE_SUMS`, `TITLE_STATE`, `TITLE_VIEW`).
 pub(super) const COUNTS: u64 = 32;
 pub(super) const BYTES: u64 = COUNTS_AT + COUNTS * 4;
+/// The street's four words behind them in the buffer that is read back, and where they lie in the tree's (`STREET_COUNTS` in `swrt_cache.hlsli`).
+const STREET_COUNTS: u64 = 4;
+pub(super) fn street_counts_at(tree_bytes: u64) -> u64 {
+    tree_bytes - crate::swrt::KEPT_BYTES - crate::swrtstreet::BYTES + 32768 * 128 + 256 * 256
+}
+const READ_BACK: usize = (COUNTS + STREET_COUNTS) as usize;
 /// The picture the program writes: tiles of ten texels, 128 in a row.
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = PROBES / 128 * 10;
@@ -357,6 +363,7 @@ static WITHOUT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new
 const GAP: u32 = 30;
 /// A frame of the probes from the main view: whether its rooms are the title's over our hits.
 pub(super) fn traced(titles: bool, simple: bool) {
+    crate::swrtstreet::spells::frame(titles, simple);
     WITHOUT.store(without(WITHOUT.load(Relaxed), titles, simple), Relaxed);
 }
 fn without(before: u32, titles: bool, simple: bool) -> u32 {
@@ -511,11 +518,11 @@ impl Drop for Counted {
         // SAFETY: our readback buffer of so many words, which nothing writes any more.
         let now = unsafe {
             let mut data = std::ptr::null_mut();
-            if self.0.Map(0, Some(&D3D12_RANGE { Begin: 0, End: COUNTS as usize * 4 }), Some(&mut data)).is_err() || data.is_null() {
+            if back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: READ_BACK * 4 }), Some(&mut data)).is_err() || data.is_null() {
                 return;
             }
-            let words = data.cast::<[u32; COUNTS as usize]>().read_unaligned();
-            self.0.Unmap(0, Some(&D3D12_RANGE::default()));
+            let words = data.cast::<[u32; READ_BACK]>().read_unaligned();
+            back.Unmap(0, Some(&D3D12_RANGE::default()));
             words
         };
         let (outside, probes) = (u64::from(now[20]), u64::from(now[21]));
@@ -524,11 +531,13 @@ impl Drop for Counted {
         let traced = TRACED.swap(u64::from(now[4]), Relaxed) != u64::from(now[4]);
         INDOORS.store(if traced && all_in_rooms(outside, probes) { crate::frame::current() + 4 * LOOKS } else { 0 }, Relaxed);
         crate::rthold::traced(now[4]);
+        let street = COUNTS as usize;
+        crate::swrtstreet::spells::seen([now[street], now[street + 1]], [2, 3].map(|k| f32::from_bits(now[street + k])));
         if !self.2 {
             return;
         }
         // (They only grow, and go round.)
-        static LAST: Mutex<Option<([u32; COUNTS as usize], u64)>> = Mutex::new(None);
+        static LAST: Mutex<Option<([u32; READ_BACK], u64)>> = Mutex::new(None);
         let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace((now, self.1));
         let Some((before, frame)) = last.filter(|l| l.1 < self.1) else { return };
         let of = self.1 - frame;
@@ -608,10 +617,15 @@ fn counts(list: &HostList, device: &ID3D12Device, list7: &ID3D12GraphicsCommandL
         }
         return;
     }
-    let Some(back) = readback(device, COUNTS * 4) else { return };
+    let Some(lent) = COUNTED.lend(|| readback(device, READ_BACK as u64 * 4)) else { return };
+    let Some(back) = &lent.0 else { return };
     wait(list7, SHADED, COPIED_FROM);
     // SAFETY: an open list; both buffers live, the range inside them.
-    unsafe { list.list().CopyBufferRegion(&back, 0, hits, COUNTS_AT, COUNTS * 4) };
+    unsafe { list.list().CopyBufferRegion(back, 0, hits, COUNTS_AT, COUNTS * 4) };
+    if crate::swrtstreet::on() && let Some((tree, bytes)) = crate::swrt::buffer() {
+        // SAFETY: as above; the tree's buffer has the street's part, which the switch lays out.
+        unsafe { list.list().CopyBufferRegion(back, COUNTS * 4, tree, street_counts_at(bytes & !31), STREET_COUNTS * 4) };
+    }
     wait(list7, COPIED_FROM, SHADED);
     list.hold(Box::new(Counted(lent, frame, said)));
 }

@@ -28,6 +28,13 @@ ByteAddressBuffer portals : register(t12); // reach: by its view
 static const uint OCC_UNSEEN = 0;
 static const uint OCC_EMPTY = 1;
 static const uint OCC_SOLID = 2;
+#ifdef BODY_PASS
+// Where a body with a shade of its own stands (`known` in `screenprobes_bodies.hlsl`; 3 and 4): as empty outside, in rooms as
+// never seen, so that none opens a wall.
+#define OCC_NOT_SEEN(w) ((w) == OCC_UNSEEN || (w) > OCC_SOLID)
+#else
+#define OCC_NOT_SEEN(w) ((w) == OCC_UNSEEN)
+#endif
 uint occ_origin_at() { return occ_cells * occ_cells * occ_cells * 4; }
 int3 occ_origin() { return int3(floor(eye() / occ_cell)) - int(occ_cells / 2); }
 int occ_at(int3 c, int3 origin) {
@@ -187,7 +194,7 @@ bool occ_open(float3 o, float3 n, float3 d, bool inside) {
             ws[m] = occ.Load(max(cells[m], 0));
         }
         // The first of the four that settles it (1: open, 2: blocked).
-        uint4 said = cells < 0 ? 1 : (ws == OCC_SOLID || (ws == OCC_UNSEEN && inside) ? 2 : 0);
+        uint4 said = cells < 0 ? 1 : (ws == OCC_SOLID || (OCC_NOT_SEEN(ws) && inside) ? 2 : 0);
         uint first = said.x != 0 ? said.x : (said.y != 0 ? said.y : (said.z != 0 ? said.z : said.w));
         if (first != 0) return first == 1;
     }

@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 
 /// The street's own table of pieces and its rays' light of a frame, in the tree's buffer before what is kept there (the shader's
 /// `STREET_AT`): 4.25 MB, for which the buffer is larger (`own_mb` in `crate::swrt`).
-const BYTES: u64 = 4_456_448;
+pub(crate) const BYTES: u64 = 4_456_448;
 /// The bytes of it: by the switch alone, for the buffer is laid out before anything else is settled.
 pub(crate) fn bytes() -> u64 {
     static ASKED: OnceLock<bool> = OnceLock::new();
@@ -37,6 +37,21 @@ pub(crate) fn on() -> bool {
         on
     })
 }
+
+/// `LARP_SWRT_STREET_DRIVE=1`: the bit in the passes' word (`street_drives` in `swrt_cache.hlsli`).
+pub(crate) fn drives() -> u32 {
+    static WORD: OnceLock<u32> = OnceLock::new();
+    *WORD.get_or_init(|| {
+        let drives = on() && larp_core::switch::on_or("LARP_SWRT_STREET_DRIVE", false);
+        if drives {
+            tracing::info!("software rays: by night the street keeps its light at any speed, in wider pieces the faster the camera is (LARP_SWRT_STREET_DRIVE=1)");
+        }
+        if drives { DRIVES } else { 0 }
+    })
+}
+pub(crate) const DRIVES: u32 = 1 << 31;
+
+pub(crate) mod spells;
 
 #[cfg(test)]
 mod tests {

@@ -202,8 +202,8 @@ fn stamp_of(parts: &[Vec<u8>]) -> [u8; 32] {
 /// The switches that change the translations of single programs, which the shader cache keys by program (`KEYED_BY_PROGRAM` of
 /// `larp_shader`), so that the host's translation settings do not have them.
 const BY_PROGRAM: &[&str] = &[
-    "LARP_ALIKE_READS", "LARP_BOX_DWORDS", "LARP_CAR_EXITS", "LARP_KILL_SPLITS", "LARP_LIGHT_WALK", "LARP_LIGHT_WALKS", "LARP_LOOP_EXITS",
-    "LARP_QUAD_GONE",
+    "LARP_ALIKE_READS", "LARP_BOX_DWORDS", "LARP_CAR_EXITS", "LARP_FAR_TREES_MEET", "LARP_KILL_SPLITS", "LARP_LIGHT_WALK", "LARP_LIGHT_WALKS", "LARP_LOOP_EXITS",
+    "LARP_CLASS_SHORT", "LARP_LANE_SHORT", "LARP_FIELD_SHORT", "LARP_MAX_SHORT", "LARP_HALF_ADDER", "LARP_HALF_LANES", "LARP_QUAD_GONE", "LARP_WATER_SUMS_MEET",
 ];
 
 /// Those of them that are set, with their values.

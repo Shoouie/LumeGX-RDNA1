@@ -104,7 +104,7 @@ fn rays() {
     const PICTURES: &str = "-DLAMP_PICTURES=1";
     // For the tests on Windows' software device, whose waves are of 4.
     const SMALL_WAVES: &str = "-DWaveSize(n)=WaveSize(4)";
-    let plain = ["swrt_room", "swrt_view", "swrt_even", "swrt_rays", "cache_pick", "cache_list", "cache_add", "cache_settle", "cache_sky", "cache_read", "figure_home", "figure_pick", "figure_args", "figure_add", "figure_settle", "figure_join", "figure_read", "catch_first", "catch_sun", "catch_rays", "catch_air", "title_walk", "fill_walk", "fill_vote", "fill_ask", "fill_sum", "world_clear", "world_walk", "world_settle", "world_end", "sun_begin", "sun_pick", "sun_walk", "sun_write", "cloth_pick", "cloth_groups", "cloth_walk", "cloth_take", "cloth_mix"];
+    let plain = ["swrt_room", "swrt_view", "swrt_even", "swrt_rays", "cache_pick", "cache_list", "cache_add", "cache_settle", "cache_sky", "cache_read", "figure_home", "figure_pick", "figure_args", "figure_add", "figure_settle", "figure_join", "figure_read", "catch_first", "catch_sun", "catch_rays", "catch_air", "title_walk", "fill_walk", "fill_vote", "fill_ask", "fill_sum", "world_clear", "world_walk", "world_settle", "world_end", "world_smoke", "world_mirror", "sun_begin", "sun_pick", "sun_walk", "sun_write", "cloth_pick", "cloth_groups", "cloth_walk", "cloth_take", "cloth_mix"];
     // The surfaces' picks where what moves reads places in the air (`LARP_SWRT_FIGURE=places`).
     const PLACES: &str = "-DFIGURE_PLACES=1";
     // Those that lean on the rooms' mean light, without it (`LARP_SWRT_LIGHT=title`).

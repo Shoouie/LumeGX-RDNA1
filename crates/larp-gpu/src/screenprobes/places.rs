@@ -186,6 +186,10 @@ pub(super) mod tests {
         // CS_IrradianceCache_GatherVBuffer and the world probes', both of each.
         assert_eq!(of(&bounce::PLACES), [(1, 0, Read), (0, 20, Read), (1, 17, Constants), (1, 10, Written), (1, 8, Written), (1, 9, Written), (1, 15, Written)]);
         assert_eq!(of(&world::PLACES), [(1, 0, Read), (0, 20, Read), (1, 17, Constants), (1, 10, Written), (0, 91, Written), (1, 9, Written), (1, 15, Written)]);
+        // CS_ShadeAlpha: the constants, the world probes' table, the camera's rows.
+        // CS_RayMiss: the rays' words, their depths, the camera's rows, the exposure's record.
+        assert_eq!(of(&mirror::PLACES), [(1, 11, Read), (1, 12, Read), (1, 8, Constants), (0, 22, Constants)]);
+        assert_eq!(of(&smoke::PLACES), [(0, 20, Read), (0, 37, Read), (1, 7, Constants)]);
         // Their lists are pairs: what is asked for, and its tile.
         assert_eq!([sun::IN_USE[0].3, sun::ASKED_ONLY[0].3, bounce::PLACES[0].3, world::PLACES[0].3], [8, 4, 8, 8]);
     }

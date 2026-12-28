@@ -221,6 +221,13 @@ fn folder() -> Result<PathBuf, String> {
 
 /// The fog laid over the picture (`shaders/replace/577248728544d74b.compute.hlsl`).
 const FOG_APPLY: &str = "577248728544d74b";
+/// Lights of our own that are used only where their switch is `1`: the switch, the programs, what they light.
+const ON_REQUEST: [(&str, &[&str], &str); 4] = [
+    ("LARP_NIGHT_GROUND", &["7e39ed4b99383eeb"], "ground with glints while no sun shines"),
+    ("LARP_SEE_THROUGH", &["1702071f810bed34", "a9a0b814cd938ec0"], "surfaces that light comes through"),
+    ("LARP_SKIN_LIGHT", &["e3bcc5316b65b7b0", "01999631eaafe981"], "skin"),
+    ("LARP_HAIR_LIGHT", &["a944b2f732760372", "e5a6ec7657990b89"], "hair"),
+];
 
 /// Replacements that LumeGX had once and ships no more: a newer version unpacked over an old one
 /// leaves their files in the folder. The tiled sun shadows' (1.0.0) is slower than the
@@ -232,10 +239,9 @@ fn gone(path: &Path) -> bool {
     path.file_name().and_then(|n| n.to_str()).is_some_and(|n| GONE.iter().any(|g| n.starts_with(g)))
 }
 
-/// Whether the replacement at `path` is left where it is for the title's own program: the fog's
-/// with `fog` false (`LARP_FOG_APPLY=0`).
-fn left_out(path: &Path, fog: bool) -> bool {
-    !fog && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(FOG_APPLY))
+/// Whether the file at `path` is of the replacement for `program`, which a switch leaves where it is for the title's own.
+fn left_out(path: &Path, program: &str) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(program))
 }
 
 /// A digest of all that the usable files put in place of a translation.
@@ -269,7 +275,14 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     });
     if !crate::perf_flags::speed_on("LARP_FOG_APPLY") {
         tracing::info!("shader replacements: the fog is laid over the picture by the title's own program (LARP_FOG_APPLY=0)");
-        paths.retain(|p| !left_out(p, false));
+        paths.retain(|p| !left_out(p, FOG_APPLY));
+    }
+    for (switch, programs, what) in ON_REQUEST {
+        if std::env::var(switch).is_ok_and(|v| v.trim() == "1") {
+            tracing::info!("shader replacements: {what}: our own light ({switch}=1)");
+        } else {
+            paths.retain(|p| !programs.iter().any(|program| left_out(p, program)));
+        }
     }
     let (declarations, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));

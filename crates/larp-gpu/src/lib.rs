@@ -122,6 +122,7 @@ mod swrtsun;
 mod swrttitle;
 mod swrtfill;
 mod swrtworld;
+pub mod bodies;
 pub mod rtbooks;
 pub mod rthold;
 mod spared;

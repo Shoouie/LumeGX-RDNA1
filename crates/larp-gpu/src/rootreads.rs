@@ -368,3 +368,60 @@ fn a_read_behind_a_choice_is_found() {
     assert!(constant("b.Load(HEAD_AT + 4 * 7)") && !constant("b.Load(HEAD_AT + i)"));
     assert_eq!(raw_buffers("RWByteAddressBuffer own : register(u2);\nByteAddressBuffer b = heap(3);"), ["own"]);
 }
+
+/// The programs of a shader that take a place in the title's buffers by a number (`title_entries`, by itself or through a function that
+/// goes by it) and whose Rust file binds them without saying how many places there are: `rust` is each file's name and text.
+fn without_an_end(shader: &str, rust: &[(String, String)]) -> Vec<String> {
+    let text = bare(shader);
+    let mut by = vec!["title_entries".to_owned()];
+    for (name, body) in functions(&text) {
+        if words(&body).any(|(_, w)| by.iter().any(|b| b == w)) {
+            by.push(name);
+        }
+    }
+    let entries = text.match_indices("[numthreads").filter_map(|(at, _)| {
+        let from = at + text[at..].find("void ")? + 5;
+        let name = &text[from..from + text[from..].find('(')?];
+        by.iter().any(|b| b == name).then(|| name.to_owned())
+    });
+    let mut bad = Vec::new();
+    for entry in entries {
+        let of: Vec<_> = rust.iter().filter(|f| f.1.contains(&format!("/{entry}.dxil"))).collect();
+        let count = |t: &str, w: &str| t.matches(w).count();
+        if of.is_empty() || of.iter().any(|f| count(&f.1, "places::entries(") == 0 || count(&f.1, "SetComputeRootSignature(") > count(&f.1, "places::C_ENTRIES")) {
+            bad.push(entry);
+        }
+    }
+    bad
+}
+/// Every pass that asks one of the title's tables says how long it is (`places::C_ENTRIES`): a root view has no end, and a constant that
+/// was not set is any number.
+#[test]
+fn whoever_asks_the_titles_tables_says_how_long_they_are() {
+    fn all(of: &Path, into: &mut Vec<(String, String)>) {
+        for path in std::fs::read_dir(of).expect("a folder").flatten().map(|e| e.path()) {
+            let name = path.to_string_lossy().into_owned();
+            if path.is_dir() {
+                all(&path, into);
+            } else if name.ends_with(".rs") && !name.ends_with("rootreads.rs") {
+                let text = std::fs::read_to_string(&path).expect("a source");
+                into.push((name, text.split("#[cfg(test)]\n").next().unwrap_or("").split("#[cfg(test)]\r\n").next().unwrap_or("").to_owned()));
+            }
+        }
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut rust = Vec::new();
+    all(&src, &mut rust);
+    for shader in ["swrt_world.hlsli", "swrt_fill.hlsli"] {
+        let text = std::fs::read_to_string(src.join(shader)).expect("a shader");
+        assert_eq!(without_an_end(&text, &rust), [""; 0], "{shader}: no places::entries for it at C_ENTRIES");
+        assert!(without_an_end(&text, &[]).len() >= 3, "{shader}: its programs are found");
+        if shader == "swrt_world.hlsli" {
+            let bad = without_an_end(&text, &[]);
+            assert!(["world_end", "world_smoke"].iter().all(|n| bad.iter().any(|b| b == n)), "{bad:?}");
+            // As the smoke's pass was before.
+            let of = |t: &str| without_an_end(&text, &[("smoke.rs".into(), format!("/world_smoke.dxil {t}"))]).iter().any(|b| b == "world_smoke");
+            assert_eq!([of("t.bind(l, heap, &views, (frame, 0, anew));"), of("places::entries( l.SetComputeRootSignature(&own);"), of("t.bind(l, places::entries(..));")], [true, true, false]);
+        }
+    }
+}

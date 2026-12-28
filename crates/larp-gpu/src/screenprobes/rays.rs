@@ -1505,6 +1505,233 @@ mod tests {
         assert!((car[11] - 2.0).abs() < 0.02 && car.windows(2).all(|w| (w[1] - w[0]).abs() < 0.9), "in a car the trace's light, without a jump: {car:?}");
     }
 
+    /// A drive by night over a wide plain with a lamp's pool of light every 25 m, at the picture of play (1920 x 1088, 8,160 probes): how much of the
+    /// near ground has the rays' light, how far the light shown is from what a standing camera shows there, how rough it is from probe to probe
+    /// and from frame to frame. `LARP_BENCH_DRIVES` names the speeds in km/h, with commas; without it one short drive at 80.
+    /// `LARP_BENCH_FRAMES` and `LARP_BENCH_HZ`: how many and how fast. The second half is judged.
+    #[test]
+    fn the_street_keeps_its_light_in_a_car() {
+        let _one = crate::softdevice::one();
+        static STREET: [&[u8]; 6] = [
+            include_bytes!(concat!(env!("OUT_DIR"), "/cache_pick_street.dxil")),
+            include_bytes!(concat!(env!("OUT_DIR"), "/cache_list_street.dxil")),
+            include_bytes!(concat!(env!("OUT_DIR"), "/title_take_street_small.dxil")),
+            include_bytes!(concat!(env!("OUT_DIR"), "/cache_add_street.dxil")),
+            include_bytes!(concat!(env!("OUT_DIR"), "/cache_settle_street.dxil")),
+            include_bytes!(concat!(env!("OUT_DIR"), "/cache_read_street.dxil")),
+        ];
+        if STREET[0].is_empty() {
+            eprintln!("built without a dxc; skipped");
+            return;
+        }
+        let card = super::super::worldcache::tests::Card::software();
+        let made = STREET.map(|code| crate::pipeline::ours_compute(&card.device, &card.pass.root, &card.pass.root_bytes, code).expect("the program"));
+        let bytes = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        let e5 = |v: f32| -> u32 {
+            let e = v.max(1e-5).log2().floor() as i32 + 1;
+            let m = ((v / 2f32.powi(e - 9)) as u32).min(511);
+            m * (1 | 1 << 9 | 1 << 18) | ((e + 15) as u32) << 27
+        };
+        let of = |w: u32| (w & 511) as f32 * 2f32.powi((w >> 27) as i32 - 24);
+        const W: u32 = 1920;
+        const H: u32 = 1088;
+        let (cpu, table) = card.pass.table(&card.device);
+        let stencil = card.texture(W, H, DXGI_FORMAT_R32G32_UINT, 8, &vec![0u8; (W * H * 8) as usize], false);
+        let light = title::light(&card.device).expect("a texture");
+        // SAFETY: slots of the pass's heap; live textures.
+        unsafe {
+            card.device.CreateShaderResourceView(&stencil, Some(&srv(DXGI_FORMAT_R32G32_UINT, 0)), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + card.pass.step as usize });
+            card.device.CreateShaderResourceView(&light, Some(&srv(DXGI_FORMAT_R11G11B10_FLOAT, 0)), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + (11 * card.pass.step) as usize });
+        }
+        // The light other surfaces send to the ground at `x`: from 1 between two lamps to 4 below one.
+        let truth = |x: f32| 1.0 + 3.0 * (-((x.rem_euclid(25.0) - 12.5) / 5.0).powi(2)).exp();
+        const TRACE: f32 = 0.5;
+        // Looking along x from 2.4 m up, 60 degrees wide: the probes that see the ground, four a tile of 32 pixels.
+        let (wide, high) = (0.8f32, 0.8 * H as f32 / W as f32);
+        let mut probes = Vec::new();
+        for ty in 0..H / 32 {
+            for tx in 0..W / 32 {
+                for k in 0..4 {
+                    probes.push([tx * 32 + 8 + (k & 1) * 16, ty * 32 + 8 + (k >> 1) * 16]);
+                }
+            }
+        }
+        let place = |[px, py]: [u32; 2]| -> Option<[f32; 3]> {
+            let (u, v) = (2.0 * (px as f32 + 0.5) / W as f32 - 1.0, 1.0 - 2.0 * (py as f32 + 0.5) / H as f32);
+            let z = -2.4 / (v * high);
+            (v < 0.0 && z < 60.0).then_some([z, -u * wide * z, z])
+        };
+        let count = probes.len();
+        let mut camera = vec![0u32; 72];
+        let at = |b: &mut [u32], byte: usize, v: &[f32]| v.iter().enumerate().for_each(|(k, v)| b[byte / 4 + k] = v.to_bits());
+        at(&mut camera, 8, &[0.1, 0.0]);
+        // (Rows of the way from the picture to the world: x is ahead, y to the left, z up.)
+        at(&mut camera, 16, &[0.0, 0.0, 1.0, -wide, 0.0, 0.0, 0.0, high, 0.0]);
+        at(&mut camera, 68, &[W as f32, H as f32]);
+        let records: Vec<u32> = probes.iter().flat_map(|&p| [p[0] | p[1] << 13, place(p).map_or(-1.0f32, |g| g[2]).to_bits(), 128 | 128 << 8 | 255 << 16]).collect();
+        let lists = (SKY_BYTES - 16 - traced::LISTED * 4) as usize / 4;
+        let street = lists * 4 + 16 + count * 4;
+        struct Seen {
+            lit: f64,
+            off: f64,
+            worst: f64,
+            rough: f64,
+            step: f64,
+            step_most: f64,
+        }
+        // `speeds` a frame in metres a second, `hz` frames a second. The second half is judged.
+        let drive = |speeds: &[f32], hz: f32, fill: u32| -> Seen {
+            let mut sky = vec![0u32; SKY_BYTES as usize / 4];
+            at(&mut sky, 2048 + 52, &[1000.0]);
+            at(&mut sky, 2048 + 80, &[1.0]);
+            sky[(128 + 56) / 4] = 1;
+            let sky = card.buffer(&bytes(&sky));
+            let globals = card.buffer(&vec![0u8; 1024]);
+            let (hits, words) = (card.buffer(&vec![0u8; title::BYTES as usize]), card.buffer(&vec![0u8; count * 512]));
+            // In play `title::light_rays` leaves the title's own means bound, four bytes a probe, for all of [`keep`]. Here what lies behind them is
+            // ours too, and says whether a pass writes there: a root view has no end.
+            const GUARD: u8 = 0xa5;
+            let means = card.buffer(&vec![GUARD; title::BYTES as usize + 65536]);
+            let buffers = [
+                (P_CAMERA, card.buffer(&bytes(&camera))),
+                (P_K_NOW, card.buffer(&bytes(&[1f32.to_bits(); 4]))),
+                (P_RECORDS, card.buffer(&bytes(&records))),
+                (P_GLOBALS, globals.clone()),
+                (P_SKY, sky.clone()),
+                (worldcache::P_TARGET, card.buffer(&vec![0u8; 12 << 20])),
+                (P_MEANS, hits.clone()),
+                (P_WORDS, words.clone()),
+            ];
+            let trace = card.buffer(&bytes(&(0..count * 64).flat_map(|_| [e5(TRACE), 3f32.to_bits()]).collect::<Vec<u32>>()));
+            let (mut x, mut last): (f32, Vec<(f32, f32)>) = (100.0, Vec::new());
+            let (mut n, mut sums, mut worst, mut steps, mut rough, mut most) = (0f64, [0f64; 2], Vec::new(), Vec::new(), Vec::new(), 0f64);
+            for (frame, speed) in speeds.iter().enumerate() {
+                let before = x;
+                x += speed / hz;
+                let (now, then) = (card.buffer(&bytes(&[x, 50.0, 2.4].map(f32::to_bits))), card.buffer(&bytes(&[before, 50.0, 2.4].map(f32::to_bits))));
+                // SAFETY: an open list; live buffers.
+                unsafe {
+                    card.list.CopyBufferRegion(&globals, 944, &now, 0, 12);
+                    card.list.CopyBufferRegion(&sky, 128 + 36, &then, 0, 12);
+                    card.list.CopyBufferRegion(&words, 0, &trace, 0, count as u64 * 512);
+                }
+                card.run();
+                let pass = |k: usize, groups: [u32; 2]| {
+                    // SAFETY: an open list; live buffers.
+                    unsafe {
+                        let views: Vec<(u32, u64)> = buffers.iter().map(|b| (b.0, if b.0 == P_MEANS && k != 2 { &means } else { &b.1 }.GetGPUVirtualAddress())).collect();
+                        bind(&card.list, &card.pass, table, &views);
+                        let mut c = [0u32; CONSTANTS as usize];
+                        (c[0], c[C_LAMPS as usize], c[2], c[3], c[4], c[7], c[12], c[16], c[18]) = (frame as u32, 640, W, H, count as u32, 1, 8, 32, 1);
+                        c[C_BYTES as usize] = 12 << 20;
+                        (c[24], c[27]) = (HY_EYE, (30.0 / hz).to_bits());
+                        card.list.SetComputeRoot32BitConstants(P_CONSTANTS, CONSTANTS, c.as_ptr().cast(), 0);
+                        card.list.SetComputeRoot32BitConstant(P_G4, fill, G4_FILL);
+                        card.list.SetPipelineState(&made[k]);
+                        card.list.Dispatch(groups[0], groups[1], 1);
+                    }
+                    card.run();
+                };
+                let (gx, gy) = probe_groups(count as u64);
+                pass(0, [count.div_ceil(64) as u32, 1]);
+                pass(1, [count.div_ceil(64) as u32, 1]);
+                // What the rays bring: the light at the probe's place, in few bright rays and many dark ones.
+                let word = |b: &[u8], k: usize| u32::from_le_bytes([b[k * 4], b[k * 4 + 1], b[k * 4 + 2], b[k * 4 + 3]]);
+                let picked = (word(&card.read(&sky, lists as u64 * 4, 4), 0) as usize).min(2048);
+                if picked != 0 {
+                    let list = card.read(&sky, street as u64, picked as u64 * 4);
+                    let mut h = vec![0u32; picked * 64 * 12];
+                    for i in 0..picked {
+                        let g = place(probes[word(&list, i) as usize]).expect("one on the ground");
+                        for r in 0..64 {
+                            let chance = ((i * 64 + r + frame * 7919) as u32).wrapping_mul(2_654_435_761) >> 16;
+                            let l = truth(x + g[0]) * if chance < 16_384 { 3.4 } else { 0.2 };
+                            h[(i * 64 + r) * 12..][..3].fill(l.to_bits());
+                            (h[(i * 64 + r) * 12 + 9], h[(i * 64 + r) * 12 + 10]) = (7, 3.464f32.to_bits());
+                        }
+                    }
+                    let h = card.buffer(&bytes(&h));
+                    // SAFETY: an open list; live buffers.
+                    unsafe { card.list.CopyBufferRegion(&hits, 0, &h, 0, picked as u64 * 64 * 48) };
+                    card.run();
+                    pass(2, [picked as u32, 1]);
+                    pass(3, [picked as u32, 1]);
+                }
+                pass(4, [2 * PIECES, 1]);
+                pass(5, [gx, gy]);
+                if frame < (speeds.len() / 2).max(20) {
+                    continue;
+                }
+                let out = card.read(&words, 0, count as u64 * 512);
+                let shown: Vec<Option<(f32, f32, f32)>> = probes
+                    .iter()
+                    .enumerate()
+                    .map(|(p, &at)| {
+                        let g = place(at)?;
+                        // (Within 12 m of the camera, where a standing one shows all of it.)
+                        (g[0].hypot(g[1]).hypot(2.4) < 12.0).then(|| (x + g[0], g[1], (0..64).map(|r| of(word(&out, (p * 64 + r) * 2))).sum::<f32>() / 64.0))
+                    })
+                    .collect();
+                let mut now_seen = Vec::new();
+                for (p, s) in shown.iter().enumerate() {
+                    let Some((gx, _, l)) = *s else { continue };
+                    let t = truth(gx);
+                    n += 1.0;
+                    sums[0] += f64::from(((l - TRACE) / (t - TRACE)).clamp(0.0, 1.0));
+                    let off = f64::from((l / t).log2().abs());
+                    sums[1] += off;
+                    worst.push(off);
+                    // (The next probe to the right in its tile: the ground there is as far along the road, and has the same light.)
+                    if p % 4 % 2 == 0 && let Some((_, _, other)) = shown[p + 1] {
+                        rough.push(f64::from((l / other).log2().abs()));
+                    }
+                    now_seen.push((p as f32, (l / t).log2()));
+                }
+                if last.len() == now_seen.len() {
+                    for (a, b) in last.iter().zip(&now_seen) {
+                        steps.push(f64::from((a.1 - b.1).abs()));
+                    }
+                    let mean = |v: &[(f32, f32)]| v.iter().map(|a| f64::from(a.1)).sum::<f64>() / v.len() as f64;
+                    most = most.max((mean(&last) - mean(&now_seen)).abs());
+                }
+                last = now_seen;
+            }
+            let behind = card.read(&means, count as u64 * 4, title::BYTES + 65536 - count as u64 * 4);
+            assert_eq!(behind.iter().position(|&b| b != GUARD), None, "a pass wrote behind the title's means");
+            // The counts for the log, where `title::counts` takes them from: they grow with what is near and lit.
+            let told: Vec<u32> = card.read(&buffers[5].1, title::street_counts_at(12 << 20), 16).chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+            let (near, share) = (told[0] / speeds.len() as u32, f64::from(told[1]) / f64::from(told[0].max(1)));
+            assert!(near > 500 && told[1] <= told[0] && (share > 0.5) == (sums[0] / n > 0.5), "{told:?}, shown {}", sums[0] / n);
+            assert!((f32::from_bits(told[2]) - speeds[speeds.len() - 1]).abs() < 3.0 && f32::from_bits(told[3]) == 1.0, "the speed and the night: {told:?}");
+            let p95 = |v: &mut Vec<f64>| {
+                v.sort_by(f64::total_cmp);
+                v.get(v.len() * 95 / 100).copied().unwrap_or(0.0)
+            };
+            Seen { lit: sums[0] / n, off: sums[1] / n, worst: p95(&mut worst), rough: p95(&mut rough), step: p95(&mut steps), step_most: most }
+        };
+        let asked = std::env::var("LARP_BENCH_DRIVES").ok();
+        let kmh: Vec<f32> = asked.as_deref().unwrap_or("80").split(',').filter_map(|v| v.trim().parse().ok()).collect();
+        let long = std::env::var("LARP_BENCH_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(if asked.is_some() { 160 } else { 45 });
+        let (hz, drives) = (std::env::var("LARP_BENCH_HZ").ok().and_then(|v| v.parse().ok()).unwrap_or(30.0f32), crate::swrtstreet::DRIVES);
+        println!("km/h: share of the rays' light shown; off from standing still, mean and 95 of 100 (stops); from probe to probe; from frame to frame; the whole picture's largest step");
+        for v in kmh {
+            // (0: traffic between 25 and 55, up and down in eight seconds.)
+            let speeds: Vec<f32> = (0..long)
+                .map(|f| if v == 0.0 { (40.0 + 15.0 * (f as f32 / hz / 8.0 * std::f32::consts::TAU * 2.0).sin()) / 3.6 } else { v / 3.6 })
+                .collect();
+            let mut got = Vec::new();
+            for (name, fill) in [("as today", 0), ("drives", drives)] {
+                let s = drive(&speeds, hz, fill);
+                println!("{v:>4} {name:>9}: {:.2}; {:.2} {:.2}; {:.2}; {:.2}; {:.3}", s.lit, s.off, s.worst, s.rough, s.step, s.step_most);
+                got.push(s);
+            }
+            if asked.is_none() {
+                assert!(got[0].lit < 0.05, "today none of it at this speed");
+                assert!(got[1].lit > 0.85 && got[1].off < 0.4, "with the switch most of it: {} {}", got[1].lit, got[1].off);
+            }
+        }
+    }
+
     /// The street beside a room, its table full: the room's pieces all have their places and their rays come first; the street has what is
     /// left of them, and places once those that hold them have not been lit for two seconds.
     #[test]

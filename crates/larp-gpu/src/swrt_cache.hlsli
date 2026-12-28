@@ -289,7 +289,26 @@ static const uint STREET_LIFE = 7;
 // In a car, from so many metres a second on, the light goes back to the trace's, and from the second on no ray is spent: pieces come
 // into view faster than they can be lit.
 static const float STREET_SLOW = 8, STREET_FAST = 14;
+// How much of it the speed takes, 0 to 1.
+#define STREET_LOSS (FIGURE_AT + 60)
 static const float STREET_FADES = 12, STREET_ENDS = 16;
+// `LARP_SWRT_STREET_DRIVE=1`: the street keeps this light at any speed. What a car comes to is lit in time because
+// - its pieces are wider the faster the camera is: up to a metre and two, for a quarter and a half on foot (STREET_LOSS then holds the steps, 0 to 2);
+// - each probe lights the piece twice as wide about its own too, which stands in while the finer one is not known;
+// - a piece is known by how many probes lit it, not by how many frames: one look at a wide one is many;
+// - rays go to what lies a little past the end, before it counts.
+// (Eight pieces about a place are read: from 28 m a second on light can come from up to some 3 m away along each axis, from a face outdoors that looks
+// the same way; a wall's two sides share none, two fences beside each other can.)
+// So how much of the light shows hangs on how well its piece is known, and not on the speed.
+#define street_drives ((fill & (1u << 31)) != 0)
+static const float STREET_NARROWS = 1;      // steps a second back to finer pieces: the wider ones stand until those are lit
+static const float STREET_AHEAD = 0.15, STREET_AHEAD_MOST = 4;     // seconds of the way, and metres
+// For the log (`swrtstreet/spells.rs`), behind the light of the street's rays: probes within STREET_FADES metres and those that show the rays'
+// light more than half, which only grow; the camera's speed and the night's share, of now. (In the tree's buffer: `means` is the title's own here.)
+#define STREET_COUNTS (STREET_LIGHT + STREET_PROBES * 256)
+float street_steps(float speed) { return smoothstep(4, 12, speed) + smoothstep(14, 28, speed); }
+float street_loss_now() { return street_drives ? 0 : asfloat(tree.Load(STREET_LOSS)); }
+float street_ends() { return street_drives ? STREET_ENDS + min(asfloat(tree.Load(STREET_SPEED)) * STREET_AHEAD, STREET_AHEAD_MOST) : STREET_ENDS; }
 // Pieces are twice as wide past this many metres; between the two both sizes are lit and read.
 static const float STREET_WIDER = 7, STREET_WIDE = 9;
 // How often a piece must have been lit before it counts, and until it counts whole.
@@ -300,12 +319,22 @@ bool street_room() { return probes + 2048 <= LISTED; }
 #define LIST_RANK(nth) min(nth, 2047u)
 float street_away(uint3 w) { return length(position(basis(), int2(w.x & 0x1fff, (w.x >> 13) & 0x1fff), asfloat(w.y), render_size())); }
 uint street_kind(uint3 w) {
-    if (has_stencil == 0 || !(asfloat(w.y) >= 0) || !street_room() || !(kept_night() > 0) || asfloat(tree.Load(STREET_SPEED)) >= STREET_FAST || street_away(w) >= STREET_ENDS) return 0;
+    if (has_stencil == 0 || !(asfloat(w.y) >= 0) || !street_room() || !(kept_night() > 0) || street_loss_now() >= 1 || street_away(w) >= street_ends()) return 0;
     int2 pixel = int2(w.x & 0x1fff, (w.x >> 13) & 0x1fff);
     return room_at(pixel) || moves_of(stencil[clamp(pixel, 0, int2(render_size()) - 1)].g) ? 0 : KIND_OUTDOORS;
 }
 // (The numbers of rooms' pieces leave 1 to 6 over eight: 7 is the street's.)
 float street_wide(uint level) { return CACHE_CELL * (1u << level); }
+// The two sizes in use at a distance, and how much of the second one is read there.
+void street_sizes(float away, out uint2 levels, out float second) {
+    second = smoothstep(STREET_WIDER, STREET_WIDE, away);
+    levels = uint2(0, 1);
+    if (!street_drives) return;
+    float at = min(second + max(asfloat(tree.Load(STREET_LOSS)), 0), 3);
+    levels.x = min(uint(at), 2u);
+    levels.y = levels.x + 1;
+    second = at - levels.x;
+}
 uint street_key(int3 c, uint side, uint level) {
     return ((uint(c.x) & 1023) | (uint(c.y) & 1023) << 10 | (uint(c.z) & 127) << 20 | side << 27 | level << 30) + 1;
 }
@@ -410,18 +439,22 @@ void cache_pick(uint3 id : SV_DispatchThreadID)
         // The street's turns and picks are its own; more than there is room for take turns too, whoever comes first.
         tree.InterlockedAdd(STREET_SEEN, 1, nth);
         float3 n = unpack_normal(w.z), at = cache_place(w, n);
-        float away = street_away(w);
-        uint side = cache_side(n), level = away < STREET_WIDER ? 0 : 1;
+        float away = street_away(w), part;
+        uint2 sizes;
+        street_sizes(away, sizes, part);
+        uint side = cache_side(n), level = street_drives ? sizes.x : away < STREET_WIDER ? 0 : 1;
         int3 c = int3(floor(at / street_wide(level)));
         uint s = street_find(street_key(c, side, level)), state = 0;
         if (s != CACHE_NONE) state = tree.Load(cache_slot(s) + 28);
         // (Of the two sizes both must be lit where both are read.)
-        if (level == 1 && away < STREET_WIDE && cache_lit(state, kept_clock())) {
-            s = street_find(street_key(int3(floor(at / street_wide(0))), side, 0));
-            state = 0;
-            if (s != CACHE_NONE) state = tree.Load(cache_slot(s) + 28);
+        if ((street_drives || (level == 1 && away < STREET_WIDE)) && cache_lit(state, kept_clock())) {
+            uint other = street_drives ? sizes.y : 0;
+            s = street_find(street_key(int3(floor(at / street_wide(other))), side, other));
+            uint too = 0;
+            if (s != CACHE_NONE) too = tree.Load(cache_slot(s) + 28);
+            state = !street_drives || !cache_lit(too, kept_clock()) || (too & 0xff) < (state & 0xff) ? too : state;
         }
-        if (cache_lit(state, kept_clock()) && (uint(c.x + 2 * c.y + 3 * c.z) + side + value) % max(tree.Load(STREET_TURN), 1u) != 0) return;
+        if (cache_lit(state, kept_clock()) && (!street_drives || (state & 0xff) >= uint(STREET_WHOLE)) && (uint(c.x + 2 * c.y + 3 * c.z) + side + value) % max(tree.Load(STREET_TURN), 1u) != 0) return;
         tree.InterlockedAdd(STREET_DUE, 1, nth);
         if (!has_turn(nth, tree.Load(STREET_LAST), STREET_PROBES)) return;
         tree.InterlockedAdd(STREET_PICKED, 1, nth);
@@ -604,15 +637,17 @@ void cache_add(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         street_into = CACHE_NONE;
         if (none) {
         } else if (street) {
-            float away = street_away(w);
+            float away = street_away(w), part;
             float3 at = cache_place(w, n);
-            uint side = cache_side(n), level = away < STREET_WIDER ? 0 : 1;
+            uint2 sizes;
+            street_sizes(away, sizes, part);
+            uint side = cache_side(n), level = street_drives ? sizes.x : away < STREET_WIDER ? 0 : 1, other = street_drives ? sizes.y : 0;
             cache_into = street_take(street_key(int3(floor(at / street_wide(level))), side, level), kept_clock());
             if (cache_into == CACHE_NONE) { uint lost; tree.InterlockedAdd(CACHE_LOST + 4, 1, lost); }
-            if (level == 1 && away < STREET_WIDE) street_into = street_take(street_key(int3(floor(at / street_wide(0))), side, 0), kept_clock());
+            if (street_drives || (level == 1 && away < STREET_WIDE)) street_into = street_take(street_key(int3(floor(at / street_wide(other))), side, other), kept_clock());
             [unroll] for (uint two = 0; two < 2; two++) {
                 uint into = two == 0 ? cache_into : street_into;
-                uint3 q = uint3(frac(at / street_wide(two == 0 ? level : 0)) * 255.99);
+                uint3 q = uint3(frac(at / street_wide(two == 0 ? level : other)) * 255.99);
                 if (into != CACHE_NONE) tree.Store(cache_slot(into) + 44, q.x | q.y << 8 | q.z << 16);
             }
         } else
@@ -749,7 +784,16 @@ void cache_settle(uint3 id : SV_DispatchThreadID)
             } else if (often == 0 && cache_stands(state, clock)) often = min(state & 0xff, 1u);
         }
 #endif
-        float share = max(quick ? 0.5 : fill_share, 1.0 / (often + 1));
+        uint looks = 1;
+#ifdef STREET_RAYS
+        // (The probes that lit it, not the frame.)
+        bool by_looks = street_drives && id.x >= CACHE_SLOTS;
+        if (by_looks) looks = min(lit, 32u);
+#endif
+        float share = max(quick ? 0.5 : fill_share, float(looks) / (often + looks));
+#ifdef AFTER_CUT
+        bool whole_now = false;
+#endif
 #ifdef STREET_RAYS
         float unit = (id.x >= CACHE_SLOTS ? STREET_UNIT : cache_unit()) / (CACHE_UNIT * lit * max(asfloat(k_now.Load(4)), 1e-20));
 #else
@@ -799,7 +843,14 @@ void cache_settle(uint3 id : SV_DispatchThreadID)
         }
         tree.Store(at + 72, 0);
         // (The count goes on past its end, for the sky's turns.)
-        tree.Store(slot + 28, clock.x << 12 | (often == 0 ? 0 : state & 0xf00) | (often == 255 ? 248 : often + 1));
+        uint now_often = often == 255 ? 248 : often + 1;
+#ifdef AFTER_CUT
+        if (whole_now) now_often = 1;
+#endif
+#ifdef STREET_RAYS
+        if (by_looks) now_often = min(often + looks, 255u);
+#endif
+        tree.Store(slot + 28, clock.x << 12 | (often == 0 ? 0 : state & 0xf00) | now_often);
     }
 #ifdef STREET_RAYS
     if (id.x == 0) {
@@ -810,7 +861,10 @@ void cache_settle(uint3 id : SV_DispatchThreadID)
         // The camera's speed, over some frames; a cut counts for little.
         float now = (hygiene & HY_EYE) != 0 && sky.Load(VIEW_AT + 56) == 1 ? min(length(eye() - asfloat(sky.Load3(VIEW_AT + 36))) * 30 / steps_now(), 30.0) : 0;
         float held = asfloat(tree.Load(STREET_SPEED));
-        tree.Store(STREET_SPEED, asuint(now >= 0 ? lerp(held, now, eased(0.15)) : held));
+        held = now >= 0 ? lerp(held, now, eased(0.15)) : held;
+        tree.Store(STREET_SPEED, asuint(held));
+        float was = asfloat(tree.Load(STREET_LOSS));
+        tree.Store(STREET_LOSS, asuint(street_drives ? max(street_steps(held), was - STREET_NARROWS * steps_now() / 30) : smoothstep(STREET_SLOW, STREET_FAST, held)));
     }
 #endif
     if (id.x == 0) {
@@ -912,11 +966,15 @@ void cache_read(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     [branch] if (street && gi < 8) {
         // The same of the street's pieces, of either size; and how far
         // in they are, by how often they were lit: as the best of those that count here, for beside a kerb some are never lit.
-        float wide = smoothstep(STREET_WIDER, STREET_WIDE, street_away(w));
+        float wide, finer = 0;
+        uint2 sizes;
+        street_sizes(street_away(w), sizes, wide);
         float4 sums[6] = { (float4)0, (float4)0, (float4)0, (float4)0, (float4)0, (float4)0 };
         float has = 0;
-        [loop] for (uint level = 0; level < 2; level++) {
-            float part = level == 0 ? 1 - wide : wide;
+        [loop] for (uint nth_size = 0; nth_size < 2; nth_size++) {
+            uint level = nth_size == 0 ? sizes.x : sizes.y;
+            // (In a car the wider piece stands in for as much of the finer one as is not known of it.)
+            float part = nth_size == 0 ? 1 - wide : street_drives ? wide + (1 - wide) * (1 - finer) : wide;
             if (part <= 0) continue;
             float3 q = cache_place(w, n) / street_wide(level) - 0.5;
             int3 c = int3(floor(q)) + int3(gi & 1, (gi >> 1) & 1, gi >> 2);
@@ -925,7 +983,10 @@ void cache_read(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             uint s = street_find(street_key(c, cache_side(n), level)), state = s != CACHE_NONE ? tree.Load(cache_slot(s) + 28) : 0;
             float often = s != CACHE_NONE && cache_lit(state, kept_clock()) ? float(state & 0xff) : 0;
             // (The piece the place lies in has an eighth of the weight at least, half of that where both sizes are read alike.)
-            has = max(has, saturate((often - STREET_COMES) / (STREET_WHOLE - STREET_COMES)) * saturate(weight * 16));
+            float known = saturate((often - STREET_COMES) / (STREET_WHOLE - STREET_COMES));
+            has = max(has, known * saturate(weight * 16));
+            if (nth_size == 0) finer = known;
+            if (street_drives) weight *= max(known, 1e-2);
             weight *= min(often, 4);
             if (weight > 0) { [unroll] for (uint e = 0; e < 6; e++) sums[e] += weight * float4(un_e5(tree.Load(cache_slot(s) + e * 4)), 1); }
         }
@@ -994,9 +1055,21 @@ void cache_read(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     float street_share = 0;
     if (street) {
         for (uint j = 0; j < 8; j++) street_share = max(street_share, street_near[j]);
-        street_share *= (1 - smoothstep(STREET_FADES, STREET_ENDS, street_away(w))) * (1 - smoothstep(STREET_SLOW, STREET_FAST, asfloat(tree.Load(STREET_SPEED)))) * saturate(kept_night()) * (cache_left != 0 ? cache_left / 255.0 : 1);
+        street_share *= (1 - smoothstep(STREET_FADES, STREET_ENDS, street_away(w))) * (1 - street_loss_now()) * saturate(kept_night()) * (cache_left != 0 ? cache_left / 255.0 : 1);
         on = street_share > 0;
     }
+#ifdef TITLE_LIGHT
+    // (All that stands outdoors and does not move, also where the speed or the hour leaves it to the trace.)
+    if (gi == 0 && p < probes && cache_kind(w) == 0 && asfloat(w.y) >= 0) {
+        int2 pixel = int2(w.x & 0x1fff, (w.x >> 13) & 0x1fff);
+        if (street_away(w) < STREET_FADES && !room_at(pixel) && !(has_stencil != 0 && moves_of(stencil[clamp(pixel, 0, int2(render_size()) - 1)].g))) {
+            uint was;
+            tree.InterlockedAdd(STREET_COUNTS, 1, was);
+            if (street_share > 0.5) tree.InterlockedAdd(STREET_COUNTS + 4, 1, was);
+        }
+    }
+    if (gi == 0 && p == 0) tree.Store2(STREET_COUNTS + 8, uint2(tree.Load(STREET_SPEED), asuint(kept_night())));
+#endif
 #endif
     on = on && inv_k > 0 && inv_k < 1e20;
     float3 d = texel_direction(uint2(gi & 7, gi >> 3), n), d2 = d * d, n2 = n * n;

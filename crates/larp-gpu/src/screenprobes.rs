@@ -109,6 +109,7 @@ fn grid(probes: u64, width: u32, height: u32) -> Option<(u32, u32)> {
 
 mod buffers;
 pub(crate) use buffers::{chosen as light_buffers_chosen, tells};
+mod bodyshade;
 mod carshade;
 mod cloth;
 mod histfill;
@@ -129,6 +130,9 @@ mod rootrun;
 pub(crate) use rootrun::{a_device_of_its_own, compile_all};
 mod score;
 mod simple;
+pub(crate) mod smoke;
+mod aftercut;
+pub(crate) mod mirror;
 /// The stops the simple light takes off the title's exposure in a room by day (`crate::exposure`).
 pub(crate) use simple::glare::drop_now as exposure_drop;
 mod street;
@@ -146,6 +150,7 @@ pub(crate) use score::{
     LIT_PROGRAM as SCORE_LIT_PROGRAM, after_wanted as score_after, dispatched as score_dispatched, drawn as score_drawn, on as score_on,
     upscaled as score_upscaled,
 };
+pub(crate) use bodyshade::{before as body_shade_before, dispatched as body_shade_dispatched, line as body_shade_line, wanted as body_shade_wanted};
 pub(crate) use histfill::{after_wanted as history_fill_after, dispatched as history_fill_dispatched};
 pub(crate) use worldcache::{emitters as cache_emitters, emitters_wanted as cache_emitters_wanted};
 
@@ -791,6 +796,7 @@ fn source() -> &'static str {
             .into_iter()
             .filter_map(|(on, name)| on.then_some(name))
             .chain(kept::trials().filter(|_| kept::on()))
+            .chain(bodyshade::passes())
             .collect();
         source_with(sky::opening_plane(), sky::opening_plane_log(), &defined)
     })
@@ -929,7 +935,7 @@ pub(crate) fn miss_exits() -> bool {
 /// across and down. What it found is said once, and once more if none is found for long.
 pub(crate) fn exits() -> Option<(ID3D12Resource, u32, u32)> {
     let _light = crate::lighting::hold();
-    if !miss_exits() {
+    if !miss_exits() || mirror::holds() {
         return None;
     }
     static FOUND: AtomicU64 = AtomicU64::new(0);
@@ -1300,6 +1306,7 @@ pub(crate) fn warm(device: &ID3D12Device) -> bool {
     if let Some(pass) = made {
         sky::warm(device, pass);
         histfill::warm(device, pass);
+        bodyshade::warm(device, pass);
         rays::warm(device, pass);
         if crate::swrttitle::on() {
             title::passes(device, pass);
@@ -1333,6 +1340,7 @@ pub(crate) fn make(light: crate::lighting::Light) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     sky::warm(&host.device, pass);
     histfill::warm(&host.device, pass);
+    bodyshade::warm(&host.device, pass);
     lean::warm(&host.device, pass);
     lamppics::warm(&host.device);
     !simple::on() || simple::pipe(&host.device, pass).is_some()
@@ -2108,7 +2116,12 @@ fn traced_pass(
         // SAFETY: an open list with our root signature bound; live buffers.
         unsafe { l.SetComputeRootUnorderedAccessView(P_WORDS, filtered.unwrap_or(&pass.spare).GetGPUVirtualAddress()) };
     }
-    sky::fill(&g4, list, list7, width, height, scroll, hygiene & HY_OCC_QUICK != 0);
+    let grid = sky::fill(&g4, list, list7, width, height, scroll, hygiene & HY_OCC_QUICK != 0);
+    if grid && !hold && let Some(eye) = eye {
+        // SAFETY: a live buffer.
+        let lamps = views.iter().find(|v| v.0 == P_LAMPS).map_or_else(|| unsafe { pass.spare.GetGPUVirtualAddress() }, |v| v.1);
+        bodyshade::known(list, list7, device, pass, eye, lamps);
+    }
     if let Some(s) = street.filter(|_| !hold) {
         crate::cardzones::own(list, "layer: screen probes, street light");
         s.record(l, || barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING));
@@ -2164,6 +2177,9 @@ fn traced_pass(
         };
         let of = |p: u32| views.iter().find(|v| v.0 == p).map_or(0, |v| v.1);
         let turn = t.globals.as_ref().filter(|_| crate::swrtworld::on()).and_then(world::turn_of);
+        if let (Some(globals), Some(turn)) = (&t.globals, turn) {
+            mirror::note(globals, turn);
+        }
         let constants_bytes = t.globals.as_ref().map_or(0, |g| g.len);
         let title = titles.map(|t| title::Frame::new(t, state, &again, (of(P_MEANS), of(P_GLOBALS), turn), at(11), (probes, constants_bytes, cube.as_ref())));
         rays::record(list, device, pass, list7, lamps, words, before, (width, height), probes, rays_step, title);
@@ -2194,7 +2210,7 @@ fn traced_pass(
         terms::after(list, pass, list7, constants[0]);
     }
     let keep_view = reproject() && history.is_some() && !hold;
-    let by_box = lean::exits(device, pass, stencil_format.is_some());
+    let by_box = lean::exits(device, pass, stencil_format.is_some() && !mirror::holds());
     if let Some(pipes) = by_box {
         crate::cardzones::own(list, "layer: screen probes, view kept");
         // SAFETY: as above.
@@ -2212,6 +2228,7 @@ fn traced_pass(
     let (across, down) = (width.div_ceil(2), height.div_ceil(2));
     let bytes = buffers::exits_bytes(width, height);
     if miss_exits()
+        && !mirror::holds()
         && stencil_format.is_some()
         && bytes <= EXITS_BYTES
         && let Some(exits) = pass.exits.clone().or_else(|| buffers::exits(device, bytes, false))

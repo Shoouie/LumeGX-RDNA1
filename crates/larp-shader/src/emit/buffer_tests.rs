@@ -146,7 +146,7 @@ fn normalized_quotients_are_nearest_for_every_code() {
 }
 
 #[cfg(windows)]
-mod gpu {
+pub(super) mod gpu {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
@@ -253,7 +253,7 @@ mod gpu {
         build_cs_full(body, heap, [1, 1, 1], false, false, extra_uav, 0, check)
     }
 
-    fn build_cs_full(
+    pub(in crate::emit) fn build_cs_full(
         body: &[u32],
         heap: bool,
         threads: [u32; 3],
@@ -592,7 +592,7 @@ mod gpu {
         }
     }
 
-    fn device(warp: bool) -> Result<Host, String> {
+    pub(in crate::emit) fn device(warp: bool) -> Result<Host, String> {
         let err = |e: windows::core::Error| e.message().to_string();
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
@@ -628,7 +628,7 @@ mod gpu {
         }
     }
 
-    fn buffer(device: &ID3D12Device, bytes: u64, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
+    pub(in crate::emit) fn buffer(device: &ID3D12Device, bytes: u64, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES) -> ID3D12Resource {
         let props = D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -652,7 +652,7 @@ mod gpu {
         r.expect("a buffer")
     }
 
-    fn transition(r: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
+    pub(in crate::emit) fn transition(r: &ID3D12Resource, from: D3D12_RESOURCE_STATES, to: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
         D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -787,7 +787,7 @@ mod gpu {
     }
 
     /// The lanes a wave of the device may have, least to most.
-    fn waves(host: &Host) -> std::ops::RangeInclusive<u32> {
+    pub(in crate::emit) fn waves(host: &Host) -> std::ops::RangeInclusive<u32> {
         let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
         // SAFETY: a live device and a structure of the feature's type and size.
         unsafe { host.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o).cast(), size_of_val(&o) as u32) }

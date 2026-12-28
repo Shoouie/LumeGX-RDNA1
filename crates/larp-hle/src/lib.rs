@@ -52,6 +52,7 @@ pub use larp_gpu::bvh;
 pub use larp_gpu::hitloops;
 pub use larp_gpu::scenepass;
 pub use larp_gpu::swrt;
+pub use larp_gpu::bodies;
 pub use larp_gpu::rtbooks;
 pub use larp_gpu::rthold;
 pub use larp_gpu::cardmem;

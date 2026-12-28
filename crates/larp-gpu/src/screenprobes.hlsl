@@ -100,6 +100,14 @@ Texture2D<uint2> stencil : register(t1);
 // cell of the occupancy grid and counts in no kept mean, so the figure walking in front of a door or a window
 // neither shades the room nor sets its level.
 bool figure_of(uint g) { return (g4_word & 3u) != 0 && (g & 0x43u) == 0x41u; }
+#ifdef BODY_PASS
+// A vehicle and, where they shade too, a person, by the title's stencil classes.
+#ifdef BODY_PASS_PEOPLE
+bool body_of_formula(uint g) { return (g & 7u) == 2u || (g & 3u) == 1u; }
+#else
+bool body_of_formula(uint g) { return (g & 7u) == 2u; }
+#endif
+#endif
 bool figure_at(int2 at) { return has_stencil != 0 && figure_of(stencil[at].g); }
 ByteAddressBuffer camera : register(t2); // reach: 76
 ByteAddressBuffer k_now : register(t3); // reach: 16
@@ -865,6 +873,12 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
         float thick = max(0.15, (t - last) * 1.5 + 0.02 * zs);
         bool meets = q.z > zs + 0.01 && q.z < zs + thick;
         [branch] if (meets) meets = inside ? !figure_of(g) : !figure_at(int2(q.xy));
+#ifdef BODY_PASS
+        // What throws its shade by formula is not met here as well (`screenprobes_bodies.hlsl`), but by its own surfaces.
+        [branch] if (meets && has_stencil != 0) {
+            if (body_of_formula(stencil[int2(q.xy)].g) && !body_of_formula(stencil[pixel].g)) meets = false;
+        }
+#endif
         [branch] if (meets) {
             // (HY_REPROJECT: a surface last frame did not show there counts as reaching nothing)
             float4 kept;

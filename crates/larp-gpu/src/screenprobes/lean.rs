@@ -155,7 +155,7 @@ pub(super) unsafe fn rows(l: &ID3D12GraphicsCommandList, list7: &ID3D12GraphicsC
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::worldcache::tests::{Card, bytes32};
     use super::*;
 
@@ -262,5 +262,44 @@ mod tests {
         println!("open, cells that leave, the view kept: {found:?}");
         assert!(found.iter().all(|f| if f.0 { f.1 > 50 } else { f.1 == 0 }));
         assert_eq!(found.iter().map(|f| f.2).collect::<Vec<_>>(), [0, 1, 1, 1], "the view is kept only where it is asked for");
+    }
+
+    /// The pass that looks for the mirror rays' ways out, recorded over a picture of `w` by `h` with its openings, everything it is
+    /// bound with left bound, and what must live until the list has run.
+    pub(in crate::screenprobes) fn exits_recorded(card: &Card, w: u32, h: u32) -> Vec<ID3D12Resource> {
+        let text = format!("{}{PART}", source_with(true, false, &["WORLD_CACHE", "KEPT_LIGHT", "OCC_OWN"]));
+        let pipes = EXITS.map(|e| card.pso(&text, e));
+        let cells = (w / 2, h / 2);
+        let mut camera = vec![0u32; 72];
+        camera[2] = NEAR.to_bits();
+        for (i, v) in [0.9f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.5, 0.0].iter().enumerate() {
+            camera[4 + i] = v.to_bits();
+        }
+        (camera[17], camera[18]) = ((w as f32).to_bits(), (h as f32).to_bits());
+        let (camera, globals, sky) = (card.input(&bytes32(&camera)), card.input(&[0u8; 1024]), card.buffer(&vec![0u8; SKY_BYTES as usize]));
+        let words = card.buffer(&vec![0u8; (cells.0 * cells.1 * 4) as usize]);
+        let kept = card.texture(cells.0, cells.1, DXGI_FORMAT_R16G16B16A16_FLOAT, 8, &vec![0u8; (cells.0 * cells.1 * 8) as usize], true);
+        let picture: Vec<_> = (0..w * h).map(|i| seen(2.0 * ((i % w) as f32 + 0.5) / w as f32 - 1.0, 1.0 - 2.0 * ((i / w) as f32 + 0.5) / h as f32, true)).collect();
+        let depth: Vec<u32> = picture.iter().map(|(z, _)| if *z > 0.0 { (1.0 - NEAR / z).to_bits() } else { 0 }).collect();
+        let depth = card.texture(w, h, DXGI_FORMAT_R32_FLOAT, 4, &bytes32(&depth), false);
+        let stencil = card.texture(w, h, DXGI_FORMAT_R32G32_UINT, 8, &bytes32(&picture.iter().flat_map(|(_, s)| [0, *s]).collect::<Vec<_>>()), false);
+        let (cpu, table) = card.pass.table(&card.device);
+        let at = |k: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + (k * card.pass.step) as usize };
+        let mut c = [0u32; CONSTANTS as usize];
+        (c[2], c[3], c[7], c[10], c[11], c[12]) = (w, h, 1, cells.0, cells.1, INTERIOR_BITS);
+        // SAFETY: slots of our heap; live textures and buffers; an open list; our heap and root signature.
+        unsafe {
+            let gpu = |r: &ID3D12Resource| r.GetGPUVirtualAddress();
+            card.device.CreateShaderResourceView(&depth, Some(&srv(DXGI_FORMAT_R32_FLOAT, 0)), at(0));
+            card.device.CreateShaderResourceView(&stencil, Some(&srv(DXGI_FORMAT_R32G32_UINT, 0)), at(1));
+            card.device.CreateUnorderedAccessView(&kept, None::<&ID3D12Resource>, Some(&uav(DXGI_FORMAT_R16G16B16A16_FLOAT)), at(4));
+            bind(&card.list, &card.pass, table, &[(P_WORDS, gpu(&words)), (P_CAMERA, gpu(&camera)), (P_SKY, gpu(&sky)), (P_GLOBALS, gpu(&globals))]);
+            card.list.SetComputeRoot32BitConstants(P_CONSTANTS, CONSTANTS, c.as_ptr().cast(), 0);
+            rows(&card.list, &card.list.cast().expect("a list of today"), &pipes, &c, false);
+            card.list.SetPipelineState(&pipes[2]);
+            card.list.Dispatch(cells.0.div_ceil(8), cells.1.div_ceil(8), 1);
+        }
+        std::mem::forget(pipes);
+        vec![camera, globals, sky, words, kept, depth, stencil]
     }
 }

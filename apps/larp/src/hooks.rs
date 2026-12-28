@@ -2664,6 +2664,13 @@ extern "system" fn scene_filled(context: u64, a: u64, b: u64, c: u64, d: u64) ->
     original(context, a, b, c, d)
 }
 
+/// Tells `larp_gpu::bodies` where the image at `base` keeps its vehicles and people (`LARP_BODY_SHADE`). Nothing is placed.
+pub fn bodies(blake3_hex: &str, base: usize) {
+    let Some(b) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.bodies) else { return };
+    let larp_game::hooks::Bodies { pools, kinds, frame, kind, model, drawn_by, matrix, drawn_in, index, location, box_of_model, states, live } = b;
+    larp_hle::bodies::known(larp_hle::bodies::Table { pools, kinds, frame, kind, model, drawn_by, matrix, drawn_in, index, location, box_of_model, states, live }, base);
+}
+
 /// Whether [`rt_scene_pass`] placed its hook.
 pub fn rt_scene_pass_placed() -> bool {
     SCENE_FILL.load(Ordering::Acquire) != 0

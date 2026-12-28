@@ -653,6 +653,11 @@ struct Lower<'a> {
     lds_left: LdsLeft,
     /// The group memory reads a fence goes before ([`lds_fences`]).
     lds_fences: HashSet<Site>,
+    /// By hash: the instructions the group meets before with its views in order, and whether every
+    /// thread is shown to come by, once ([`meeting_places`]).
+    meeting_places: HashMap<Site, bool>,
+    /// The mode of a meeting of two host waves that are one console wave.
+    meeting_mode: u32,
     /// With `split_lds`: the LDS meetings made and those left out, for the log.
     lds_counts: [u32; 2],
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
@@ -2085,6 +2090,12 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
 /// a wait for the group with a shared-memory fence.
 const MEETING_MODE: u32 = 1 | 8;
 
+/// [`MEETING_MODE`], with the views in order too.
+const VIEWS_MEETING_MODE: u32 = MEETING_MODE | 2;
+
+/// The mode of a fence of the views and of shared memory, with no wait for the group.
+const VIEWS_FENCE_MODE: u32 = 2 | 8;
+
 /// The mode of the fence of [`lds_fences`]: shared memory, with no wait for the group.
 const FENCE_MODE: u32 = 8;
 
@@ -2124,6 +2135,104 @@ fn lds_fences(p: &crate::ir::Program) -> HashSet<Site> {
         }
     }
     fences
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: the places of [`meeting_places`] as they are lowered, by the byte
+    /// offset of the instruction behind, with whether the group waits there.
+    pub(super) static TEST_MET: std::cell::RefCell<Vec<(usize, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The instructions of `p` at the byte offsets `before`, each with whether every thread of the group
+/// comes by exactly once, so that the group may wait there: a wait some thread never reaches is
+/// undefined and can hang a card.
+///
+/// Shown in one of two ways. Whatever the branches decide, every way from the entry to an end leads
+/// by there once ([`once_per_thread`]). Or, where the threads `meet` before each read of group
+/// memory (`Lower::split_lds`): every branch that has the place in its region, whatever it is taken
+/// by ([`branch_regions`]), is taken by a word that all of them read alike ([`group_words`]), and no
+/// way leads from the place back to it.
+fn meeting_places(p: &crate::ir::Program, st: &Structured, before: &[u32], meet: bool) -> HashMap<Site, bool> {
+    if before.is_empty() {
+        return HashMap::new();
+    }
+    let once = once_per_thread(st);
+    let apart = branch_regions(st, true).filter(|_| meet).map(|mut regions| {
+        let words = group_words(p, st);
+        regions.retain(|(d, _)| {
+            let LaneExit::Branch { when, .. } = st.exits[*d] else { return true };
+            !st.bools.support(when).iter().all(|a| matches!(a, Atom::Lane(v) if words.contains(v)))
+        });
+        regions
+    });
+    let mut places = HashMap::new();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, _) in block.insts.iter().enumerate().filter(|(_, i)| before.iter().any(|&at| at as usize == i.machine.offset)) {
+            let together = || apart.as_ref().is_some_and(|r| r.iter().all(|(_, region)| !region[b])) && !leads_to(st, b)[b];
+            places.insert((b, i), once.as_ref().is_some_and(|v| v[b]) || together());
+        }
+    }
+    places
+}
+
+/// Per block: a way leads there from the end of block `from`.
+fn leads_to(st: &Structured, from: usize) -> Vec<bool> {
+    let next = |b: usize| match st.exits[b] {
+        LaneExit::Jump(t) => vec![t],
+        LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+        LaneExit::End | LaneExit::Indirect => Vec::new(),
+    };
+    let (mut seen, mut work) = (vec![false; st.exits.len()], next(from));
+    while let Some(at) = work.pop() {
+        if !std::mem::replace(&mut seen[at], true) {
+            work.extend(next(at));
+        }
+    }
+    seen
+}
+
+/// The words of group memory that every thread of the group reads alike, and the compares of them
+/// with constants: read by `ds_read_b32` at a constant address, by every thread
+/// ([`every_thread_blocks`]), once, with no write to group memory on any way from there on. (The
+/// threads have met since the last write before it: the caller's.)
+fn group_words(p: &Program, st: &Structured) -> HashSet<Value> {
+    let Some(all) = every_thread_blocks(st) else { return HashSet::new() };
+    let constant = |o: &Operand| matches!(o, Operand::Const(128..=248) | Operand::Literal(_));
+    let (mut fixed, mut words) = (HashSet::new(), HashSet::new());
+    for b in crate::ir::reverse_postorder(&p.blocks) {
+        for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+            if st.guards[b][i].is_some() {
+                continue; // (lanes outside EXEC keep another value)
+            }
+            let results = inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1);
+            let reads = |of: &HashSet<Value>| {
+                inst.reads.iter().filter(|r| matches!(r.0, Reg::V(_))).all(|r| of.contains(&r.1))
+            };
+            match &inst.fields {
+                Fields::Valu(v) if v.dpp.is_none() && v.sdwa.is_none() => {
+                    let name = inst.name();
+                    if name == "v_mov_b32" && v.src.iter().all(constant) {
+                        fixed.extend(results);
+                    } else if name.starts_with("v_cmp_")
+                        && v.src.iter().all(|o| constant(o) || matches!(o, Operand::Vector { .. }))
+                        && reads(&words)
+                    {
+                        words.extend(results);
+                    }
+                }
+                Fields::Ds { gds: false, .. } if inst.name() == "ds_read_b32" && all[b] && reads(&fixed) => {
+                    let after = leads_to(st, b);
+                    let writes = |k: usize, from: usize| p.blocks[k].insts[from..].iter().any(|i| lds_use(i) == LdsUse::Write);
+                    if !after[b] && !writes(b, i) && !(0..p.blocks.len()).any(|k| after[k] && writes(k, 0)) {
+                        words.extend(results);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    words
 }
 
 /// Whether a loop of `p` reads a word through a view and swaps it if it is still the same: with
@@ -3078,7 +3187,7 @@ pub fn host_uses_wave32() -> bool {
 
 /// Whether the host's widest wave is 32 lanes, whatever form the program at hand is lowered in
 /// ([`host_uses_wave32`] says that one): never on a card that also runs waves of 64.
-fn host_widest_32() -> bool {
+pub(super) fn host_widest_32() -> bool {
     #[cfg(test)]
     if let Some(wave32) = TEST_HOST_WAVE32.get() {
         return wave32;
@@ -3751,6 +3860,8 @@ impl<'a> Lower<'a> {
         } else {
             HashSet::new()
         };
+        let meet = split_lds && !LOCAL_WAVES.get();
+        let meeting_places = meeting_places(p, x.st, super::by_hash::current_lowering().meets_before, meet);
         Lower {
             s,
             x,
@@ -3819,6 +3930,8 @@ impl<'a> Lower<'a> {
             lds_meet,
             lds_left,
             lds_fences,
+            meeting_places,
+            meeting_mode: if super::by_hash::current_lowering().meetings_order_views { VIEWS_MEETING_MODE } else { MEETING_MODE },
             lds_counts: [0; 2],
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
@@ -6641,7 +6754,7 @@ impl<'a> Lower<'a> {
     /// A group barrier with an LDS fence in `block`.
     fn group_sync(&mut self, block: usize) {
         self.meets.push(self.ir_block(block));
-        let mode = self.s.m.i32(MEETING_MODE);
+        let mode = self.s.m.i32(self.meeting_mode);
         let void = self.s.t.void;
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }
@@ -8899,8 +9012,19 @@ impl<'a> Lower<'a> {
             lds_barrier = !left;
         }
         let lds_fence = self.lds_fences.contains(&(b, i));
-        if live.is_none() || lds_barrier || lds_fence {
+        let meeting = self.meeting_places.get(&(b, i)).copied();
+        if live.is_none() || lds_barrier || lds_fence || meeting.is_some() {
             self.close_span();
+        }
+        if let Some(every_thread) = meeting {
+            #[cfg(test)]
+            TEST_MET.with_borrow_mut(|met| met.push((offset, every_thread)));
+            if every_thread {
+                self.meets.push(b);
+            }
+            let mode = self.s.m.i32(if every_thread { VIEWS_MEETING_MODE } else { VIEWS_FENCE_MODE });
+            let void = self.s.t.void;
+            self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }
         if lds_fence {
             let mode = self.s.m.i32(FENCE_MODE);
@@ -8911,7 +9035,7 @@ impl<'a> Lower<'a> {
             // the two host waves of a console wave meet before each LDS access: what the other
             // half wrote is visible, and what it still reads is not overwritten
             self.meets.push(b);
-            let mode = self.s.m.i32(MEETING_MODE);
+            let mode = self.s.m.i32(self.meeting_mode);
             let void = self.s.t.void;
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }
@@ -9105,7 +9229,7 @@ impl<'a> Lower<'a> {
     /// fence): LDS writes before are seen by reads after.
     fn lds_meeting(&mut self) {
         self.meets.push(self.cur_ir);
-        let mode = self.s.m.i32(MEETING_MODE);
+        let mode = self.s.m.i32(self.meeting_mode);
         let void = self.s.t.void;
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }

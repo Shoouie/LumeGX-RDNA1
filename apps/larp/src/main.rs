@@ -21,6 +21,8 @@ mod nvprofile;
 mod phaseorder;
 mod pieces;
 mod record_sets;
+mod hairbox;
+mod hitloops;
 mod rtbooks;
 mod lampmaps;
 mod run;

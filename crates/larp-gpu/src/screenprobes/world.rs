@@ -29,26 +29,31 @@ const HELD_BYTES: u64 = 1024 * 2080;
 const HOLDS: u32 = 16;
 /// The title's: probes there are at most, cells of the grid's levels.
 const TILES: u64 = 4096;
-const CELLS: u64 = 5 * 32768;
+pub(super) const CELLS: u64 = 5 * 32768;
 /// The slots of the trace's constants with the frame (`exit_frame`) and the tree's bytes (`unused3`).
 const C_FRAME: u32 = 13;
 const C_BYTES: u32 = 20;
-const ROOT_CONSTANTS: u32 = 0;
-const ROOT_TREE: u32 = 1;
+/// The one with the frame before which no hits are kept (`unused4`).
+const C_ANEW: u32 = 21;
+/// The one with how many entries of the title's list are looked at for their tags alone (`probe_sets`).
+pub(super) const C_LISTED: u32 = 23;
+pub(super) const ROOT_CONSTANTS: u32 = 0;
+pub(super) const ROOT_TREE: u32 = 1;
 const ROOT_TABLE: u32 = 2;
 /// The first of the title's buffers read (t0 to t3) and written (u0 to u4) of the shader's space 2.
-const ROOT_READ: u32 = 3;
-const ROOT_WRITTEN: u32 = 7;
-const ALL: (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON);
+pub(super) const ROOT_READ: u32 = 3;
+pub(super) const ROOT_WRITTEN: u32 = 7;
+pub(super) const ALL: (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON);
 
 pub(super) struct Passes {
-    root: ID3D12RootSignature,
-    clear: ID3D12PipelineState,
-    walk: ID3D12PipelineState,
-    settle: ID3D12PipelineState,
+    pub(super) root: ID3D12RootSignature,
+    pub(super) root_bytes: Vec<u8>,
+    pub(super) clear: ID3D12PipelineState,
+    pub(super) walk: ID3D12PipelineState,
+    pub(super) settle: ID3D12PipelineState,
     end: ID3D12PipelineState,
-    own: ID3D12Resource,
-    spare: ID3D12Resource,
+    pub(super) own: ID3D12Resource,
+    pub(super) spare: ID3D12Resource,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Passes {}
@@ -102,7 +107,7 @@ pub(super) fn passes(device: &ID3D12Device) -> Option<&'static Passes> {
 }
 
 impl Passes {
-    fn new(device: &ID3D12Device, code: [&'static [u8]; 4]) -> windows::core::Result<Passes> {
+    pub(super) fn new(device: &ID3D12Device, code: [&'static [u8]; 4]) -> windows::core::Result<Passes> {
         // The marks, twice, and the distances (u5 to u7); the distances and the light to read (t4, t5).
         let range = |kind, count, register, from| D3D12_DESCRIPTOR_RANGE {
             RangeType: kind,
@@ -140,11 +145,12 @@ impl Passes {
             (device.CreateRootSignature(0, bytes)?, bytes.to_vec())
         };
         let made = |k: usize| crate::pipeline::ours_compute(device, &root, &bytes, code[k]);
-        Ok(Passes { clear: made(0)?, walk: made(1)?, settle: made(2)?, end: made(3)?, own: stateless(device, BYTES)?, spare: stateless(device, 65536)?, root })
+        Ok(Passes { clear: made(0)?, walk: made(1)?, settle: made(2)?, end: made(3)?, own: stateless(device, BYTES + if holds() { HELD_BYTES } else { 0 })?, spare: stateless(device, 65536)?, root, root_bytes: bytes })
     }
 
-    /// Our root signature with every buffer view set: `views` by root parameter, a spare buffer elsewhere.
-    fn bind(&self, l: &ID3D12GraphicsCommandList, (heap, table): (&ID3D12DescriptorHeap, u64), views: &[(u32, u64)], (frame, tree): (u32, u32)) {
+    /// Our root signature with every buffer view set: `views` by root parameter, a spare buffer elsewhere. `entries`: how many the title's
+    /// buffers behind them have ([`places::entries`]); the card reads them without a check of their end, so no pass goes without it.
+    pub(super) fn bind(&self, l: &ID3D12GraphicsCommandList, (heap, table): (&ID3D12DescriptorHeap, u64), views: &[(u32, u64)], (frame, tree, anew, entries): (u32, u32, u32, u32)) {
         // SAFETY: an open list; live buffers, which the caller's list keeps.
         unsafe {
             l.SetDescriptorHeaps(&[Some(heap.clone())]);
@@ -173,10 +179,10 @@ impl Passes {
 static MARKS: Mutex<Vec<(Words, u64)>> = Mutex::new(Vec::new());
 /// The probes of a frame, as the title's program that filters their light has them bound.
 #[derive(Clone)]
-struct Lit {
-    cells: Words,
-    far: Arc<crate::resource::HostTexture>,
-    light: Arc<crate::resource::HostTexture>,
+pub(super) struct Lit {
+    pub(super) cells: Words,
+    pub(super) far: Arc<crate::resource::HostTexture>,
+    pub(super) light: Arc<crate::resource::HostTexture>,
 }
 /// The title has two sets of table, distances and light in turns, and names the turn in its frame's constants. Its lists are recorded by
 /// several threads: where our rays end before this frame's set was seen, it is the one seen under the same turn two frames before.
@@ -194,6 +200,12 @@ impl<T> Turns<T> {
     }
 }
 static LIT: Mutex<Turns<Lit>> = Mutex::new(Turns(Vec::new()));
+/// The set of `turn` for a pass in this frame, with the frames since it was seen. (A picture whose memory is others' too holds only in
+/// its own frame.)
+pub(super) fn lit_of(turn: u32) -> Option<(Lit, u64)> {
+    let lit = LIT.lock().unwrap_or_else(|e| e.into_inner()).of(turn, crate::frame::current()).map(|(l, age)| (l.clone(), age));
+    lit.filter(|(l, age)| *age == 0 || ![&l.far, &l.light].iter().any(|t| crate::poolheap::pooled(&t.texture)))
+}
 /// Frames, since the last line of the log, whose long rays took a set seen in an earlier frame, and those that had none.
 static BEFORE: AtomicU64 = AtomicU64::new(0);
 static LEFT: AtomicU64 = AtomicU64::new(0);
@@ -236,7 +248,7 @@ fn marks_view(marks: &Words) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
         },
     }
 }
-fn again(w: &Words) -> Words {
+pub(super) fn again(w: &Words) -> Words {
     Words { shadow: w.shadow.clone(), address: w.address, len: w.len }
 }
 
@@ -272,7 +284,15 @@ pub(crate) fn gathered(list: &HostList, state: &mut State, views: &Views, args: 
             (ROOT_WRITTEN + 2, at(&t.own)),
             (ROOT_WRITTEN + 3, told.gpu()),
         ];
-        t.bind(l, (&pass.heap_of(table), table), &views, (now as u32, crate::swrt::told_of(bytes) & !31 | sun::told()));
+        t.bind(l, (&pass.heap_of(table), table), &views, (now as u32, crate::swrt::told_of(bytes) & !31 | sun::told() | if holds() { HOLDS } else { 0 }, ANEW.load(Relaxed) as u32, places::entries(&[(records.len, 1536), (counts.len, 4)], TILES)));
+        let open = mirror::open(device);
+        if let Some(open) = open {
+            l.SetComputeRootUnorderedAccessView(ROOT_WRITTEN + 4, at(open));
+            list.keep(open);
+        }
+        if smoke::on() || open.is_some() {
+            l.SetComputeRoot32BitConstant(ROOT_CONSTANTS, places::entries(&[(items.len, 8)], CELLS) | u32::from(open.is_some()) << 31 | uncounted(), C_LISTED);
+        }
         l.SetPipelineState(&t.clear);
         l.Dispatch(PROBES as u32 / 64, 1, 1);
         // (As many groups as the title's own, of which ours need half: the shader leaves the rest.)
@@ -309,7 +329,7 @@ pub(crate) fn gathered(list: &HostList, state: &mut State, views: &Views, args: 
 ///
 /// # Safety
 /// `cpu` is a table of the pass's heap; the resources live as long as the list that uses it.
-unsafe fn views_of(device: &ID3D12Device, pass: &Pass, cpu: usize, marks: [Option<&Words>; 2], far: Option<&ID3D12Resource>, read: Option<(&ID3D12Resource, &ID3D12Resource)>) {
+pub(super) unsafe fn views_of(device: &ID3D12Device, pass: &Pass, cpu: usize, marks: [Option<&Words>; 2], far: Option<&ID3D12Resource>, read: Option<(&ID3D12Resource, &ID3D12Resource)>) {
     let slot = |k: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + (k * pass.step) as usize };
     let nothing = D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: DXGI_FORMAT_R8_UINT,
@@ -391,10 +411,7 @@ pub(super) fn end(list: &HostList, device: &ID3D12Device, pass: &Pass, list7: &I
         return;
     }
     let now = crate::frame::current();
-    let lit = turn.and_then(|t| LIT.lock().unwrap_or_else(|e| e.into_inner()).of(t, now).map(|(l, age)| (l.clone(), age)));
-    // (A picture whose memory is others' too holds only in its own frame.)
-    let good = lit.filter(|(l, age)| *age == 0 || ![&l.far, &l.light].iter().any(|t| crate::poolheap::pooled(&t.texture)));
-    let Some((Lit { cells, far, light }, age)) = good else {
+    let Some((Lit { cells, far, light }, age)) = turn.and_then(lit_of) else {
         LEFT.fetch_add(1, Relaxed);
         return missing("light in this frame");
     };
@@ -503,7 +520,12 @@ fn counted(list: &HostList, device: &ID3D12Device, list7: &ID3D12GraphicsCommand
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    /// The programs of play, or those for the software device, for the tests of a pass beside these.
+    pub(in crate::screenprobes) fn code(play: bool) -> [&'static [u8]; 4] {
+        [CODE[0], if play { CODE[1] } else { include_bytes!(concat!(env!("OUT_DIR"), "/world_walk_small.dxil")) }, CODE[2], CODE[3]]
+    }
+
     use super::super::worldcache::tests::Card;
     use super::*;
     use crate::swrt::tree::tests as trees;
@@ -728,11 +750,12 @@ mod tests {
                 }
                 for &(pso, groups) in steps {
                     let mut views = vec![
-                        (ROOT_TREE, at(&tree_at)), (ROOT_READ, at(&items)), (ROOT_READ + 1, at(&grid)), (ROOT_READ + 2, at(&args)), (ROOT_READ + 3, at(&table)),
+                        (ROOT_TREE, at(tree_at)), (ROOT_READ, at(items)), (ROOT_READ + 1, at(&grid)), (ROOT_READ + 2, at(args)), (ROOT_READ + 3, at(&table)),
                         (ROOT_WRITTEN, at(&records)), (ROOT_WRITTEN + 1, at(&counts)), (ROOT_WRITTEN + 2, at(own)), (ROOT_WRITTEN + 3, at(&told)),
                     ];
                     views.extend(hits.map(|h| (ROOT_WRITTEN + 4, at(h))));
-                    t.bind(&card.list, (&card.pass.heap_of(table_at), table_at), &views, (77, all.len() as u32 * 4 | if sky { 7 } else { 0 } | if walls { 8 } else { 0 }));
+                    t.bind(&card.list, (&card.pass.heap_of(table_at), table_at), &views, (*frame, all.len() as u32 * 4 | if sky { 7 } else { 0 } | if walls { 8 } else { 0 } | if *hold { HOLDS } else { 0 }, *anew, entries.get()[usize::from(hits.is_some())]));
+                    card.list.SetComputeRoot32BitConstant(ROOT_CONSTANTS, listed.get(), C_LISTED);
                     card.list.SetPipelineState(pso);
                     card.list.Dispatch(groups, 1, 1);
                     card.uav_barrier();
@@ -982,6 +1005,32 @@ mod tests {
                 assert_eq!((now[9], now[10]), (7, most.to_bits()), "ray {i}");
                 assert!((f32::from_bits(now[0]) - 1000.0).abs() < 2.0, "ray {i}: the light of the probe outdoors: {}", f32::from_bits(now[0]));
             }
+        }
+        // A probe the title's list has behind those there is room for has the title's word, so no light of ours any more; asked about no
+        // more entries than the list has.
+        {
+            let own = own(());
+            run(&own, None, &[(&t.clear, 2), (&t.walk, 32), (&t.settle, 32)]);
+            let its = |k: usize| {
+                let m = place(cells[k].0);
+                let n: [u32; 3] = std::array::from_fn(|a| ((m[a] + eye[a]) / [1.5, 1.5, 1.0][a]).floor() as u32);
+                let name = 1u32 << 31 | (n[0] & 1023) << 18 | (n[1] & 1023) << 8 | (n[2] & 255);
+                let tags = words(&own, (BYTES / 4) as usize)[(12480 + PROBES as usize * (16 + 256 * 12)) / 4..].to_vec();
+                tags.chunks_exact(2).find(|t| t[0] == name).map(|t| t[1])
+            };
+            assert_eq!([its(0), its(1)], [Some(77); 2]);
+            let last = PROBES as usize;
+            let long: Vec<u32> = (0..last + 2).flat_map(|k| { let (c, tile) = cells[if k == 0 { 0 } else if k < last { 3 } else { k - last + 1 }]; [index(c), tile] }).collect();
+            let was = list_now.replace((buffer(&long), buffer(&[(last as u32 + 2) * 8, 1, 1, 0])));
+            let groups = (last as u32 + 2) * 8;
+            for (asked, left) in [(0, true), (last as u32 + 1, false)] {
+                listed.set(asked);
+                run(&own, None, &[(&t.settle, groups)]);
+                assert_eq!([its(0), its(1)], [Some(77), if left { Some(77) } else { Some(0) }], "{asked} asked about");
+                assert!(its(2).is_some_and(|f| f != 0) || walls, "past the list's end nothing is looked at");
+            }
+            listed.set(0);
+            list_now.replace(was);
         }
         // Without light of ours nothing is changed.
         assert_eq!(look(&own(())), hits[..64 * 12]);

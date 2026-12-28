@@ -296,6 +296,10 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::rt_scene_pass(&hash, image.base());
     crate::rtbooks::install(&hash, image.base());
+    crate::hooks::bodies(&hash, image.base());
+    crate::hitloops::install(&hash, image.base());
+    // A box round characters' hair in the sun's shadow tiles (LARP_HAIR_SUN_SHADOWS), before the title runs.
+    crate::hairbox::install(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());

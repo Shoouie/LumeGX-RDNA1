@@ -204,9 +204,16 @@ void world_settle(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     uint nth = gid.x / 4, ray = (gid.x & 3) * 64 + gi, probes_now = min(world_args.Load(0) / 8, WORLD_MOST), was;
     if (nth == 0 && ray == 0) {
         world_own.Store(FILL_PROBES, probes_now);
-        world_own.InterlockedAdd(WORLD_LISTED, world_args.Load(0) / 8, was);
+        world_count(WORLD_LISTED, world_args.Load(0) / 8);
     }
-    if (nth >= probes_now) return;
+    if (nth >= probes_now) {
+        // (Listed and not walked: the title has written its own word over such a probe, so no light of ours is there any more.)
+        if (ray == 0 && nth < min(world_args.Load(0) / 8, world_listed)) {
+            uint its = world_list.Load(nth * 8), of_level;
+            world_tag(world_name(its >> 29, world_place(its >> 29, world_cell(its, of_level))), 0);
+        }
+        return;
+    }
     uint2 item = world_list.Load2(nth * 8);
     uint tile = item.y & 0xfff, level;
     if (tile >= title_entries) {
@@ -308,6 +315,7 @@ void world_settle(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         r = uint3(0xffff0000u, 0, asuint(10000.0));
         world_count(WORLD_SKY, 1);
     }
+    [branch] if (world_marks_open) world_open(tile, ray, r.x);
     r.y &= 0x1fff;
     if ((ray & 1) == 0) {
         uint3 s = world_own.Load3(WORLD_RAYS + (nth * 256 + ray + 1) * 12);
@@ -340,6 +348,9 @@ float3 world_spot(float3 p, uint level, uint2 n) {
     float4 mid = asfloat(world_grid.Load4(0x410 + level * 16));
     return ((p - mid.xyz) / float3(mid.ww, asfloat(world_grid.Load(0x46c + level * 16))) * 0.5 + 0.5) * float3(n.xx, n.y) - 0.5;
 }
+// The levels whose cells are all in the title's table. (It may be of a frame before, with fewer than the grid has now: `title_entries`,
+// which every pass that asks the table sets, are its own cells.)
+uint world_levels(uint2 n) { return min(min(world_grid.Load(0x72c), 5u), title_entries / max(n.x * n.x * n.y, 1u)); }
 uint world_word(int3 c, uint level, uint2 n) {
     // (Both sides of a choice are worked out, and the table is read without a check of its bounds: outside, its first word.)
     bool off = any(c < 0) || any(c >= int3(n.xx, n.y));
@@ -371,7 +382,7 @@ void world_end(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     if (dot(normal, normal) < 1e-6) return;
     normal = normalize(normal);
     uint2 n = world_grid.Load2(0x408);
-    uint levels = min(world_grid.Load(0x72c), 5u), start = world_level(from, levels);
+    uint levels = world_levels(n), start = world_level(from, levels);
     if (start >= levels) return;
     // The cells about the probe, asked for as the title's own rays do.
     if (gi < 8) {
@@ -438,4 +449,196 @@ void world_end(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     world_hits.Store4(at + 24, uint4(asuint(10000.0), 0, 0, 4));
 #endif
     world_hits.Store(at + 40, asuint(most));
+}
+
+// The volume the title lights smoke, dust and cars' glass by (32 by 16 by 64 places before the camera): where it takes that light from
+// our rooms' probes (`LARP_SMOKE_ROOMS`, `crate::screenprobes::smoke`). By the title's rule (`CS_Alpha_Schedule`, `CS_ShadeAlpha`): of the
+// eight probes about a place those of a room alone, where there is one; where there is none, the sky or a ray, which finds nothing
+// without ray tracing. `world_records` is ours here, a word a place: the frame, whether a room's probe is there (bit 6), and for how
+// many frames all of those have held what our rays met. `world_list` is the camera's three rows, as the title's program has them.
+static const uint SMOKE_MOST = 32768;
+static const uint SMOKE_ROOM = 64, SMOKE_LONG = 32;
+[numthreads(64, 1, 1)]
+void world_smoke(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    uint3 n = world_grid.Load3(0x3ec);
+    if (i >= SMOKE_MOST || any(n == 0) || any(n > 256) || i >= n.x * n.y * n.z) return;
+    float3 at = float3(i % n.x, i / n.x % n.y, i / (n.x * n.y)) + 0.5;
+    float2 z = asfloat(world_grid.Load2(0x3f8));
+    float3 way = float3(at.x / n.x * 2 - 1, 1 - at.y / n.y * 2, 1);
+    float3 p = z.x * (exp2(z.y * at.z) - 1) * float3(dot(asfloat(world_list.Load3(0x10)), way), dot(asfloat(world_list.Load3(0x1c)), way), dot(asfloat(world_list.Load3(0x28)), way));
+    uint2 wide = world_grid.Load2(0x408);
+    uint levels = world_levels(wide), level = world_level(p, levels);
+    bool room = false, ours = true;
+    if (level < levels) {
+        int3 first = int3(floor(world_spot(p, level, wide)));
+        [loop] for (uint k = 0; k < 8; k++) {
+            int3 c = first + int3(k >> 2, k >> 1 & 1, k & 1);
+            uint w = world_word(c, level, wide);
+            // (None there, or one inside something; and those of no room.)
+            if (w == ~0u || (w >> 29 & 1) != 0 || (w & 0x9ffe0000u) == 0) continue;
+            room = true;
+            // (Not both in one test: each side of one is read whatever the other says.)
+            if ((w & 0x1ffff) >= 4096) ours = false;
+            if (!world_ours(world_name(level, world_place(level, c)))) ours = false;
+        }
+    }
+    uint old = world_records.Load(i * 4), since = (world_frame - (old >> 8)) & 0xffffff;
+    // (A cut or a load since: what the title keeps from frame to frame is not of here.)
+    uint run = since > 2 || (((old >> 8) - world_anew) & 0x800000) != 0 ? 0 : old & 63;
+    // (A frame can ask twice.)
+    if (since != 0) run = room && ours ? min(run + 1, SMOKE_LONG) : max(run, 8u) - 8;
+    world_records.Store(i * 4, world_frame << 8 | (room ? SMOKE_ROOM : 0) | run);
+}
+
+// What the reflections' rays that met nothing reflect (`LARP_REFLECTIONS_PROBES`, `crate::screenprobes::mirror`), behind the title's
+// program for them and in place of our four passes there: in a room the light of the filled probes about the surface along the mirror
+// ray. A root signature of its own; of the names above `world_list` is the camera's rows, `world_args` the exposure's record,
+// `world_records` the light around each place of the screen (`crate::ambient`), `world_hits` the marks of `world_open`.
+Texture2D<uint> mirror_rays : register(t6, space2);     // a texel's half way between eye and mirror ray, 12 and 12 bits; what kind
+Texture2D<float> mirror_deep : register(t7, space2);    // how deep its surface lies
+Texture2D<uint2> mirror_rooms : register(t8, space2);   // the stencil
+Texture2D<uint> mirror_resolved : register(t9, space2); // the diffuse light there
+RWTexture2D<float4> mirror_light : register(u8, space2);
+SamplerState mirror_four : register(s0, space2);        // four texels at once
+#define mirror_flags value
+#define mirror_scale loop_share
+#define mirror_hold reach
+#define mirror_fill frame_steps
+static const uint MIRROR_WATER = 1, MIRROR_WATER_MARKS = 2;     // the see-through surfaces' picture; and the stencil is there
+static const uint MIRROR_WIDE = 64, MIRROR_HIGH = 36, MIRROR_SPREAD = 256 + 64 * 36 * 16;
+
+float3 mirror_cell(int2 c) {
+    c = clamp(c, 0, int2(MIRROR_WIDE, MIRROR_HIGH) - 1);
+    return asfloat(world_records.Load3(MIRROR_SPREAD + (c.y * MIRROR_WIDE + c.x) * 16));
+}
+// Today's word for a texel (`HOLD` and `CLEAR` of `crate::ambient`, `reflection_fill`), without what the mirror ray sees through an
+// opening: the title's light scaled, in a room the surface's own diffuse light in its place, neither brighter than the light around.
+float3 mirror_before(float3 light, float2 uv, bool room)
+{
+    light *= mirror_scale;
+    uint2 size;
+    mirror_resolved.GetDimensions(size.x, size.y);
+    [branch] if (room && mirror_fill > 0 && size.x != 0) {
+        float3 own = un_e5(mirror_resolved[min(uint2(uv * size), size - 1)]) * mirror_fill;
+        if (all(own < 1e30)) light = own;
+    }
+    [branch] if (mirror_hold > 0) {
+        float mean = asfloat(world_records.Load(8));
+        if (mean > 0 && mean < 65504) {
+            float2 p = uv * float2(MIRROR_WIDE, MIRROR_HIGH) - 0.5, f = frac(p);
+            int2 c = int2(floor(p));
+            float near = dot(lerp(lerp(mirror_cell(c), mirror_cell(c + int2(1, 0)), f.x), lerp(mirror_cell(c + int2(0, 1)), mirror_cell(c + 1), f.x), f.y), LUMA);
+            if (near > 0 && near < 65504) mean = near;
+            float lit = dot(light, LUMA);
+            if (lit > mirror_hold * mean) light *= mirror_hold * mean / lit;
+        }
+    }
+    return light;
+}
+// The light the filled rooms' probes about `from` have along `way`, and in w for how much of what counts there it stands (0 to 1).
+// `h`: the surface's way out, as the ray has it. `room`: the surface is marked as a room's.
+float4 mirror_probes(float3 from, float3 h, float3 way, bool room)
+{
+    uint2 n = world_grid.Load2(0x408);
+    uint levels = world_levels(n), level = world_level(from, levels);
+    if (level >= levels) return 0;
+    // (Seen from a little off the surface, on its own side: how far the mirror ray goes is not known, so not from along it, where a wall
+    // may lie between.)
+    float cell = asfloat(world_grid.Load(0x41c + level * 16)) / n.x;
+    float3 seen_from = from + h * (0.25 * cell), spot = world_spot(from, level, n), share = frac(spot), sum = 0;
+    float good = 0, all_of = 0;
+    // The four texels the way lies between, in a tile with its border.
+    float2 t = 1 + world_texel(way) * 16 - 0.5, tf = frac(t);
+    // (In the order a gather gives them.)
+    float4 parts = float4((1 - tf.x) * tf.y, tf.x * tf.y, tf.x * (1 - tf.y), (1 - tf.x) * (1 - tf.y));
+    uint rays[4];
+    [unroll] for (uint q = 0; q < 4; q++) {
+        // (Whose ray a texel of the border is: `world_away`.)
+        uint2 e = uint2(t) + uint2(q == 1 || q == 2, q < 2);
+        if (e.x == 0 || e.x == 17) e = uint2(clamp(e.x, 1u, 16u), 17 - e.y);
+        if (e.y == 0 || e.y == 17) e = uint2(17 - e.x, clamp(e.y, 1u, 16u));
+        rays[q] = (e.y - 1) * 16 + e.x - 1;
+    }
+    float2 whole;
+    world_depth.GetDimensions(whole.x, whole.y);
+    [loop] for (uint k = 0; k < 8; k++) {
+        int3 off = int3(k >> 2, k >> 1 & 1, k & 1), c = int3(floor(spot)) + off;
+        uint w = world_word(c, level, n), tile = w & 0x1ffff;
+        if (w == ~0u || (w >> 29 & 1) != 0) continue;
+        bool no_room = (w & 0x9ffe0000u) == 0;
+        // (Beside a room's own surface those outdoors stand behind its wall; beside any other, in a doorway, they count.)
+        if (no_room && room) continue;
+        float3 x = world_place(level, c), to = x - seen_from, trio = lerp(1 - share, share, float3(off));
+        float weight = trio.x * trio.y * trio.z * max(dot(normalize(x - from), h), 0);
+        if (weight < 0.005) continue;
+        if (no_room || tile >= 4096) { all_of += weight; continue; }
+        if (!world_ours(world_name(level, x))) { all_of += weight; continue; }
+        float far = length(to);
+        float2 v = world_texel(-to / max(far, 1e-6)) * 16 + 0.5;
+        float2 corner = float2(tile & 127, tile >> 7) * 18;
+        // (In view by all four of the distances the place lies between: by a part of them a bright room shows through a wall.)
+        if (any(world_depth.GatherRed(mirror_four, (corner + min(floor(v), 16) + 1) / whole) < far)) continue;
+        all_of += weight;
+        uint4 four = world_light.GatherRed(mirror_four, (corner + floor(t) + 1) / whole);
+        [unroll] for (q = 0; q < 4; q++) {
+            // (Where its ray that way left the tree, what it holds is no light of anything.)
+            if ((world_hits.Load(tile * 32 + (rays[q] >> 5) * 4) >> (rays[q] & 31) & 1) != 0) continue;
+            sum += weight * parts[q] * un_e5(four[q]);
+            good += weight * parts[q];
+        }
+    }
+    return good > 0 && all_of > 1e-4 ? float4(sum / good, good / all_of) : 0;
+}
+// Whether water there is outdoors (`water_outdoors` of `crate::ambient`).
+bool mirror_outdoors(uint2 at, uint2 size)
+{
+    uint g = mirror_rooms[at].g;
+    if ((g & 8) != 0) return false;
+    if (!((g & 3) == 1 || (g & 7) == 2 || (g & 0x43) == 0x41)) return true;
+    int step = max(int(size.y) / 24, 1);
+    int2 most = int2(size) - 1, a = int2(at);
+    [unroll] for (int i = 1; i <= 3; i++) {
+        int s = step * i;
+        if (((mirror_rooms[clamp(a + int2(s, 0), 0, most)].g | mirror_rooms[clamp(a - int2(s, 0), 0, most)].g
+            | mirror_rooms[clamp(a + int2(0, s), 0, most)].g | mirror_rooms[clamp(a - int2(0, s), 0, most)].g) & 8) != 0) return false;
+    }
+    return true;
+}
+
+[numthreads(8, 8, 1)]
+void world_mirror(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= width || id.y >= height) return;
+    uint ray = mirror_rays[id.xy];
+    // No ray was sent: nothing there reflects.
+    if ((ray & 0x20000000u) != 0) { mirror_light[id.xy] = 0; return; }
+    float2 uv = (float2(id.xy) + 0.5) / float2(width, height);
+    float4 was = mirror_light[id.xy];
+    if (any((asuint(was.rgb) & 0x7f800000u) == 0x7f800000u)) was = 0;
+    uint2 size = 0;
+    if ((mirror_flags & MIRROR_WATER_MARKS) != 0) mirror_rooms.GetDimensions(size.x, size.y);
+    uint2 at = min(uint2(uv * size), max(size, 1u) - 1);
+    [branch] if ((mirror_flags & MIRROR_WATER) != 0 && (size.x == 0 || mirror_outdoors(at, size))) { mirror_light[id.xy] = was; return; }
+    bool room = size.x != 0 && (mirror_rooms[at].g & stencil_bits) != 0;
+    float4 got = 0;
+    [branch] if ((ray >> 30) != 1) {
+        float3 px = float3(uv.x * 2 - 1, 1 - uv.y * 2, 1);
+        float3 from = float3(dot(asfloat(world_list.Load3(0x10)), px), dot(asfloat(world_list.Load3(0x1c)), px), dot(asfloat(world_list.Load3(0x28)), px));
+        float2 o = float2(ray & 0xfff, ray >> 12 & 0xfff) * (2.0 / 4095) - 1;
+        float3 h = float3(o, 1 - abs(o.x) - abs(o.y));
+        float over = saturate(-h.z);
+        h.xy += float2(h.x >= 0 ? -over : over, h.y >= 0 ? -over : over);
+        h = normalize(h);
+        float3 way = normalize(from);
+        way -= 2 * dot(way, h) * h;
+        got = mirror_probes(from * mirror_deep[id.xy], h, way, room);
+        // The probes' picture is over the record's third word (k), the reflections' over its first (c).
+        got.rgb *= asfloat(world_args.Load(8)) * asfloat(world_args.Load(4));
+        if (!all(got.rgb < 1e30)) got = 0;
+    }
+    float3 light = got.rgb;
+    [branch] if (got.w < 1) light = lerp(mirror_before(was.rgb, uv, room), light, got.w);
+    mirror_light[id.xy] = float4(light, was.a);
 }

@@ -595,7 +595,7 @@ float4 kept_end(float3 from, float3 d, int3 origin, out uint what) {
             break;
         }
         uint w = occ.Load(cell);
-        lost = lost || w == OCC_UNSEEN;
+        lost = lost || OCC_NOT_SEEN(w);
         if (w == OCC_SOLID) {
             if (lost) { what = KEPT_HIDDEN; return 0; }
             what = KEPT_BLOCKED;

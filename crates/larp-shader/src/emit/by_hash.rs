@@ -441,6 +441,65 @@ const STATED_WAVE64: &[u64] = include!("by_hash/stated_wave64.rs");
 /// them lost the card. Why these: with the entries.
 const FIRE_LISTS: &[u64] = include!("by_hash/fire_lists.rs");
 
+/// The programs of the far scenery's lists, with the byte offset of an instruction
+/// ([`Lowering::meets_before`]). On a host whose widest waves are 32 lanes the two halves of such a
+/// group meet where group memory hands a value on, but without order for the buffers: the last
+/// group of a batch could read counts that lack another's adds. And the half that comes later could
+/// read a count the other has already replaced, and mark entries that should be drawn. So their
+/// meetings order the views too, and they meet once more between the marks and the counts. A host
+/// with waves of 64 runs the group as the console does and gets nothing. Only with
+/// [`far_trees_meet`].
+///
+/// The first of the two was found by manupa14 and larp (50e7f89c7), the second by larp (ef8cd8579).
+const FAR_TREES: &[(u64, u32)] = include!("by_hash/far_trees.rs");
+
+/// CS_CollapseHistogramSlices64, how finely the water's surface is cut up: 32 threads add up 64
+/// slices in six steps, each from what other threads stored in the step before. The console's one
+/// wave waits there for its stores alone (`s_waitcnt_vscnt`, with no `s_barrier`), which the
+/// translation leaves out ([`crate::ir`]). The group meets with its views ordered before the
+/// instructions behind these waits. Only with [`water_sums_meet`].
+///
+/// What such a wait stands for was found by larp (ef8cd8579) and Mandy (7260e9967).
+const WATER_SUMS: (u64, &[u32]) = (0x6d3b_a582_b26a_ca9e, &[0x78, 0xD0, 0x128, 0x180, 0x1D8]);
+
+/// `LARP_FAR_TREES_MEET=1`: [`FAR_TREES`]. Off by default.
+fn far_trees_meet() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MEETS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FAR_TREES_MEET").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `LARP_WATER_SUMS_MEET=1`: [`WATER_SUMS`]. Off by default.
+fn water_sums_meet() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MEETS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_WATER_SUMS_MEET").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: both switches above, whatever the variables say.
+    pub(super) static TEST_MEETS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: the details of any program.
+    pub(super) static TEST_LOWERING: std::cell::Cell<Option<Lowering>> = const { std::cell::Cell::new(None) };
+}
+
+/// Where the group of program `h` meets besides the title's barriers, and whether every meeting of
+/// it orders the views ([`Lowering::meets_before`], [`Lowering::meetings_order_views`]).
+/// `widest_32`: the host's widest waves are 32 lanes.
+fn meetings_of(h: u64, far_trees: bool, water_sums: bool, widest_32: bool) -> (&'static [u32], bool) {
+    if let Some(e) = FAR_TREES.iter().find(|e| far_trees && widest_32 && e.0 == h) {
+        return (std::slice::from_ref(&e.1), true);
+    }
+    (if water_sums && h == WATER_SUMS.0 { WATER_SUMS.1 } else { &[] }, false)
+}
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -472,14 +531,26 @@ pub(super) struct Lowering {
     pub fire_lists: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
+    /// The byte offsets of instructions before which the whole group waits with its views in order,
+    /// where every thread is shown to come by once (`lower::Lower::meeting_places`); elsewhere the
+    /// views are fenced and nobody waits.
+    pub meets_before: &'static [u32],
+    /// The meetings of two host waves that are one console wave order the views too.
+    pub meetings_order_views: bool,
 }
 
 /// The lowering details of the program in `c`.
 pub(super) fn lowering(c: &Container) -> Lowering {
+    #[cfg(test)]
+    if let Some(l) = TEST_LOWERING.get() {
+        return l;
+    }
     lowering_of(hash(c))
 }
 
 fn lowering_of(h: u64) -> Lowering {
+    let (meets_before, meetings_order_views) =
+        meetings_of(h, far_trees_meet(), water_sums_meet(), super::lower::host_widest_32());
     Lowering {
         alike: ALIKE.contains(&h),
         halves: HALF_WAVE_LDS.contains(&h),
@@ -497,6 +568,8 @@ fn lowering_of(h: u64) -> Lowering {
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
+        meets_before,
+        meetings_order_views,
     }
 }
 
@@ -518,6 +591,8 @@ thread_local! {
             stated_wave64: false,
             fire_lists: false,
             uint_buffer: None,
+            meets_before: &[],
+            meetings_order_views: false,
         }) };
 }
 
@@ -754,7 +829,8 @@ pub fn rules_for_code(container: &[u8], code: Option<(usize, u64)>) -> [u8; 32] 
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds, cube_array,
-            legacy_zero, kept_loops, stated_wave64, fire_lists, uint_buffer,
+            legacy_zero, kept_loops, stated_wave64, fire_lists, uint_buffer, meets_before,
+            meetings_order_views,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -790,6 +866,11 @@ pub fn rules_for_code(container: &[u8], code: Option<(usize, u64)>) -> [u8; 32] 
         }
         if fire_lists {
             f.u64(15);
+        }
+        if !meets_before.is_empty() || meetings_order_views {
+            f.u64(16);
+            f.bool(meetings_order_views);
+            f.list(meets_before, |f, &at| f.u32(at));
         }
         any = true;
     }

@@ -6756,6 +6756,13 @@ impl State {
         {
             self.after_foreign(list);
         }
+        // The shade of vehicles and people in that light, for the picture alone (`LARP_BODY_SHADE`).
+        if resolves
+            && let Some(stage) = p.stages.first()
+            && crate::screenprobes::body_shade_dispatched(list, &self.shared_too(p, stage))
+        {
+            self.after_foreign(list);
+        }
         // The picture's light for the probes, where the title's own upscaler runs (`crate::screenprobes`).
         if let Some(stage) = p.stages.first()
             && crate::screenprobes::own_upscaler(&stage.shader.hash)
@@ -11396,6 +11403,13 @@ impl State {
             if let Some(stage) = p.stages.first()
                 && crate::screenprobes::history_fill_after(&stage.shader.hash)
                 && crate::screenprobes::history_fill_dispatched(list, &self.table_views(p, true))
+            {
+                self.after_foreign(list);
+            }
+            // The shade of vehicles and people in that light, for the picture alone (`LARP_BODY_SHADE`).
+            if resolves
+                && let Some(stage) = p.stages.first()
+                && crate::screenprobes::body_shade_dispatched(list, &self.shared_too(p, stage))
             {
                 self.after_foreign(list);
             }

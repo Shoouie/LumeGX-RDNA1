@@ -1,4 +1,4 @@
-//! The launcher's other services: the last crash and its report on GitHub, the logs' zip, the
+//! The launcher's other services: the last crash, the logs' zip, the
 //! saves of a LumeGX folder beside this one, the shader cache, NVIDIA's shader heap.
 
 use std::path::{Path, PathBuf};
@@ -204,7 +204,8 @@ const PANIC: &str = "larp: panic on thread ";
 /// What the record at `at` (its `unix time` line) says ended the run. A panic has its place on that
 /// line and its message on the next. One that nothing catches ends the run as an exception, which is
 /// recorded behind it by its number alone: the panic of the same process says why.
-/// (For the launcher's own window: a message may name a player's folder, so it goes into no link and no report.)
+/// (For the launcher's own window: a message may name a player's folder, so it goes only with `crashes.log`, where `zip-logs`
+/// takes the Windows user's name out.)
 fn what_ended(lines: &[&str], at: usize) -> String {
     let said = |at: usize| lines.get(at + 1).map_or("", |l| l.trim());
     let process = |at: usize| lines[at].strip_prefix("unix time ")?.split_once(", process ")?.1.split([',', ' ']).next();
@@ -263,116 +264,12 @@ fn newest_in(text: &str) -> Option<Crash> {
     None
 }
 
-/// `text` percent-encoded as .NET's `Uri.EscapeDataString` does (unreserved characters kept).
-pub fn escape(text: &str) -> String {
-    let mut out = String::new();
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
-/// The project's bug report form (`.github/ISSUE_TEMPLATE`), whose fields a link can fill by id.
-const REPORT_FORM: &str = "bug_report.yml";
-
-/// The address of the project's bug report form, filled in with what the launcher knows: the
-/// version, `card` and `system` (see [`crate::system::report_lines`]) and, after a crash, the
-/// crash (`crash`, with its time as shown), and the fetched DLLs found replaced (`dlls`, see
-/// [`crate::deps::report_line`]; left out when empty). The rest stays for the player: what
-/// happens (the form's list), what they were doing, and the zip, which a link cannot carry.
-///
-/// A lost card's line can have over 10,000 characters, and GitHub takes no link much over 8,000: the
-/// crash is cut to [`WHAT_MOST`], and further until the whole link fits [`LINK_MOST`]; `short`, the
-/// second try, fits [`SHORT_MOST`].
-pub fn report(crash: Option<(&Crash, &str)>, version: &str, card: &str, system: &str, dlls: &str) -> Report {
-    let link = |limit: usize| {
-        let (mut most, mut fields) = (WHAT_MOST, FIELD_MOST);
-        loop {
-            let url = report_link(crash, most, fields, version, card, system, dlls);
-            if url.len() <= limit || fields < 5 {
-                return url;
-            }
-            if most >= 50 { most = most * 3 / 4 } else { fields = fields * 3 / 4 }
-        }
-    };
-    let crash = crash.map_or(String::new(), |(c, when)| format!("The game closed with an error ({when}):\n{}\n\n", cut_at_word(&c.what, SAID_MOST).0));
-    let mut text = crash;
-    for (name, value) in [("LumeGX", version), ("Card", card), ("System", system), ("DLLs", dlls)] {
-        if !value.trim().is_empty() {
-            text.push_str(&format!("{name}: {}\n", cut_at_word(value, FIELD_MOST).0));
-        }
-    }
-    Report { url: link(LINK_MOST), short: link(SHORT_MOST), text }
-}
-
-/// A bug report as links to the project's form, and as text for a player whose browser opens neither.
-pub struct Report {
-    pub url: String,
-    pub short: String,
-    pub text: String,
-}
-
-/// Opens the report's link by `open`, which says whether Windows took it, and the short one if it did
-/// not. False: neither opened, and the player is shown the text.
-pub fn open_report(report: &Report, mut open: impl FnMut(&str) -> bool) -> bool {
-    open(&report.url) || (report.short != report.url && open(&report.short))
-}
-
-/// The most characters of a crash's line in the report's link, and of each of its other fields.
-const WHAT_MOST: usize = 1_500;
-const FIELD_MOST: usize = 200;
-/// The most characters of the whole link, encoded.
-const LINK_MOST: usize = 6_000;
-/// The same of the short one: what `ShellExecuteW` takes of an address on any Windows is about 2,083.
-const SHORT_MOST: usize = 2_000;
-/// The most characters of a crash's line in the text shown.
-const SAID_MOST: usize = 600;
-
-/// `text` up to `most` characters, cut behind a word; whether it was cut.
-fn cut_at_word(text: &str, most: usize) -> (&str, bool) {
-    let Some((end, _)) = text.char_indices().nth(most) else { return (text, false) };
-    let head = &text[..end];
-    // (A word that fills half of it is cut itself.)
-    let at = head.rfind(char::is_whitespace).filter(|&at| at >= end / 2).unwrap_or(end);
-    (head[..at].trim_end(), true)
-}
-
-fn report_link(crash: Option<(&Crash, &str)>, most: usize, fields: usize, version: &str, card: &str, system: &str, dlls: &str) -> String {
-    let mut url = format!("{}/issues/new?template={REPORT_FORM}", crate::paths::REPO_URL);
-    let mut field = |id: &str, value: &str| {
-        if !value.trim().is_empty() {
-            url.push_str(&format!("&{id}={}", escape(value)));
-        }
-    };
-    let [version, card, system, dlls] = [version, card, system, dlls].map(|f| cut_at_word(f, fields).0);
-    if let Some((crash, when)) = crash {
-        let mut what = crash.what.trim_start();
-        if what.get(..5).is_some_and(|w| w.eq_ignore_ascii_case("larp:")) {
-            what = what[5..].trim_start();
-        }
-        let title: String = format!("[Bug] Crash: {what}").chars().take(fields.min(120)).collect();
-        field("title", &title);
-        let (said, cut) = cut_at_word(&crash.what, most);
-        let more = if cut { "\n(Cut here for the link. The full text is in `crashes.log`, in the logs' zip.)\n" } else { "" };
-        field("what", &format!("The game closed with an error ({when}):\n\n```\n{said}\n```\n{more}\nWhat I was doing: "));
-    }
-    field("version", version);
-    field("card", card);
-    field("system", system);
-    field("dlls", dlls);
-    url
-}
-
 /// The logs' zip that `larp.exe zip-logs` makes now; none when it made none.
 ///
 /// It says where it put the zip (`Logs zipped (… KB, …): <path>`), which is `logs` or, with no
 /// `logs` folder, the game folder itself; with no logs at all it makes an empty zip and says
 /// "No log files found yet.". The zip is taken from that line, so that a failed run, or one with
-/// nothing to zip, does not hand an older zip from `logs` to a new report. An older `larp.exe`
+/// nothing to zip, does not give an older zip from `logs` for a new one. An older `larp.exe`
 /// that says nothing: the newest zip in `logs`, if made by this run.
 pub fn make_log_zip(layer: &Layer) -> Option<PathBuf> {
     use std::os::windows::process::CommandExt;
@@ -699,6 +596,15 @@ pub fn is_gpu_crash(what: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// No page is opened for a report: a crash's own words may name a player's folder.
+    #[test]
+    fn nothing_here_links_to_a_new_issue() {
+        let needle = concat!("issues", "/new");
+        for file in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap().flatten().filter(|f| f.path().is_file()) {
+            assert!(!String::from_utf8_lossy(&std::fs::read(file.path()).unwrap()).contains(needle), "{:?}", file.path());
+        }
+    }
+
     /// The error of a run that never came up is the last run's, not that of one before it.
     #[test]
     fn a_restart_that_failed_is_read_from_the_log() {
@@ -778,7 +684,7 @@ mod tests {
     fn the_zip_is_the_one_zip_logs_says_it_made() {
         let said = "in the zip: logs/play.log\nLogs zipped (12 KB, Windows username stripped): C:\\Games\\LumeGX\\logs\\larp-logs-5.zip\n";
         assert_eq!(zip_made(said), Made::Zip(PathBuf::from("C:\\Games\\LumeGX\\logs\\larp-logs-5.zip")));
-        // No logs: an empty zip is made, and it is no report's zip.
+        // No logs: an empty zip is made, and it is not taken.
         let said = "No log files found yet.\nLogs zipped (1 KB, Windows username stripped): C:\\x\\larp-logs-6.zip\n";
         assert_eq!(zip_made(said), Made::Empty);
         assert_eq!(zip_made(""), Made::Unsaid);
@@ -927,76 +833,6 @@ mod tests {
     }
 
     #[test]
-    fn a_crash_report_fills_the_form() {
-        let c = Crash { when: 0, what: "larp: unhandled exception 0x80000003".into(), files: Vec::new(), unopened: None, memory: None, foreign: None, next: None };
-        let url = report(Some((&c, "08/12/2026 12:00")), "1.5.6", "AMD Radeon RX 7800 XT, 16 GB", "32 GB, Windows 11 24H2 (26100)", "").url;
-        assert!(url.starts_with("https://github.com/gabztoo/LumeGX-RDNA1/issues/new?template=bug_report.yml&title=%5BBug%5D%20Crash%3A%20unhandled%20exception%200x80000003&what="));
-        assert!(url.contains("%60%60%60%0Alarp%3A%20unhandled%20exception%200x80000003%0A%60%60%60"));
-        assert!(url.contains("&version=1.5.6&card=AMD%20Radeon%20RX%207800%20XT%2C%2016%20GB&system=32%20GB%2C%20Windows%2011"));
-        assert_eq!(escape("a b~é"), "a%20b~%C3%A9");
-    }
-
-    /// A lost card's line lists every command list the card had: over 8,000 characters.
-    #[test]
-    fn a_long_crash_line_still_makes_a_link_that_opens() {
-        let lists: Vec<String> = (0..560).map(|i| format!("\"0/{} 5567{:02}:{}\"", i % 40 + 2, i / 34, i % 34)).collect();
-        let line = |reason: &str| {
-            format!(
-                "larp: host GPU failure: host GPU device removed, first met by thread 20268 \"larp-card-asked\", where no frame had begun for 13.7 s; \
-                 page fault at 0x10f000; device removed: {reason} (0x887A0006); breadcrumbs (done/count, submission:list) [{}]; a list stopped at command 66 of 365",
-                lists.join(", ")
-            )
-        };
-        let long = "a very long name ".repeat(60);
-        for what in [line("The GPU will not respond to more commands"), line(&"ГПУ не отвечает 応答しません ".repeat(80)), "x".repeat(20_000)] {
-            assert!(what.len() > 8_000);
-            let c = Crash { when: 0, what, files: Vec::new(), unopened: None, memory: None, foreign: None, next: None };
-            let url = report(Some((&c, "24/12/2026 19:46")), "1.0.15", "AMD Radeon RX 5600 XT, 6 GB", &long, &long).url;
-            assert!(url.len() <= LINK_MOST, "{}", url.len());
-            assert!(url.contains("Cut%20here%20for%20the%20link") && url.contains("What%20I%20was%20doing") && url.contains("&version=1.0.15&card="), "{url}");
-        }
-        assert_eq!(cut_at_word("one two three", 9), ("one two", true));
-        assert_eq!(cut_at_word("one two", 7), ("one two", false));
-        // A short one is whole, with no word about a cut.
-        let c = Crash { when: 0, what: "larp: unhandled exception 0xc0000005 at x (read 0x0: nothing mapped there)".into(), files: Vec::new(), unopened: None, memory: None, foreign: None, next: None };
-        assert!(!report(Some((&c, "now")), "1.0.15", "", "", "").url.contains("Cut%20here"));
-    }
-
-    /// What Windows refuses is tried once more by a short link, then told by text. Nothing is opened here.
-    #[test]
-    fn a_link_windows_refuses_is_tried_short_and_then_shown() {
-        for what in ["larp: host GPU failure: a list stopped at command 66 ".repeat(200), "応答しません ГПУ ".repeat(2_000)] {
-            let c = Crash { when: 0, what, files: Vec::new(), unopened: None, memory: None, foreign: None, next: None };
-            let wide = "名前".repeat(400);
-            let r = report(Some((&c, "24/12/2026 19:46")), "1.0.15", &wide, &wide, &wide);
-            assert!(r.short.len() <= SHORT_MOST && r.url.len() <= LINK_MOST && r.short.len() < r.url.len(), "{} {}", r.short.len(), r.url.len());
-            assert!(r.short.contains("template=bug_report.yml&title=") && r.short.contains("&version=1.0.15"));
-            assert!(r.text.chars().count() < 1_500 && r.text.contains("LumeGX: 1.0.15\n"));
-            // (Whether each try is taken: how many are made, and the answer.)
-            for (taken, tries, opened) in [([true, true], 1, true), ([false, true], 2, true), ([false, false], 2, false)] {
-                let mut asked = Vec::new();
-                let done = open_report(&r, |url| {
-                    asked.push(url.to_owned());
-                    taken[asked.len() - 1]
-                });
-                assert_eq!((asked.len(), done), (tries, opened));
-                assert_eq!(asked, [r.url.clone(), r.short.clone()][..tries]);
-            }
-        }
-        // A link that is short already is not tried twice.
-        let r = report(None, "1.0.15", "AMD Radeon RX 5700 XT, 8 GB", "", "");
-        let mut tries = 0;
-        assert!(!open_report(&r, |_| { tries += 1; false }) && tries == 1);
-        assert_eq!(r.text, "LumeGX: 1.0.15\nCard: AMD Radeon RX 5700 XT, 8 GB\n");
-    }
-
-    #[test]
-    fn a_report_without_a_crash_leaves_the_story_to_the_player() {
-        let url = report(None, "1.0.9", "AMD Radeon RX 5700 XT, 8 GB", "", "").url;
-        assert_eq!(url, "https://github.com/gabztoo/LumeGX-RDNA1/issues/new?template=bug_report.yml&version=1.0.9&card=AMD%20Radeon%20RX%205700%20XT%2C%208%20GB");
-    }
-
-    #[test]
     fn the_cache_is_emptied_and_its_files_counted() {
         let home = std::env::temp_dir().join(format!("larp-clear-cache-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
@@ -1014,11 +850,5 @@ mod tests {
         assert!(home.join("cache").is_dir());
         assert_eq!(std::fs::read_dir(home.join("cache")).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&home);
-    }
-
-    #[test]
-    fn replaced_dlls_go_into_their_own_field() {
-        let url = report(None, "1.0.9", "", "", "FSR: amd_fidelityfx_upscaler_dx12.dll (another build)").url;
-        assert!(url.ends_with("&version=1.0.9&dlls=FSR%3A%20amd_fidelityfx_upscaler_dx12.dll%20%28another%20build%29"), "{url}");
     }
 }

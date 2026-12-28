@@ -4,10 +4,32 @@ A good report is one zip plus a few lines of context. The zip alone often
 cannot say which LumeGX version made it, what PC it ran on, or where in the
 game the problem happened — those lines are what turn a log into a fix.
 
+## Sending them from the launcher
+
+The launcher can send the logs to the LumeGX team by itself:
+
+- **Automated logs** (off until you say yes, on Home or under **Tools**): after
+  each session.
+- **After a crash**, while automated logs are off, it asks once: **Send this
+  time** (now, and not again), **Always send** (turns automated logs on) or
+  **No**. Nothing is sent without your yes, and nothing if the game has been
+  started again since. If another session ran after the crash, it does not ask. **Do not ask again** ends the
+  question; **Tools → Ask to send the logs after a crash** brings it back.
+
+Sent is the whole zip described below: the last session, the logs kept of up to
+three earlier ones that ended badly, all of `crashes.log` and your settings. With
+it goes a short `about.txt`: the versions of
+LumeGX and the launcher, your graphics card, processor, memory and Windows
+version, how the session ended, and the file names of DLLs of FSR, DLSS, XeSS or
+Direct3D that were replaced by another build. Your Windows user and computer
+names are taken out. Nothing is sent while you play. It is kept for 7 days.
+
+To get help from somebody, on Discord or GitHub, make the zip yourself:
+
 ## The 30-second version
 
-1. **Zip before you relaunch.** In the launcher: **Tools → Report a problem**
-   (after a crash it also offers this when it next opens). Or run
+1. **Zip before you relaunch.** In the launcher: **Tools → Save logs as ZIP**.
+   Or run
    `larp.exe zip-logs` from `Larp\bin\`. The zip lands in `Larp\logs\` as
    `larp-logs-<timestamp>.zip`.
 2. **Attach the zip** and fill in the template at the bottom of this page:
@@ -24,7 +46,7 @@ game the problem happened — those lines are what turn a log into a fix.
 
 ## What is in the zip
 
-`zip-logs` (and **Report a problem**, which runs it) packs:
+`zip-logs` (and **Save logs as ZIP**, which runs it) packs:
 
 | In the zip | What it tells us |
 |---|---|
@@ -87,7 +109,7 @@ Get-ChildItem -Recurse -File | Select-String -SimpleMatch 'your-username','your-
 No matches is what you want. If something personal slipped through, do not
 post that zip publicly — say so in the report and ask for a private way to
 send it. And never hand-zip the raw log files yourself: that skips the
-stripping entirely. Always use **Report a problem** / `zip-logs`.
+stripping entirely. Always use **Save logs as ZIP** / `zip-logs`.
 
 ## Capturing a crash or "device removed"
 

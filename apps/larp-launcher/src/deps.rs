@@ -143,8 +143,8 @@ pub fn all_swapped(bin: &Path) -> Vec<(Set, Swap)> {
     [Set::Agility, Set::Fsr, Set::Dlss, Set::Xess].into_iter().filter_map(|s| swapped(bin, s).map(|w| (s, w))).collect()
 }
 
-/// The bug report form's "replaced components" line for `swaps` (see [`all_swapped`]), empty when
-/// there are none: "FSR: amd_fidelityfx_upscaler_dx12.dll (another build); ...".
+/// What an upload says of replaced components (`crate::support::About`), for `swaps` (see [`all_swapped`]), empty when
+/// there are none. Names from the tables above only, nothing read from the PC: "FSR: amd_fidelityfx_upscaler_dx12.dll (another build); ...".
 pub fn report_line(swaps: &[(Set, Swap)]) -> String {
     swaps
         .iter()

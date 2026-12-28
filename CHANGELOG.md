@@ -112,6 +112,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **The menu language *Automatic* now follows Windows** (by WikiDu). It gave the `F10` menu English on every PC. If your Windows is in another language that LumeGX has, `F10` is in that language after this update. A language you picked, in the launcher or in `F10`, stays.
 - **On cards with less than 7 GB, the launcher and `F10` say what takes the card's memory:** frame generation, and the upscaler's modes with the largest pictures. The note stands beside the choice. No setting is changed by it.
 - **The launcher says whether ReBAR (Resizable BAR) is in use**, on the Game page under Status, as the last session found it. Where it is not, a line says what it needs: the BIOS and the graphics driver, or on Windows before 24H2 Windows' Developer Mode, with a button to its page. Cards that may not support it, and another program's file beside LumeGX, have their own line. This takes the place of the line about Developer Mode. LumeGX changes nothing in Windows.
+- **After a crash the launcher asks whether to send the logs to the LumeGX team**, in place of a report on GitHub. It asks once for each crash, and only where automated logs are off: *Send this time* sends your logs once (the last sessions, settings and crash notes), *Always send* turns automated logs on, *No* sends nothing. *Do not ask again* ends it, and a switch in *Tools* brings it back.
+- **The logs sent name the DLLs of FSR, DLSS, XeSS and Direct3D that were replaced by another build**, by file name only.
+- ***Report a problem* is now *Save logs as ZIP*.** It makes the zip and shows it, and opens no page.
 
 #### Added
 - **The launcher says when the shader cache has become large**, and can remove only the shaders this version no longer needs. The next start takes no longer for it.

@@ -116,6 +116,10 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("logs_sent", "0"),
     // "answered" once the player has said yes or no to automated logs (see `App::answer_logs`).
     ("logs_notice", ""),
+    // The one session the player said "Send this time" to after a crash (see `support::once`).
+    ("logs_once", ""),
+    // Whether a crash is asked about where automated logs are off.
+    ("crash_ask", "on"),
     // The experimental driver extension (see `rdnative`), and its caution accepted.
     ("rdnative", "off"),
     ("rdnative_agreed", "off"),
@@ -136,7 +140,7 @@ pub const DENSITY_STEPS: &[&str] = &["0%", "10%", "25%", "40%", "50%", "65%", "7
 /// The keys a Reset (`play::reset`) leaves; it puts the others back to their defaults: every choice of the pages (the game folder is
 /// kept by the caller) but the language, as its question says; the hidden keys are not touched. Nor is the player's answer about
 /// automated logs, nor a Discord profile turned off: a Reset must not turn them back on.
-pub const RESET_KEEPS: &[&str] = &["music", "music_volume", "music_cap", "game_dir", "language", "nv_heap", "nv_heap_crash", "update_check", "auto_install", "update_skip", "update_done", "saves_import", "crash_seen", "full_told", "driver_told", "texture_step", "share_logs", "install_id", "logs_sent", "logs_notice", "discord", "game_seen", "rdnative_agreed", "rdnative_ran", "rdnative_lost", "rdnative_looked", "rdnative_newest"];
+pub const RESET_KEEPS: &[&str] = &["music", "music_volume", "music_cap", "game_dir", "language", "nv_heap", "nv_heap_crash", "update_check", "auto_install", "update_skip", "update_done", "saves_import", "crash_seen", "full_told", "driver_told", "texture_step", "share_logs", "logs_once", "crash_ask", "install_id", "logs_sent", "logs_notice", "discord", "game_seen", "rdnative_agreed", "rdnative_ran", "rdnative_lost", "rdnative_looked", "rdnative_newest"];
 
 /// Keys of earlier launchers that nothing reads any more: a file that has them loads as without
 /// them, and the next save leaves them out (they are not kept as another launcher's options).
@@ -425,6 +429,7 @@ mod tests {
         s.set("pipelines_at_menu", "on");
         assert_eq!(s.get("share_logs"), "off", "automated logs are off until the player says yes");
         s.set("logs_notice", "answered");
+        s.set("crash_ask", "off");
         assert!(s.on("discord"), "on without a word from the player");
         s.set("discord", "off");
         s.set("language", "pt-BR");
@@ -434,6 +439,7 @@ mod tests {
         assert!(!s.on("discord"), "a Reset does not put a profile turned off back on Discord");
         assert_eq!(s.get("share_logs"), "off", "a Reset does not turn automated logs on");
         assert_eq!(s.get("logs_notice"), "answered", "nor ask again");
+        assert_eq!(s.get("crash_ask"), "off", "nor after a crash");
         assert_eq!(s.get("upscaler"), "fsr balanced");
         assert_eq!(s.get("language"), "pt-BR", "the question says it is kept");
         assert_eq!(s.get("crash_seen"), "42");

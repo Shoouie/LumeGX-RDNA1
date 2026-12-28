@@ -654,7 +654,7 @@ fn windows_text(product: &str, release: &str, build: &str) -> String {
     name
 }
 
-/// The bug report form's "graphics card" and "CPU, RAM and Windows" lines for `hw`:
+/// An upload's "graphics card" and "CPU, RAM and Windows" lines for `hw`:
 /// ("AMD Radeon RX 5700 XT, 8 GB", "AMD Ryzen 7 5800X, 32 GB, Windows 10 Pro 21H2 (19044)").
 /// The driver's version is left for the player: AMD's own number is not the one they know. Under
 /// Wine or Proton the second says so at its end: the Windows named there is not a real one.

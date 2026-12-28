@@ -174,7 +174,7 @@ Match the **`+0x...`** offset after `dll` to the table below:
 
 If your issue isn't solved above, bundle your logs safely in one click (this **automatically strips your Windows username** from all paths!):
 
-1. Open **PowerShell** or **Command Prompt** and run:
+1. In the launcher: **Tools → Save logs as ZIP**. Or open **PowerShell** or **Command Prompt** and run:
    ```powershell
    & "C:\path\to\Larp\bin\larp.exe" zip-logs
    ```

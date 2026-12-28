@@ -2317,6 +2317,11 @@ impl App {
             if now != was {
                 self.answer_logs(now);
             }
+            if !now {
+                self.pad(ui);
+                let row = slot(ui, 70.);
+                self.switch(ui, row, "crash_ask", "crash_ask", "crash_ask_note", "\u{e7ba}");
+            }
         }
         if matches!(
             act,
@@ -2334,7 +2339,7 @@ impl App {
                     paths::open(&d.display().to_string());
                 }
             }
-            "zip" => self.report(None),
+            "zip" => self.save_zip(),
             "cache" => {
                 if stops {
                     self.cache_stop.store(true, std::sync::atomic::Ordering::Relaxed);

@@ -1839,6 +1839,9 @@ fn removal_lines() -> (Vec<String>, crate::lastword::Places) {
     lines.push(format!("device removal: {}", crate::cardtrail::line()));
     lines.push(format!("device removal: {}", removal_context()));
     lines.extend(crate::lastchanges::lines());
+    lines.extend(crate::lastchanges::SKY.line(now_us()));
+    lines.extend(crate::rt::past_said().map(|line| format!("device removal: {line}")));
+    lines.extend(crate::rt::checked_said().map(|line| format!("device removal: {line}")));
     lines.extend(crate::passgate::EARLY.text(true).map(|text| format!("device removal: {text}")));
     (lines, places)
 }

@@ -126,7 +126,7 @@ fn changed(tile: &[u32]) -> Option<(usize, [u32; 4])> {
 }
 
 /// Once a second.
-pub(crate) fn second() {
+pub(super) fn second() {
     static WATCH: Mutex<Option<Option<Watch>>> = Mutex::new(None);
     let (Some(Zeros(Some(heap))), Some(host)) = (ZERO_HEAP.get(), crate::host::host()) else { return };
     let mut watch = WATCH.lock().unwrap_or_else(|e| e.into_inner());

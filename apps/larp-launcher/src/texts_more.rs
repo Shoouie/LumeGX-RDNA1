@@ -3,7 +3,7 @@
 //! key, as `texts.rs`'s own; the second (`_INLINE`) by the English of a text written in the code.
 //! Machine translated, not yet read by a native speaker. A text missing here shows in English.
 #![allow(clippy::all)]
-pub static FR: [(&str, &str); 424] = [
+pub static FR: [(&str, &str); 444] = [
     ("achievement_popup", "Notification en jeu"),
     ("achievement_popup_note", "Affiche une notification sonore par-dessus le jeu quand un succès se déverrouille. Ils sont conservés même si ceci est désactivé."),
     ("agility_missing", "manquant (requis)"),
@@ -186,8 +186,11 @@ pub static FR: [(&str, &str); 424] = [
     ("m_mfg_missing", "MFG Unlocker est activé, mais son winmm.dll est absent : il ne fait donc rien.\n\nPlacez winmm.dll dans ce dossier, ou désactivez MFG Unlocker :\n{0}\n\nLancer quand même ?"),
     ("m_no_layer", "larp.exe est introuvable."),
     ("m_no_zip", "Aucun zip créé (pas encore de journaux ?)."),
+    ("m_not_saved", "Vos réglages n'ont pas pu être enregistrés :\n\n{0}\n\nLe fichier précédent est intact. Fermez les autres programmes qui l'ont ouvert et vérifiez qu'il reste de la place sur le disque et que le dossier est accessible en écriture. Le lanceur réessaie au prochain changement."),
     ("m_nv_heap", "Votre carte NVIDIA garde les shaders compilés dans un tas de 512 Mo par défaut, trop petit pour ce jeu : il peut planter avec \"Device Lost\" (0x887A0005) au bout d'un moment.\n\nLumeGX peut le régler sur 2048 Mo, pour larp.exe uniquement. Windows demandera votre autorisation.\n\nLe faire maintenant ? (Non : la question ne sera plus posée.)"),
     ("m_nv_heap_crash", "Le jeu s'est fermé, la carte graphique s'étant arrêtée (\"Device Lost\"), et le tas de shaders NVIDIA est toujours à 512 Mo : une cause fréquente de ce plantage sur NVIDIA."),
+    ("m_play_before", "Ces réglages du jeu n'ont pas pu être enregistrés ; les fichiers cités sont restés tels quels :\n\n{0}\n\nLe jeu démarre avec leur contenu. Fermez les autres programmes qui les ont ouverts et vérifiez que le dossier est accessible en écriture."),
+    ("m_play_cut", "Ce fichier de réglages n'a peut-être été écrit qu'en partie, et le bon n'a pas encore pu être remis en place :\n\n{0}\n\nUne copie est conservée. Le mieux est de fermer les autres programmes et fenêtres du lanceur qui ont ouvert ce fichier, puis d'appuyer de nouveau sur JOUER.\n\nLancer quand même avec les réglages tels qu'ils sont maintenant ? Certains pourraient être perdus."),
     ("m_presetk", "Construire le Preset K de HelixSR ?\n\nLe Preset K est le réseau DLSS 4 de NVIDIA : plus net que le Model E, un peu plus lent, et il peut scintiller sur le feuillage. HelixSR le construit sur ce PC (testé sur des cartes AMD RDNA).\n\nLe lanceur va :\n• télécharger à nouveau HelixSR 3.4.1 depuis sa release GitHub (281 Mo, SHA-256 vérifié), car son installation a besoin de ses fichiers ;\n• lancer l'installation de HelixSR, qui télécharge la DLL DLSS de NVIDIA depuis le GitHub de NVIDIA (56 Mo, sous licence NVIDIA, utilisée une fois puis supprimée) et construit le Preset K sur ce PC (plusieurs minutes ; JOUER attend la fin).\n\nLe réseau actuel reste tel quel. Le résultat est réservé à ce PC : ne le partagez pas."),
     ("m_rdn_lost", "La carte graphique a été perdue pendant que RDNative était activé. RDNative est maintenant désactivé.\n\nRedémarrez le PC avant de rejouer (Redémarrer, pas Arrêter). Vous pourrez ensuite le réactiver."),
     ("m_rdn_lost_since", "La dernière session avec RDNative s'est terminée par la perte de la carte graphique, ou le PC s'est arrêté. RDNative est maintenant désactivé. Vous pouvez le réactiver sur la page Outils."),
@@ -206,6 +209,7 @@ pub static FR: [(&str, &str); 424] = [
     ("m_saves_found", "Ce dossier LumeGX n'a pas encore de sauvegardes, et un autre dossier LumeGX voisin en contient :\n\n{0}\n({1} fichiers de sauvegarde, le plus récent du {2})\n\nCopier ici ses sauvegardes et ses réglages de jeu ? L'autre dossier reste tel quel."),
     ("m_share_failed", "Non effectué : {0}"),
     ("m_share_no_game", "Choisissez d'abord le dossier du jeu (onglet Jeu) : les réglages F10 sont conservés avec les données du jeu."),
+    ("m_starting", "Une autre fenêtre du lanceur est en train de démarrer le jeu depuis un moment. Le lancer ici quand même ?"),
     ("m_update", "Mettre à jour LumeGX de v{0} vers v{1} ?\n\nLe zip (environ {2} Mo) vient des Releases GitHub de ce projet et est vérifié avec son SHA-256 publié avant tout remplacement. Vos sauvegardes, réglages, cache de shaders et les DLL DirectX/FSR sont conservés."),
     ("m_update_bad", "La mise à jour n'a pas été installée : {0}"),
     ("m_zip_copied", "Le zip des journaux est copié : collez-le avec Ctrl+V dans le formulaire GitHub ou sur Discord. Son dossier est ouvert aussi."),
@@ -630,7 +634,7 @@ pub static FR_INLINE: [(&str, &str); 198] = [
     ("one of the game's .rpf archives: which one is not known", "l'une des archives .rpf du jeu : on ne sait pas laquelle"),
     ("{0} (opened last: check this one first)", "{0} (ouvert en dernier : à vérifier d'abord)"),
 ];
-pub static PL: [(&str, &str); 424] = [
+pub static PL: [(&str, &str); 444] = [
     ("achievement_popup", "Powiadomienie w grze"),
     ("achievement_popup_note", "Pokazuje nad grą powiadomienie z dźwiękiem, gdy odblokujesz osiągnięcie. Są zapisywane także po wyłączeniu."),
     ("agility_missing", "brak (wymagane)"),
@@ -813,8 +817,11 @@ pub static PL: [(&str, &str); 424] = [
     ("m_mfg_missing", "MFG Unlocker jest włączony, ale brakuje jego pliku winmm.dll, więc nic nie robi.\n\nUmieść winmm.dll w tym folderze albo wyłącz MFG Unlocker:\n{0}\n\nUruchomić mimo to?"),
     ("m_no_layer", "Nie znaleziono larp.exe."),
     ("m_no_zip", "Nie utworzono pliku zip (brak dzienników?)."),
+    ("m_not_saved", "Nie udało się zapisać ustawień:\n\n{0}\n\nPoprzedni plik jest nienaruszony. Zamknij inne programy, które mają go otwartego, i sprawdź, czy na dysku jest miejsce i czy w folderze można zapisywać. Launcher spróbuje ponownie przy następnej zmianie."),
     ("m_nv_heap", "Karta NVIDIA domyślnie trzyma skompilowane shadery w stercie 512 MB, zbyt małej dla tej gry: po pewnym czasie może dojść do awarii \"Device Lost\" (0x887A0005).\n\nLumeGX może ustawić 2048 MB, tylko dla larp.exe. Windows poprosi o zgodę.\n\nUstawić teraz? (Nie: pytanie się nie powtórzy.)"),
     ("m_nv_heap_crash", "Gra zamknęła się, bo karta graficzna przestała działać (\"Device Lost\"), a sterta shaderów NVIDIA nadal ma 512 MB: to częsta przyczyna tej awarii na kartach NVIDIA."),
+    ("m_play_before", "Nie udało się zapisać tych ustawień gry; wymienione pliki pozostały bez zmian:\n\n{0}\n\nGra uruchomi się z tym, co zawierają. Zamknij inne programy, które mają je otwarte, i sprawdź, czy w folderze można zapisywać."),
+    ("m_play_cut", "Ten plik ustawień mógł zapisać się tylko częściowo, a dobrego nie udało się jeszcze przywrócić:\n\n{0}\n\nJego kopia jest zachowana. Najlepiej zamknąć inne programy i okna launchera, które mają otwarty ten plik, i ponownie nacisnąć GRAJ.\n\nUruchomić mimo to z ustawieniami takimi, jakie są teraz? Niektóre mogą przepaść."),
     ("m_presetk", "Zbudować Preset K z HelixSR?\n\nPreset K to sieć DLSS 4 firmy NVIDIA: ostrzejsza niż Model E, nieco wolniejsza i może migotać na roślinności. HelixSR buduje ją na tym komputerze (testowano na kartach AMD RDNA).\n\nLauncher:\n• ponownie pobierze HelixSR 3.4.1 z wydania na GitHub (281 MB, sprawdzane SHA-256), bo instalator potrzebuje jego plików;\n• uruchomi instalator HelixSR, który pobiera bibliotekę DLL DLSS z GitHub firmy NVIDIA (56 MB, na licencji NVIDIA, używana raz i usuwana) i buduje Preset K na tym komputerze (wiele minut; GRAJ czeka do końca).\n\nObecna sieć pozostaje bez zmian. Wynik jest przeznaczony tylko dla tego komputera: nie udostępniaj go."),
     ("m_rdn_lost", "Karta graficzna została utracona, gdy RDNative był włączony. RDNative jest teraz wyłączony.\n\nUruchom komputer ponownie, zanim znów zagrasz (Uruchom ponownie, nie Zamknij). Potem możesz włączyć go jeszcze raz."),
     ("m_rdn_lost_since", "Ostatnia sesja z RDNative skończyła się utratą karty graficznej albo awarią komputera. RDNative jest teraz wyłączony. Możesz go znów włączyć na stronie Narzędzia."),
@@ -833,6 +840,7 @@ pub static PL: [(&str, &str); 424] = [
     ("m_saves_found", "W tym folderze LumeGX nie ma jeszcze zapisów gry, a są one w innym folderze LumeGX obok:\n\n{0}\n(plików zapisu: {1}, najnowszy z {2})\n\nSkopiować tutaj jego zapisy i ustawienia gry? Drugi folder pozostanie bez zmian."),
     ("m_share_failed", "Nie wykonano: {0}"),
     ("m_share_no_game", "Najpierw wybierz folder gry (karta Gra): ustawienia F10 są przechowywane z danymi gry."),
+    ("m_starting", "Inne okno launchera od dłuższej chwili uruchamia grę. Uruchomić ją tutaj mimo to?"),
     ("m_update", "Zaktualizować LumeGX z v{0} do v{1}?\n\nPlik zip (ok. {2} MB) pochodzi z GitHub Releases tego projektu i przed zastąpieniem czegokolwiek jest sprawdzany z opublikowanym SHA-256. Zapisy, ustawienia, cache shaderów i biblioteki DLL DirectX/FSR zostają."),
     ("m_update_bad", "Aktualizacja nie została zainstalowana: {0}"),
     ("m_zip_copied", "Zip z logami jest skopiowany: wklej go Ctrl+V do formularza GitHub lub na Discordzie. Folder z nim też jest otwarty."),
@@ -1257,7 +1265,7 @@ pub static PL_INLINE: [(&str, &str); 198] = [
     ("one of the game's .rpf archives: which one is not known", "jedno z archiwów .rpf gry: nie wiadomo które"),
     ("{0} (opened last: check this one first)", "{0} (otwarte jako ostatnie: sprawdź najpierw to)"),
 ];
-pub static RU: [(&str, &str); 424] = [
+pub static RU: [(&str, &str); 444] = [
     ("achievement_popup", "Уведомление в игре"),
     ("achievement_popup_note", "Показывает поверх игры уведомление со звуком, когда открывается достижение. Они сохраняются и при выключенном уведомлении."),
     ("agility_missing", "нет (обязателен)"),
@@ -1440,8 +1448,11 @@ pub static RU: [(&str, &str); 424] = [
     ("m_mfg_missing", "MFG Unlocker включён, но его файла winmm.dll нет, поэтому он ничего не делает.\n\nПоместите winmm.dll в эту папку или выключите MFG Unlocker:\n{0}\n\nВсё равно запустить?"),
     ("m_no_layer", "larp.exe не найден."),
     ("m_no_zip", "Zip не создан (журналов ещё нет?)."),
+    ("m_not_saved", "Не удалось сохранить настройки:\n\n{0}\n\nПрежний файл не тронут. Закройте другие программы, в которых он открыт, и проверьте, есть ли место на диске и разрешена ли запись в папку. Лаунчер попробует снова при следующем изменении."),
     ("m_nv_heap", "Ваша карта NVIDIA по умолчанию хранит скомпилированные шейдеры в куче размером 512 МБ, чего мало для этой игры: через некоторое время возможен сбой \"Device Lost\" (0x887A0005).\n\nLumeGX может задать 2048 МБ, только для larp.exe. Windows запросит разрешение.\n\nСделать это сейчас? («Нет»: больше не спрашивать.)"),
     ("m_nv_heap_crash", "Игра закрылась из-за остановки видеокарты (\"Device Lost\"), а куча шейдеров NVIDIA всё ещё 512 МБ: это частая причина такого сбоя на NVIDIA."),
+    ("m_play_before", "Не удалось сохранить эти настройки игры; названные файлы остались прежними:\n\n{0}\n\nИгра запустится с тем, что в них записано. Закройте другие программы, в которых они открыты, и проверьте, разрешена ли запись в папку."),
+    ("m_play_cut", "Этот файл настроек, возможно, записан лишь частично, а исправный пока не удалось вернуть:\n\n{0}\n\nЕго копия сохранена. Лучше закрыть другие программы и окна лаунчера, в которых открыт файл, и снова нажать ИГРАТЬ.\n\nВсё равно запустить с настройками в их нынешнем виде? Некоторые могут быть потеряны."),
     ("m_presetk", "Собрать Preset K для HelixSR?\n\nPreset K — сеть NVIDIA DLSS 4: резче, чем Model E, чуть медленнее, листва может мерцать. HelixSR собирает её на этом ПК (проверено на картах AMD RDNA).\n\nЛаунчер:\n• снова скачает HelixSR 3.4.1 из релиза на GitHub (281 МБ, с проверкой SHA-256), так как установщику нужны его файлы;\n• запустит установщик HelixSR, который скачает DLL DLSS с GitHub NVIDIA (56 МБ, по лицензии NVIDIA, используется один раз и удаляется) и соберёт Preset K на этом ПК (много минут; ИГРАТЬ ждёт окончания).\n\nТекущая сеть остаётся как есть. Собранное предназначено только для этого ПК: не передавайте его другим."),
     ("m_rdn_lost", "Видеокарта была потеряна, пока RDNative был включён. Теперь RDNative выключен.\n\nПерезагрузите ПК, прежде чем играть снова (Перезагрузка, а не Завершение работы). После этого его можно включить снова."),
     ("m_rdn_lost_since", "Последняя сессия с RDNative закончилась потерей видеокарты или сбоем ПК. Теперь RDNative выключен. Его можно снова включить на странице «Инструменты»."),
@@ -1460,6 +1471,7 @@ pub static RU: [(&str, &str); 424] = [
     ("m_saves_found", "В этой папке LumeGX ещё нет сохранений игры, а в соседней папке LumeGX они есть:\n\n{0}\n(файлов сохранений: {1}, новейший от {2})\n\nСкопировать сюда её сохранения и настройки игры? Другая папка останется как есть."),
     ("m_share_failed", "Не выполнено: {0}"),
     ("m_share_no_game", "Сначала выберите папку игры (вкладка «Игра»): настройки F10 хранятся с данными игры."),
+    ("m_starting", "Другое окно лаунчера уже некоторое время запускает игру. Всё равно запустить её здесь?"),
     ("m_update", "Обновить LumeGX с v{0} до v{1}?\n\nZip (около {2} МБ) берётся из GitHub Releases этого проекта и сверяется с опубликованным SHA-256, прежде чем что-либо заменяется. Сохранения, настройки, кэш шейдеров и DLL DirectX/FSR остаются."),
     ("m_update_bad", "Обновление не установлено: {0}"),
     ("m_zip_copied", "Zip с логами скопирован: вставьте его через Ctrl+V в форму на GitHub или в Discord. Папка с ним тоже открыта."),
@@ -1884,7 +1896,7 @@ pub static RU_INLINE: [(&str, &str); 198] = [
     ("one of the game's .rpf archives: which one is not known", "один из архивов .rpf игры: какой именно, неизвестно"),
     ("{0} (opened last: check this one first)", "{0} (открыт последним: сначала проверьте его)"),
 ];
-pub static DE: [(&str, &str); 424] = [
+pub static DE: [(&str, &str); 444] = [
     ("achievement_popup", "Hinweis im Spiel"),
     ("achievement_popup_note", "Zeigt über dem Spiel einen Hinweis mit Ton, wenn ein Erfolg freigeschaltet wird. Gespeichert werden sie auch, wenn dies aus ist."),
     ("agility_missing", "fehlt (erforderlich)"),
@@ -2067,8 +2079,11 @@ pub static DE: [(&str, &str); 424] = [
     ("m_mfg_missing", "MFG Unlocker ist eingeschaltet, aber seine winmm.dll fehlt. Er bewirkt also nichts.\n\nLege winmm.dll in diesen Ordner oder schalte MFG Unlocker aus:\n{0}\n\nTrotzdem starten?"),
     ("m_no_layer", "larp.exe wurde nicht gefunden."),
     ("m_no_zip", "Es wurde kein Zip erstellt (noch keine Protokolle?)."),
+    ("m_not_saved", "Ihre Einstellungen konnten nicht gespeichert werden:\n\n{0}\n\nDie bisherige Datei ist unverändert. Schließen Sie andere Programme, die sie geöffnet haben, und prüfen Sie, ob auf dem Laufwerk Platz ist und ob in den Ordner geschrieben werden darf. Der Launcher versucht es bei der nächsten Änderung erneut."),
     ("m_nv_heap", "Die NVIDIA-Karte hält kompilierte Shader standardmäßig in einem Heap von 512 MB, zu klein für dieses Spiel: Es kann nach einer Weile mit \"Device Lost\" (0x887A0005) abstürzen.\n\nLumeGX kann ihn auf 2048 MB setzen, nur für larp.exe. Windows fragt dabei um Erlaubnis.\n\nJetzt setzen? (Nein: wird nicht erneut gefragt.)"),
     ("m_nv_heap_crash", "Das Spiel wurde beendet, weil die Grafikkarte ausfiel (\"Device Lost\"), und der NVIDIA-Shader-Heap steht noch auf 512 MB: eine häufige Ursache dieses Absturzes bei NVIDIA."),
+    ("m_play_before", "Diese Einstellungen des Spiels konnten nicht gespeichert werden; die genannten Dateien sind unverändert:\n\n{0}\n\nDas Spiel startet mit ihrem Inhalt. Schließen Sie andere Programme, die sie geöffnet haben, und prüfen Sie, ob in den Ordner geschrieben werden darf."),
+    ("m_play_cut", "Diese Einstellungsdatei wurde vielleicht nur teilweise geschrieben, und die gute konnte noch nicht zurückgelegt werden:\n\n{0}\n\nEine Kopie ist aufbewahrt. Am besten schließen Sie andere Programme und Launcher-Fenster, die die Datei geöffnet haben, und drücken erneut SPIELEN.\n\nTrotzdem mit den Einstellungen starten, wie sie jetzt sind? Einige könnten verloren gehen."),
     ("m_presetk", "Preset K von HelixSR bauen?\n\nPreset K ist NVIDIAs DLSS-4-Netzwerk: schärfer als Model E, etwas langsamer, und es kann auf Laub flimmern. HelixSR baut es auf diesem PC (getestet auf AMD-RDNA-Karten).\n\nDer Launcher wird:\n• HelixSR 3.4.1 erneut aus dem GitHub-Release herunterladen (281 MB, SHA-256 geprüft), da das Setup dessen Dateien braucht;\n• das HelixSR-Setup ausführen, das NVIDIAs DLSS-DLL von NVIDIAs GitHub lädt (56 MB, unter NVIDIAs Lizenz, einmal benutzt und gelöscht) und Preset K auf diesem PC baut (viele Minuten; SPIELEN wartet bis zum Ende).\n\nDas vorhandene Netzwerk bleibt, wie es ist. Das Ergebnis ist nur für diesen PC: nicht weitergeben."),
     ("m_rdn_lost", "Die Grafikkarte ging verloren, während RDNative an war. RDNative ist jetzt aus.\n\nStarte deinen PC neu, bevor du wieder spielst (Neu starten, nicht Herunterfahren). Danach kannst du es wieder einschalten."),
     ("m_rdn_lost_since", "Die letzte Sitzung mit RDNative endete mit einer verlorenen Grafikkarte, oder der PC ist abgestürzt. RDNative ist jetzt aus. Du kannst es unter Werkzeuge wieder einschalten."),
@@ -2087,6 +2102,7 @@ pub static DE: [(&str, &str); 424] = [
     ("m_saves_found", "Dieser LumeGX-Ordner hat noch keine Spielstände, ein anderer LumeGX-Ordner daneben schon:\n\n{0}\n({1} Spielstanddateien, die neueste vom {2})\n\nDessen Spielstände und Spieleinstellungen hierher kopieren? Der andere Ordner bleibt unverändert."),
     ("m_share_failed", "Nicht erledigt: {0}"),
     ("m_share_no_game", "Zuerst den Spielordner wählen (Tab Spiel): Die F10-Einstellungen liegen bei den Spieldaten."),
+    ("m_starting", "Ein anderes Fenster des Launchers startet das Spiel schon seit einer Weile. Trotzdem hier starten?"),
     ("m_update", "LumeGX von v{0} auf v{1} aktualisieren?\n\nDas Zip (etwa {2} MB) stammt aus den GitHub Releases dieses Projekts und wird vor jedem Ersetzen gegen die veröffentlichte SHA-256 geprüft. Spielstände, Einstellungen, Shader-Cache und die DirectX/FSR-DLLs bleiben."),
     ("m_update_bad", "Das Update wurde nicht installiert: {0}"),
     ("m_zip_copied", "Das Zip der Logs ist kopiert: mit Strg+V ins GitHub-Formular oder in Discord einfügen. Sein Ordner ist ebenfalls geöffnet."),
@@ -2511,7 +2527,7 @@ pub static DE_INLINE: [(&str, &str); 198] = [
     ("one of the game's .rpf archives: which one is not known", "eines der .rpf-Archive des Spiels: welches, ist nicht bekannt"),
     ("{0} (opened last: check this one first)", "{0} (zuletzt geöffnet: diese Datei zuerst prüfen)"),
 ];
-pub static TR: [(&str, &str); 424] = [
+pub static TR: [(&str, &str); 444] = [
     ("achievement_popup", "Oyun içi bildirim"),
     ("achievement_popup_note", "Bir başarım açıldığında oyunun üzerinde sesli bir bildirim gösterir. Bu kapalıyken de kaydedilirler."),
     ("agility_missing", "eksik (gerekli)"),
@@ -2694,8 +2710,11 @@ pub static TR: [(&str, &str); 424] = [
     ("m_mfg_missing", "MFG Unlocker açık, ancak winmm.dll dosyası yok; bu yüzden hiçbir şey yapmıyor.\n\nwinmm.dll dosyasını bu klasöre koyun veya MFG Unlocker'ı kapatın:\n{0}\n\nYine de başlatılsın mı?"),
     ("m_no_layer", "larp.exe bulunamadı."),
     ("m_no_zip", "Zip oluşturulmadı (henüz günlük yok mu?)."),
+    ("m_not_saved", "Ayarlarınız kaydedilemedi:\n\n{0}\n\nÖnceki dosya olduğu gibi duruyor. Dosyayı açık tutan diğer programları kapatın, sürücüde yer olduğunu ve klasöre yazılabildiğini kontrol edin. Başlatıcı bir sonraki değişiklikte yeniden dener."),
     ("m_nv_heap", "NVIDIA kartınız derlenmiş gölgelendiricileri varsayılan olarak 512 MB'lık bir yığında tutar; bu oyun için çok küçük: bir süre sonra \"Device Lost\" (0x887A0005) ile çökebilir.\n\nLumeGX bunu yalnızca larp.exe için 2048 MB yapabilir. Windows izninizi isteyecek.\n\nŞimdi yapılsın mı? (Hayır: bir daha sorulmaz.)"),
     ("m_nv_heap_crash", "Oyun, ekran kartı durmuş hâlde kapandı (\"Device Lost\") ve NVIDIA gölgelendirici yığını hâlâ 512 MB: NVIDIA'da bu çökmenin yaygın bir nedeni."),
+    ("m_play_before", "Oyunun bu ayarları kaydedilemedi; adı geçen dosyalar olduğu gibi duruyor:\n\n{0}\n\nOyun, içlerindeki ayarlarla başlatılıyor. Bunları açık tutan diğer programları kapatın ve klasöre yazılabildiğini kontrol edin."),
+    ("m_play_cut", "Bu ayar dosyası yalnızca kısmen yazılmış olabilir ve sağlam olanı henüz geri konamadı:\n\n{0}\n\nBir kopyası saklanıyor. En iyisi, dosyayı açık tutan diğer programları ve başlatıcı pencerelerini kapatıp OYNA düğmesine yeniden basmaktır.\n\nYine de ayarların şu anki hâliyle başlatılsın mı? Bazıları kaybolabilir."),
     ("m_presetk", "HelixSR'nin Preset K'sı oluşturulsun mu?\n\nPreset K, NVIDIA'nın DLSS 4 ağıdır: Model E'den daha keskin, biraz daha yavaş ve bitki örtüsünde parıldama yapabilir. HelixSR bunu bu bilgisayarda oluşturur (AMD RDNA kartlarda test edildi).\n\nBaşlatıcı şunları yapacak:\n• HelixSR 3.4.1'i GitHub sürümünden yeniden indirir (281 MB, SHA-256 denetlenir), çünkü kurulumu dosyalarına gerek duyar;\n• HelixSR kurulumunu çalıştırır; kurulum NVIDIA'nın DLSS DLL'ini NVIDIA'nın GitHub'ından indirir (56 MB, NVIDIA lisansı altında, bir kez kullanılıp silinir) ve Preset K'yı bu bilgisayarda oluşturur (dakikalarca sürer; OYNA bitene kadar bekler).\n\nŞu anki ağınız olduğu gibi kalır. Oluşturulan şey yalnızca bu bilgisayar içindir: paylaşmayın."),
     ("m_rdn_lost", "RDNative açıkken ekran kartı kaybedildi. RDNative şimdi kapalı.\n\nYeniden oynamadan önce bilgisayarınızı yeniden başlatın (Kapat değil, Yeniden başlat). Ardından onu tekrar açabilirsiniz."),
     ("m_rdn_lost_since", "RDNative ile son oturum ekran kartının kaybedilmesiyle sona erdi ya da bilgisayar kapandı. RDNative şimdi kapalı. Araçlar sayfasında tekrar açabilirsiniz."),
@@ -2714,6 +2733,7 @@ pub static TR: [(&str, &str); 424] = [
     ("m_saves_found", "Bu LumeGX klasöründe henüz oyun kaydı yok, yanındaki başka bir LumeGX klasöründe ise var:\n\n{0}\n({1} kayıt dosyası, en yenisi {2} tarihli)\n\nKayıtları ve oyun ayarları buraya kopyalansın mı? Diğer klasör olduğu gibi bırakılır."),
     ("m_share_failed", "Yapılamadı: {0}"),
     ("m_share_no_game", "Önce oyun klasörünü seçin (Oyun sekmesi): F10 ayarları oyunun verileriyle birlikte tutulur."),
+    ("m_starting", "Başlatıcının başka bir penceresi bir süredir oyunu başlatıyor. Yine de buradan başlatılsın mı?"),
     ("m_update", "LumeGX v{0} sürümünden v{1} sürümüne güncellensin mi?\n\nZip (yaklaşık {2} MB) bu projenin GitHub Releases sayfasından gelir ve herhangi bir şey değiştirilmeden önce yayımlanan SHA-256 değeriyle denetlenir. Kayıtlarınız, ayarlarınız, gölgelendirici önbelleği ve DirectX/FSR DLL'leri kalır."),
     ("m_update_bad", "Güncelleme kurulmadı: {0}"),
     ("m_zip_copied", "Günlüklerin zip dosyası kopyalandı: Ctrl+V ile GitHub formuna veya Discord'a yapıştır. Bulunduğu klasör de açık."),
@@ -3138,7 +3158,7 @@ pub static TR_INLINE: [(&str, &str); 198] = [
     ("one of the game's .rpf archives: which one is not known", "oyunun .rpf arşivlerinden biri: hangisi olduğu bilinmiyor"),
     ("{0} (opened last: check this one first)", "{0} (en son açılan: önce bunu denetleyin)"),
 ];
-pub static ZH_CN: [(&str, &str); 424] = [
+pub static ZH_CN: [(&str, &str); 444] = [
     ("achievement_popup", "游戏内提示"),
     ("achievement_popup_note", "解锁成就时，在游戏画面上显示带音效的提示。关闭此项后成就仍会保存。"),
     ("agility_missing", "缺失（必需）"),
@@ -3321,8 +3341,11 @@ pub static ZH_CN: [(&str, &str); 424] = [
     ("m_mfg_missing", "MFG Unlocker 已开启，但缺少它的 winmm.dll，因此不起作用。\n\n请将 winmm.dll 放入此文件夹，或关闭 MFG Unlocker：\n{0}\n\n仍要启动吗？"),
     ("m_no_layer", "未找到 larp.exe。"),
     ("m_no_zip", "未生成 zip（还没有日志？）。"),
+    ("m_not_saved", "无法保存你的设置：\n\n{0}\n\n之前的文件完好无损。请关闭占用该文件的其他程序，并检查驱动器是否有空间、文件夹是否可写。启动器会在下次更改时重试。"),
     ("m_nv_heap", "你的 NVIDIA 显卡默认把已编译的着色器保存在 512 MB 的堆中，对这款游戏来说太小：运行一段时间后可能因“Device Lost”(0x887A0005) 而崩溃。\n\nLumeGX 可以将其设为 2048 MB（仅针对 larp.exe）。Windows 会请求你的许可。\n\n现在设置吗？（否：不再询问。）"),
     ("m_nv_heap_crash", "游戏因显卡停止工作（“Device Lost”）而关闭，而 NVIDIA 着色器堆仍为 512 MB：这是 NVIDIA 显卡上此类崩溃的常见原因。"),
+    ("m_play_before", "无法保存游戏的以下设置，所列文件保持原样：\n\n{0}\n\n游戏将按文件中的现有内容启动。请关闭占用这些文件的其他程序，并检查文件夹是否可写。"),
+    ("m_play_cut", "此设置文件可能只写入了一部分，完好的文件尚未能恢复：\n\n{0}\n\n已保留其副本。建议先关闭占用该文件的其他程序和启动器窗口，然后再次点击开始游戏。\n\n仍要以当前的设置启动吗？部分设置可能会丢失。"),
     ("m_presetk", "构建 HelixSR 的 Preset K？\n\nPreset K 是 NVIDIA 的 DLSS 4 网络：比 Model E 更清晰，稍慢，植被上可能闪烁。HelixSR 会在这台电脑上构建它（已在 AMD RDNA 显卡上测试）。\n\n启动器将：\n• 再次从 HelixSR 的 GitHub 发布页下载 3.4.1 版（281 MB，校验 SHA-256），因为其安装程序需要这些文件；\n• 运行 HelixSR 的安装程序，它会从 NVIDIA 的 GitHub 下载 NVIDIA 的 DLSS DLL（56 MB，遵循 NVIDIA 的许可，使用一次后删除），并在这台电脑上构建 Preset K（需要许多分钟；“开始游戏”会等到它结束）。\n\n你现有的网络保持不变。构建结果仅供这台电脑使用：请勿分享。"),
     ("m_rdn_lost", "RDNative 开启时显卡丢失。RDNative 现已关闭。\n\n再次游戏前请重启电脑（选择“重启”，不是“关机”）。之后可以重新开启它。"),
     ("m_rdn_lost_since", "上次使用 RDNative 的游戏以显卡丢失或电脑宕机告终。RDNative 现已关闭。你可以在“工具”页重新开启。"),
@@ -3341,6 +3364,7 @@ pub static ZH_CN: [(&str, &str); 424] = [
     ("m_saves_found", "此 LumeGX 文件夹还没有游戏存档，而旁边的另一个 LumeGX 文件夹里有：\n\n{0}\n（{1} 个存档文件，最新的来自 {2}）\n\n把它的存档和游戏设置复制到这里吗？另一个文件夹会保持原样。"),
     ("m_share_failed", "未完成：{0}"),
     ("m_share_no_game", "请先选择游戏文件夹（“游戏”选项卡）：F10 的设置与游戏数据保存在一起。"),
+    ("m_starting", "另一个启动器窗口正在启动游戏，已有一段时间。仍要在此启动吗？"),
     ("m_update", "将 LumeGX 从 v{0} 更新到 v{1}？\n\nzip（约 {2} MB）来自本项目的 GitHub Releases，在替换任何文件之前会先对照其公布的 SHA-256 进行校验。你的存档、设置、着色器缓存以及 DirectX/FSR DLL 都会保留。"),
     ("m_update_bad", "更新未安装：{0}"),
     ("m_zip_copied", "日志压缩包已复制：在 GitHub 表单或 Discord 中按 Ctrl+V 粘贴。它所在的文件夹也已打开。"),
@@ -3765,7 +3789,7 @@ pub static ZH_CN_INLINE: [(&str, &str); 198] = [
     ("one of the game's .rpf archives: which one is not known", "游戏的某个 .rpf 档案：无法确定是哪一个"),
     ("{0} (opened last: check this one first)", "{0}（最后打开的文件：请先检查它）"),
 ];
-pub static ZH_TW: [(&str, &str); 424] = [
+pub static ZH_TW: [(&str, &str); 444] = [
     ("achievement_popup", "遊戲內提示"),
     ("achievement_popup_note", "解鎖成就時，在遊戲畫面上顯示帶音效的提示。關閉此項後成就仍會保存。"),
     ("agility_missing", "缺少（必要）"),
@@ -3948,8 +3972,11 @@ pub static ZH_TW: [(&str, &str); 424] = [
     ("m_mfg_missing", "MFG Unlocker 已開啟，但缺少它的 winmm.dll，因此不起作用。\n\n請將 winmm.dll 放入此資料夾，或關閉 MFG Unlocker：\n{0}\n\n仍要啟動嗎？"),
     ("m_no_layer", "找不到 larp.exe。"),
     ("m_no_zip", "未產生 zip（還沒有記錄？）。"),
+    ("m_not_saved", "無法儲存你的設定：\n\n{0}\n\n先前的檔案完好無損。請關閉占用該檔案的其他程式，並檢查磁碟機是否有空間、資料夾是否可寫入。啟動器會在下次變更時重試。"),
     ("m_nv_heap", "你的 NVIDIA 顯示卡預設將已編譯的著色器存放在 512 MB 的堆積中，對這款遊戲來說太小：執行一段時間後可能因「Device Lost」(0x887A0005) 而當機。\n\nLumeGX 可以將其設為 2048 MB（僅針對 larp.exe）。Windows 會請求你的許可。\n\n現在設定嗎？（否：不再詢問。）"),
     ("m_nv_heap_crash", "遊戲因顯示卡停止運作（「Device Lost」）而關閉，而 NVIDIA 著色器堆積仍為 512 MB：這是 NVIDIA 顯示卡上此類當機的常見原因。"),
+    ("m_play_before", "無法儲存遊戲的以下設定，所列檔案維持原樣：\n\n{0}\n\n遊戲將依檔案中的現有內容啟動。請關閉占用這些檔案的其他程式，並檢查資料夾是否可寫入。"),
+    ("m_play_cut", "此設定檔可能只寫入了一部分，完好的檔案尚未能還原：\n\n{0}\n\n已保留其副本。建議先關閉占用該檔案的其他程式和啟動器視窗，然後再次點選開始遊戲。\n\n仍要以目前的設定啟動嗎？部分設定可能會遺失。"),
     ("m_presetk", "建置 HelixSR 的 Preset K？\n\nPreset K 是 NVIDIA 的 DLSS 4 網路：比 Model E 更銳利，稍慢，植被上可能閃爍。HelixSR 會在這台電腦上建置它（已在 AMD RDNA 顯示卡上測試）。\n\n啟動器將會：\n• 再次從 HelixSR 的 GitHub 發行頁下載 3.4.1 版（281 MB，驗證 SHA-256），因為其安裝程式需要這些檔案；\n• 執行 HelixSR 的安裝程式，它會從 NVIDIA 的 GitHub 下載 NVIDIA 的 DLSS DLL（56 MB，依 NVIDIA 的授權，使用一次後刪除），並在這台電腦上建置 Preset K（需要許多分鐘；「開始遊戲」會等到它結束）。\n\n你現有的網路維持不變。建置結果僅供這台電腦使用：請勿分享。"),
     ("m_rdn_lost", "RDNative 開啟時顯示卡遺失。RDNative 現已關閉。\n\n再次遊玩前請重新啟動電腦（選擇「重新啟動」，不是「關機」）。之後可以重新開啟它。"),
     ("m_rdn_lost_since", "上次使用 RDNative 的遊戲以顯示卡遺失或電腦當機告終。RDNative 現已關閉。你可以在「工具」頁重新開啟。"),
@@ -3968,6 +3995,7 @@ pub static ZH_TW: [(&str, &str); 424] = [
     ("m_saves_found", "此 LumeGX 資料夾還沒有遊戲存檔，而旁邊的另一個 LumeGX 資料夾裡有：\n\n{0}\n（{1} 個存檔，最新的來自 {2}）\n\n要將它的存檔與遊戲設定複製到這裡嗎？另一個資料夾會維持原狀。"),
     ("m_share_failed", "未完成：{0}"),
     ("m_share_no_game", "請先選擇遊戲資料夾（「遊戲」分頁）：F10 的設定與遊戲資料存放在一起。"),
+    ("m_starting", "另一個啟動器視窗正在啟動遊戲，已有一段時間。仍要在此啟動嗎？"),
     ("m_update", "將 LumeGX 從 v{0} 更新至 v{1}？\n\nzip（約 {2} MB）來自本專案的 GitHub Releases，在取代任何檔案之前會先比對其公布的 SHA-256。你的存檔、設定、著色器快取以及 DirectX/FSR DLL 都會保留。"),
     ("m_update_bad", "更新未安裝：{0}"),
     ("m_zip_copied", "日誌壓縮檔已複製：在 GitHub 表單或 Discord 中按 Ctrl+V 貼上。它所在的資料夾也已開啟。"),

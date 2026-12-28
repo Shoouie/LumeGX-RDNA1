@@ -358,6 +358,10 @@ pub struct App {
     /// `launcher.ini` as this window last read or wrote it: what differs there now is another
     /// window's.
     on_disk: Settings,
+    /// The last try to save the choices failed, and the player was told.
+    unsaved: bool,
+    /// What the player agreed to for the start under way; asked anew at the next PLAY.
+    go: play::Go,
     focused: bool,
     has_nvidia: bool,
     /// One of them has DLSS (an RTX); elsewhere HelixSR's is offered.
@@ -494,6 +498,8 @@ impl App {
             reco_offer: None,
             saved,
             on_disk: loaded,
+            unsaved: false,
+            go: play::Go::default(),
             focused: true,
             game_was_running: false,
             game_checked: None,
@@ -1027,9 +1033,19 @@ impl App {
     }
 
     /// Writes the choices, with what another window of the launcher changed meanwhile.
+    /// Where that fails the player is told, once until it works again: the file on the disk is still
+    /// the one before, and the choices are only in this window.
     fn keep(&mut self) -> std::io::Result<()> {
         let done = play::keep(&mut self.s, &mut self.on_disk, &self.root.ini());
         self.saved = self.s.clone();
+        match &done {
+            Ok(()) => self.unsaved = false,
+            Err(e) => {
+                if !std::mem::replace(&mut self.unsaved, true) {
+                    self.say(fmt(self.t("m_not_saved"), &[&e.to_string()]), Kind::Error);
+                }
+            }
+        }
         done
     }
 
@@ -1717,6 +1733,9 @@ impl App {
                 }
             }
         }
+        if from == 0 {
+            self.go = play::Go::default();
+        }
         if from == 0 && paths::graphics_textures_bad(self.s.get("game_dir")) {
             self.page = 0;
             let ask = fmt(
@@ -1816,6 +1835,22 @@ impl App {
                 }
                 self.hide_when_up = self.s.on("hide_on_play");
                 self.watch_game(game, ctx);
+            }
+            // Another window started it since this one looked: asked as it is when it is found at once.
+            Err(e) if e.is::<play::Running>() => self.play(ctx, 3),
+            Err(e) if e.is::<play::Starting>() => {
+                self.go.past_start = true;
+                self.ask(self.t("m_starting"), Kind::Warning, Then::Play(6));
+            }
+            // Until the good file is back, which each PLAY tries first; or at the player's word.
+            Err(e) if e.is::<play::Broken>() => {
+                self.go.past_cut = true;
+                self.ask(fmt(self.t("m_play_cut"), &[&e.to_string()]), Kind::Warning, Then::Play(6));
+            }
+            // Said, and then started with what its files hold.
+            Err(e) if e.is::<play::Unwritten>() => {
+                self.go.old_settings = true;
+                self.say_then(fmt(self.t("m_play_before"), &[&e.to_string()]), Kind::Warning, Then::Play(6));
             }
             Err(e) => {
                 self.say(fmt(self.t("m_failed"), &[&e.to_string()]), Kind::Error);
@@ -2702,10 +2737,9 @@ impl eframe::App for App {
         }
         let now = ctx.input(|i| i.focused);
         let focused = now && !std::mem::replace(&mut self.focused, now);
-        if self.s != self.saved {
-            if let Err(err) = self.keep() {
-                self.say(err.to_string(), Kind::Error);
-            }
+        // (Choices that could not be saved are tried again when the player comes back to the window.)
+        if self.s != self.saved || (focused && self.unsaved) {
+            let _ = self.keep();
         } else if focused {
             // Back to this window: what another one changed meanwhile shows here.
             play::take_in_others(&mut self.s, &mut self.on_disk, &self.root.ini());
@@ -2726,6 +2760,8 @@ mod enter_key {
 
     fn app(name: &str) -> (App, egui::Context) {
         let dir = std::env::temp_dir().join(format!("larp-enter-{name}-{}", std::process::id()));
+        // (There, or each save is told of as failed.)
+        let _ = std::fs::create_dir_all(&dir);
         let ctx = egui::Context::default();
         fonts(&ctx);
         style(&ctx);
@@ -3314,7 +3350,7 @@ mod extension_tests {
         press(&mut app, &ctx, "Use RDNative");
         assert!(!app.s.on("rdnative") && app.dialogs.is_empty(), "one press, no question");
         assert_eq!(set(&app), 0);
-        play::start(&mut app.s, &layer).unwrap().wait().unwrap();
+        play::start(&mut app.s, &layer, play::Go::default()).unwrap().wait().unwrap();
         let log = std::fs::read_to_string(dir.join("logs").join("play.log")).unwrap();
         assert!(log.contains("RDNative (experimental driver): off (0.9.15 is downloaded)"), "{log}");
         assert_eq!(app.s.get("rdnative_ran"), "0");

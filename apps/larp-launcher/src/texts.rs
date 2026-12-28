@@ -64,7 +64,7 @@ impl Lang {
     }
 }
 
-static ES: [(&str, &str); 403] = [
+static ES: [(&str, &str); 423] = [
     ("achievement_popup", "Aviso en el juego"),
     ("achievement_popup_note", "Muestra un aviso con sonido sobre el juego al desbloquear un logro. Se guardan igual con esto apagado."),
     ("agility_missing", "Falta este componente obligatorio"),
@@ -238,8 +238,11 @@ static ES: [(&str, &str); 403] = [
     ("m_mfg_missing", "MFG Unlocker está activado, pero falta su winmm.dll, así que no hace nada.\n\nCopia winmm.dll en esta carpeta o desactiva MFG Unlocker:\n{0}\n\n¿Iniciar igualmente?"),
     ("m_no_layer", "No se encontró larp.exe."),
     ("m_no_zip", "No se creó el ZIP. Comprueba si hay registros."),
+    ("m_not_saved", "No se pudieron guardar tus ajustes:\n\n{0}\n\nEl archivo anterior sigue intacto. Cierra otros programas que lo tengan abierto y comprueba que haya espacio en la unidad y que se pueda escribir en la carpeta. El lanzador lo intentará de nuevo con el próximo cambio."),
     ("m_nv_heap", "La memoria para shaders de NVIDIA está en 512 MB. El juego podría cerrarse con el error Device Lost (0x887A0005).\n\nLumeGX puede ponerla en 2048 MB, solo para larp.exe. Windows te pedirá permiso.\n\n¿Hacerlo ahora? Si eliges No, se dejará de preguntar."),
     ("m_nv_heap_crash", "Se perdió el dispositivo gráfico y la memoria para shaders de NVIDIA sigue en 512 MB, una causa frecuente de este error."),
+    ("m_play_before", "Estos ajustes del juego no se pudieron guardar; los archivos nombrados siguen como estaban:\n\n{0}\n\nEl juego se inicia con lo que contienen. Cierra otros programas que los tengan abiertos y comprueba que se pueda escribir en la carpeta."),
+    ("m_play_cut", "Puede que este archivo de ajustes esté escrito a medias, y todavía no se pudo restaurar el bueno:\n\n{0}\n\nHay una copia guardada. Lo mejor es cerrar otros programas y ventanas del launcher que tengan abierto el archivo y pulsar JUGAR otra vez.\n\n¿Iniciar de todos modos con los ajustes tal como están ahora? Algunos podrían perderse."),
     ("m_presetk", "¿Preparar el Preset K de HelixSR?\n\nEl Preset K es la red DLSS 4 de NVIDIA: más nítida que el Model E, un poco más lenta, y puede parpadear en la vegetación. HelixSR la prepara en este PC (probado en tarjetas AMD RDNA).\n\nEl lanzador:\n• volverá a descargar HelixSR 3.4.1 de GitHub (281 MB, SHA-256 verificado), porque su instalador necesita sus archivos;\n• ejecutará el instalador de HelixSR, que descarga la DLL de DLSS desde el GitHub de NVIDIA (56 MB, bajo la licencia de NVIDIA, usada una vez y borrada) y prepara el Preset K en este PC (muchos minutos; no podrás iniciar el juego hasta que termine).\n\nLa red que tienes ahora se mantiene. Lo generado es solo para este PC. No lo compartas."),
     ("m_rdn_lost", "La tarjeta gráfica se perdió mientras RDNative estaba activado. RDNative está desactivado ahora.\n\nReinicia el PC antes de volver a jugar (Reiniciar, no Apagar). Después puedes activarlo otra vez."),
     ("m_rdn_lost_since", "La última sesión con RDNative terminó con la tarjeta gráfica perdida, o el PC se apagó. RDNative está desactivado ahora. Puedes volver a activarlo en Herramientas."),
@@ -258,6 +261,7 @@ static ES: [(&str, &str); 403] = [
     ("m_saves_found", "Esta instalación no tiene partidas. Se han encontrado otras en\n\n{0}\n({1} archivos, el más reciente del {2})\n\n¿Copiar las partidas y los ajustes aquí? La otra carpeta se conservará."),
     ("m_share_failed", "No se completó la operación. {0}"),
     ("m_share_no_game", "Selecciona primero la carpeta en Juego. Los ajustes de F10 se guardan con los datos del juego."),
+    ("m_starting", "Otra ventana del launcher lleva un rato iniciando el juego. ¿Iniciarlo aquí de todos modos?"),
     ("m_update_bad", "No se instaló la actualización. {0}"),
     ("m_zip_copied", "El ZIP de los registros está copiado: pégalo con Ctrl+V en el formulario de GitHub o en Discord. También queda abierta la carpeta donde está."),
     ("missing", "Revisar instalación"),
@@ -471,7 +475,7 @@ static ES: [(&str, &str); 403] = [
     ("xess_missing", "Sin instalar o incompleto. Descarga 73 MB para usar Intel XeSS (reescalado y generación de fotogramas)."),
 ];
 
-static EN: [(&str, &str); 403] = [
+static EN: [(&str, &str); 423] = [
     ("achievement_popup", "Popup in the game"),
     ("achievement_popup_note", "Shows a popup with a chime over the game when an achievement unlocks. They are kept all the same with this off."),
     ("agility_missing", "missing (required)"),
@@ -645,8 +649,11 @@ static EN: [(&str, &str); 403] = [
     ("m_mfg_missing", "MFG Unlocker is on, but its winmm.dll is missing, so it does nothing.\n\nPut winmm.dll in this folder, or turn MFG Unlocker off:\n{0}\n\nStart anyway?"),
     ("m_no_layer", "larp.exe was not found."),
     ("m_no_zip", "No zip was made (no logs yet?)."),
+    ("m_not_saved", "Your settings could not be saved:\n\n{0}\n\nThe file from before is untouched. Close other programs that have it open, and check that the drive has room and that the folder may be written to. The launcher tries again at the next change."),
     ("m_nv_heap", "Your NVIDIA card keeps compiled shaders in a heap of 512 MB by default, too small for this game: it can crash with \"Device Lost\" (0x887A0005) after a while.\n\nLumeGX can set it to 2048 MB, for larp.exe only. Windows will ask for your permission.\n\nSet it now? (No: not asked again.)"),
     ("m_nv_heap_crash", "The game closed with the graphics card stopped (\"Device Lost\"), and the NVIDIA shader heap is still at 512 MB: a common cause of that crash on NVIDIA."),
+    ("m_play_before", "These settings of the game could not be saved; the files named here are as they were:\n\n{0}\n\nThe game now starts with what they hold. Close other programs that have them open, and check that the folder may be written to."),
+    ("m_play_cut", "This settings file may be only partly written, and the good one could not be put back yet:\n\n{0}\n\nA copy of it is kept. It is best to close other programs and launcher windows that have the file open, and to press PLAY again.\n\nStart all the same with the settings as they are now? Some may be lost."),
     ("m_presetk", "Build HelixSR's Preset K?\n\nPreset K is NVIDIA's DLSS 4 network: sharper than Model E, a little slower, and it can sparkle on foliage. HelixSR builds it on this PC (tested on AMD RDNA cards).\n\nThe launcher will:\n• download HelixSR 3.4.1 again from its GitHub release (281 MB, SHA-256 checked), as its setup needs its files;\n• run HelixSR's setup, which downloads NVIDIA's DLSS DLL from NVIDIA's GitHub (56 MB, under NVIDIA's license, used once and deleted) and builds Preset K on this PC (many minutes; PLAY waits until it ends).\n\nThe network you have now stays as it is. What is built is for this PC only: do not share it."),
     ("m_rdn_lost", "The graphics card was lost while RDNative was on. RDNative is off now.\n\nRestart your PC before you play again (Restart, not Shut down). After that you can turn it on again."),
     ("m_rdn_lost_since", "The last session with RDNative ended with a lost graphics card, or the PC went down. RDNative is off now. You can turn it on again under Tools."),
@@ -665,6 +672,7 @@ static EN: [(&str, &str); 403] = [
     ("m_saves_found", "This LumeGX folder has no game saves yet, and another LumeGX folder beside it has some:\n\n{0}\n({1} save files, the newest from {2})\n\nCopy its saves and game settings here? The other folder is left as it is."),
     ("m_share_failed", "Not done: {0}"),
     ("m_share_no_game", "Choose the game folder first (Game tab): F10's settings are kept with the game's data."),
+    ("m_starting", "Another launcher window has been starting the game for a while. Start it here all the same?"),
     ("m_update_bad", "The update was not installed: {0}"),
     ("m_zip_copied", "The logs' zip is copied: paste it with Ctrl+V into the GitHub form or into Discord. The folder holding it is open too."),
     ("missing", "Something is missing: see Game"),
@@ -878,7 +886,7 @@ static EN: [(&str, &str); 403] = [
     ("xess_missing", "not there or incomplete: Get it (73 MB) for the Intel XeSS upscaler and frame generation choices"),
 ];
 
-static PT: [(&str, &str); 403] = [
+static PT: [(&str, &str); 423] = [
     ("achievement_popup", "Aviso no jogo"),
     ("achievement_popup_note", "Mostra um aviso com som sobre o jogo quando uma conquista desbloqueia. Elas são guardadas mesmo com isto desligado."),
     ("agility_missing", "faltando (obrigatório)"),
@@ -1052,8 +1060,11 @@ static PT: [(&str, &str); 403] = [
     ("m_mfg_missing", "O MFG Unlocker está ligado, mas falta o winmm.dll dele, então ele não faz nada.\n\nColoque o winmm.dll nesta pasta ou desligue o MFG Unlocker:\n{0}\n\nAbrir mesmo assim?"),
     ("m_no_layer", "O larp.exe não foi encontrado."),
     ("m_no_zip", "Nenhum zip foi gerado (ainda não há logs?)."),
+    ("m_not_saved", "Não foi possível salvar as configurações:\n\n{0}\n\nO arquivo anterior continua intacto. Feche outros programas que o tenham aberto e confira se há espaço no disco e se a pasta permite gravação. O launcher tenta de novo na próxima mudança."),
     ("m_nv_heap", "A sua placa NVIDIA guarda os shaders compilados num espaço de 512 MB por padrão, pequeno demais para este jogo: ele pode fechar com \"Device Lost\" (0x887A0005) depois de um tempo.\n\nO LumeGX pode ajustar para 2048 MB, só para o larp.exe. O Windows vai pedir sua permissão.\n\nAjustar agora? (Não: não pergunta de novo.)"),
     ("m_nv_heap_crash", "O jogo fechou com a placa de vídeo parada (\"Device Lost\"), e o espaço de shaders da NVIDIA continua em 512 MB: uma causa comum desse crash na NVIDIA."),
+    ("m_play_before", "Não foi possível salvar estas configurações do jogo; os arquivos citados continuam como estavam:\n\n{0}\n\nO jogo abre com o que eles contêm. Feche outros programas que os tenham abertos e confira se a pasta permite gravação."),
+    ("m_play_cut", "Este arquivo de configuração pode ter sido gravado só em parte, e ainda não foi possível restaurar o arquivo bom:\n\n{0}\n\nHá uma cópia guardada. O melhor é fechar outros programas e janelas do launcher que tenham o arquivo aberto e clicar em JOGAR de novo.\n\nAbrir mesmo assim com as configurações como estão agora? Algumas podem se perder."),
     ("m_presetk", "Montar o Preset K do HelixSR?\n\nO Preset K é a rede do DLSS 4 da NVIDIA: mais nítida que a Model E, um pouco mais lenta, e pode cintilar na folhagem. O HelixSR monta neste PC (testado em placas AMD RDNA).\n\nO launcher vai:\n• baixar o HelixSR 3.4.1 de novo da release no GitHub (281 MB, SHA-256 conferido), porque o setup precisa dos arquivos dele;\n• rodar o setup do HelixSR, que baixa a DLL do DLSS do GitHub da NVIDIA (56 MB, sob a licença da NVIDIA, usada uma vez e apagada) e monta o Preset K neste PC (muitos minutos; o JOGAR espera terminar).\n\nA rede que você tem agora continua como está. O que for montado serve só para este PC: não compartilhe."),
     ("m_rdn_lost", "A placa de vídeo foi perdida enquanto o RDNative estava ligado. O RDNative está desligado agora.\n\nReinicie o PC antes de jogar de novo (Reiniciar, não Desligar). Depois disso você pode ligá-lo outra vez."),
     ("m_rdn_lost_since", "A última sessão com o RDNative terminou com a placa de vídeo perdida, ou o PC caiu. O RDNative está desligado agora. Você pode ligá-lo de novo em Ferramentas."),
@@ -1072,6 +1083,7 @@ static PT: [(&str, &str); 403] = [
     ("m_saves_found", "Esta pasta do LumeGX ainda não tem saves do jogo, e outra pasta do LumeGX ao lado dela tem:\n\n{0}\n({1} arquivos de save, o mais novo de {2})\n\nCopiar os saves e as configurações do jogo para cá? A outra pasta fica como está."),
     ("m_share_failed", "Não deu certo: {0}"),
     ("m_share_no_game", "Escolha a pasta do jogo primeiro (aba Jogo): os ajustes do F10 ficam junto dos dados do jogo."),
+    ("m_starting", "Outra janela do launcher está iniciando o jogo há algum tempo. Abrir aqui mesmo assim?"),
     ("m_update_bad", "A atualização não foi instalada: {0}"),
     ("m_zip_copied", "O zip dos logs foi copiado: cole com Ctrl+V no formulário do GitHub ou no Discord. A pasta onde ele está também fica aberta."),
     ("missing", "Falta algo: veja Jogo"),

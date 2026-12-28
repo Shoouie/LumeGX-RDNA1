@@ -14,6 +14,7 @@
 #![windows_subsystem = "windows"]
 
 mod community;
+mod keptcopy;
 mod lab;
 mod notes;
 mod deps;
@@ -51,6 +52,8 @@ fn main() -> eframe::Result<()> {
     // was found above may be half of each version.
     let waited = std::time::Instant::now();
     drop(recovery::hold(&root.dir, std::time::Duration::from_secs(20)));
+    // A settings file whose writing was cut short: the good one back, before anything reads it.
+    keptcopy::mend(&keptcopy::places());
     let recovered = recovery::recover(&root.dir);
     if recovered.is_some() || waited.elapsed().as_millis() > 90 {
         root = paths::Root::find();
@@ -163,7 +166,8 @@ fn play_now(root: &paths::Root) -> Option<i32> {
         rdnative::put_away(&layer.bin);
         return None;
     }
-    let game = play::start(&mut s, layer);
+    // (Where the game's files cannot be written the window says so first.)
+    let game = play::start(&mut s, layer, play::Go::default());
     // What the game's files hold now is kept with the choices.
     let _ = play::keep(&mut s, &mut on_disk, &root.ini());
     let game = std::cell::RefCell::new(game.ok()?);

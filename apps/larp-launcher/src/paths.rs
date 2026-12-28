@@ -223,24 +223,64 @@ pub fn title_id(game_dir: &str) -> Option<String> {
 /// `bytes` as the whole of `path`, never half of it: written to a file beside it, flushed to the
 /// disk, then put in its place, so a crash or a power cut mid-write leaves the old file or the
 /// new one, not an empty one (a choices file written in place could be lost so). Where it cannot
-/// be put in place (another program holds the file without letting it be replaced), it is
-/// written in place as before.
+/// be put there, also not when tried again for a moment (a virus scanner lets go of it soon), it is
+/// written in place, with a copy of the good file kept elsewhere until that is done
+/// (`crate::keptcopy`). On an error, which names the file, the one before is there as it was.
 pub fn write_whole(path: &Path, bytes: impl AsRef<[u8]>) -> std::io::Result<()> {
-    use std::io::Write;
-    let bytes = bytes.as_ref();
+    let stage = |temp: &Path, bytes: &[u8]| {
+        use std::io::Write;
+        let mut f = std::fs::File::create(temp)?;
+        f.write_all(bytes)?;
+        f.sync_all()
+    };
+    let in_place = |path: &Path, bytes: &[u8]| {
+        crate::keptcopy::write_in_place(path, bytes, &crate::keptcopy::places(), &crate::keptcopy::synced)
+    };
+    put_whole(path, bytes.as_ref(), &stage, &|from, to| std::fs::rename(from, to), &std::thread::sleep, &in_place)
+}
+
+/// Whether what stopped a file from being written may be over in a moment: another program has it open.
+fn passes_soon(e: &std::io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE};
+    e.raw_os_error().is_some_and(|c| [ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE].contains(&(c as u32)))
+}
+
+/// [`write_whole`] with its steps given: `stage` writes a file beside `path`, `place` puts it there,
+/// `in_place` is the last road.
+fn put_whole(
+    path: &Path,
+    bytes: &[u8],
+    stage: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>,
+    place: &dyn Fn(&Path, &Path) -> std::io::Result<()>,
+    pause: &dyn Fn(std::time::Duration),
+    in_place: &dyn Fn(&Path, &[u8]) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    /// Before each try but the first, in ms: 0.3 s in all, as the window may wait for it.
+    const AGAIN: [u64; 4] = [20, 40, 80, 160];
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{}.tmp", std::process::id()));
     let temp = path.with_file_name(name);
-    let staged = (|| {
-        let mut f = std::fs::File::create(&temp)?;
-        f.write_all(bytes)?;
-        f.sync_all()
-    })();
-    if staged.is_ok() && std::fs::rename(&temp, path).is_ok() {
-        return Ok(());
+    let mut staged = false;
+    let mut put = || {
+        if !staged {
+            stage(&temp, bytes)?;
+            staged = true;
+        }
+        place(&temp, path)
+    };
+    let mut done = put();
+    for ms in AGAIN {
+        if !done.as_ref().is_err_and(passes_soon) {
+            break;
+        }
+        pause(std::time::Duration::from_millis(ms));
+        done = put();
     }
-    let _ = std::fs::remove_file(&temp);
-    std::fs::write(path, bytes)
+    if done.is_err() {
+        let _ = std::fs::remove_file(&temp);
+        done = in_place(path, bytes);
+    }
+    done.map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))
 }
 
 /// Whether there is a file in `dir` or below it: looks no further than the first.
@@ -812,8 +852,89 @@ mod tests {
             let _held = std::fs::OpenOptions::new().read(true).share_mode(1 | 2).open(&ini).unwrap();
             write_whole(&ini, "a = 3\r\n").unwrap();
         }
-        assert_eq!(std::fs::read_to_string(&ini).unwrap(), "a = 3\r\n");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // Nor to write it: the old one stays whole, and it is said.
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&ini).unwrap();
+            let e = write_whole(&ini, "a = 9\r\n").unwrap_err();
+            assert!(e.to_string().contains("launcher.ini"), "{e}");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(std::fs::read_to_string(&ini).unwrap(), "a = 3\r\n");
+        // Held for a moment only, as by a virus scanner: it goes through.
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let held = std::fs::OpenOptions::new().read(true).share_mode(1 | 2).open(&ini).unwrap();
+            let gone = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                drop(held);
+            });
+            write_whole(&ini, "a = 4\r\n").unwrap();
+            gone.join().unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&ini).unwrap(), "a = 4\r\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A full disk, a write cut short and a refused replacement each leave the good file as it was.
+    #[test]
+    fn a_write_that_fails_leaves_the_good_file() {
+        use std::cell::Cell;
+        use std::io::Error;
+        let dir = std::env::temp_dir().join(format!("larp-write-fails-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini = dir.join("launcher.ini");
+        std::fs::write(&ini, "good").unwrap();
+        let (stages, places, waited) = (Cell::new(0), Cell::new(0), Cell::new(0));
+        let whole = |temp: &Path, bytes: &[u8]| {
+            stages.set(stages.get() + 1);
+            std::fs::write(temp, bytes)
+        };
+        let pause = |t: std::time::Duration| waited.set(waited.get() + t.as_millis());
+        // The last road is closed too (its own tests: `crate::keptcopy`).
+        let last = |_: &Path, _: &[u8]| Err(Error::from_raw_os_error(5));
+        let same = |what: &str| {
+            assert_eq!(std::fs::read_to_string(&ini).unwrap(), "good", "{what}");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "{what}: nothing beside it");
+        };
+        // The disk is full in the middle of the write (112): not tried again.
+        let full = |temp: &Path, bytes: &[u8]| {
+            stages.set(stages.get() + 1);
+            std::fs::write(temp, &bytes[..1])?;
+            Err(Error::from_raw_os_error(112))
+        };
+        let never = |_: &Path, _: &Path| -> std::io::Result<()> { panic!("half a file is not put in place") };
+        assert!(put_whole(&ini, b"new", &full, &never, &pause, &last).is_err());
+        assert_eq!((stages.take(), waited.take()), (1, 0));
+        same("full");
+        // The replacement refused for good (5): tried for 0.3 s, the file beside it written once.
+        let refused = |_: &Path, _: &Path| {
+            places.set(places.get() + 1);
+            Err(Error::from_raw_os_error(5))
+        };
+        let e = put_whole(&ini, b"new", &whole, &refused, &pause, &last).unwrap_err();
+        assert_eq!((e.kind(), stages.take(), places.take(), waited.take()), (std::io::ErrorKind::PermissionDenied, 1, 5, 300));
+        same("refused");
+        // Refused twice (32), then let through.
+        let twice = |from: &Path, to: &Path| {
+            places.set(places.get() + 1);
+            if places.get() < 3 { Err(Error::from_raw_os_error(32)) } else { std::fs::rename(from, to) }
+        };
+        put_whole(&ini, b"new", &whole, &twice, &pause, &last).unwrap();
+        assert_eq!(std::fs::read_to_string(&ini).unwrap(), "new");
+        // The launcher ends in the middle: half a file lies beside the good one, and the next write goes through.
+        std::fs::write(&ini, "good").unwrap();
+        let cut = |temp: &Path, bytes: &[u8]| -> std::io::Result<()> {
+            std::fs::write(temp, &bytes[..1])?;
+            std::panic::resume_unwind(Box::new("the end"))
+        };
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| put_whole(&ini, b"new", &cut, &never, &pause, &last)));
+        assert!(ended.is_err());
+        assert_eq!(std::fs::read_to_string(&ini).unwrap(), "good");
+        write_whole(&ini, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&ini).unwrap(), "new");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

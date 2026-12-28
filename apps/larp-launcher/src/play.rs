@@ -945,6 +945,12 @@ fn mouse_to_write(s: &Settings, layer: &Layer, id: &str) -> Values {
     values
 }
 
+/// The error with the file it is about.
+fn naming(path: &Path, e: &std::io::Error) -> String {
+    let (path, e) = (path.display().to_string(), e.to_string());
+    if e.contains(&path) { e } else { format!("{path}: {e}") }
+}
+
 /// Writes PLAY's choices into the files of the title `id`, and notes them in `s`.
 fn write_choices(s: &mut Settings, layer: &Layer, id: &str) -> std::io::Result<()> {
     texture_step(s, layer, id);
@@ -964,10 +970,14 @@ fn write_choices(s: &mut Settings, layer: &Layer, id: &str) -> std::io::Result<(
         file.retain(|(k, _)| *k != "texture_memory");
         file.push(("texture_memory", mine.into()));
     }
-    set_ini_values(&data.join("settings.ini"), &file)?;
-    set_ini_values(&data.join("menu_style.ini"), &menu)?;
+    // Each for itself: one that cannot be written does not keep the others from it.
+    let mut all = vec![(data.join("settings.ini"), file), (data.join("menu_style.ini"), menu)];
     if !mouse.is_empty() {
-        set_ini_values(&controls_ini(layer), &mouse)?;
+        all.push((controls_ini(layer), mouse));
+    }
+    let failed: Vec<_> = all.iter().filter_map(|(path, values)| set_ini_values(path, values).err().map(|e| naming(path, &e))).collect();
+    if !failed.is_empty() {
+        return Err(std::io::Error::other(failed.join("\n")));
     }
     let want = wanted(s, layer);
     note_seen(s, layer, id, &want);
@@ -1657,8 +1667,118 @@ pub fn share(layer: &Layer, game_dir: &str, file: &Path, export: bool, lang: &st
 /// The log of the run before is kept beside it if that run ended badly
 /// (`larp_core::runlog`). The game's process: `larp.exe` is the game itself (it starts no other), so it ends when the
 /// game does. What the files hold is noted in `s` (`game_seen`), for the caller to save.
-pub fn start(s: &mut Settings, layer: &Layer) -> anyhow::Result<std::process::Child> {
-    let game = prepared(s, layer);
+///
+/// The error is [`Running`] where this folder's game runs by now: started by another window since
+/// the caller looked, and [`Starting`] where another window is still at it. Nothing of its files is
+/// touched then. It is [`Unwritten`] where the choices could not be written to the game's files, and
+/// [`Broken`] while one of them is only partly there. `go` is what the player said to the first ones.
+pub fn start(s: &mut Settings, layer: &Layer, go: Go) -> anyhow::Result<std::process::Child> {
+    start_unless(s, layer, go, std::time::Duration::from_secs(10), &|| crate::paths::game_processes_of(&layer.exe))
+}
+
+/// What the player agreed to for one start ([`start`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Go {
+    /// With what the game's settings files hold, where they cannot be written ([`Unwritten`]).
+    pub old_settings: bool,
+    /// Though another window has not done with its start ([`Starting`]).
+    pub past_start: bool,
+    /// Though a settings file may be cut short ([`Broken`]).
+    pub past_cut: bool,
+}
+
+/// Another window has been starting this folder's game for a while, which does not run yet ([`start`]).
+#[derive(Debug)]
+pub struct Starting;
+
+impl std::fmt::Display for Starting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another window is starting the game")
+    }
+}
+
+impl std::error::Error for Starting {}
+
+/// Files of this folder whose writing was cut short, and the good ones not put back yet
+/// (`crate::keptcopy`): the game reads them only at the player's word ([`start`]).
+#[derive(Debug)]
+pub struct Broken(String);
+
+impl std::fmt::Display for Broken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Broken {}
+
+/// Puts back what was cut short; [`Broken`] while that fails for a file of this folder, or another
+/// window does not get done with writing one of the title `id`. With `past` it is tried once, and what
+/// is left is returned.
+fn put_right(layer: &Layer, id: Option<&str>, past: bool) -> Result<Vec<std::path::PathBuf>, Broken> {
+    let places = crate::keptcopy::places();
+    let absolute = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let (home, keys) = (absolute(&layer.home), absolute(&controls_ini(layer)));
+    let mut files = vec![keys.clone()];
+    files.extend(id.into_iter().flat_map(|id| ["settings.ini", "menu_style.ini"].map(|name| home.join("data").join(id).join(name))));
+    // (A write takes a moment.)
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    loop {
+        let mut broken = crate::keptcopy::mend(&places);
+        broken.retain(|path| path.starts_with(&home) || *path == keys);
+        broken.extend(files.iter().filter(|path| crate::keptcopy::waits(path, &places)).cloned());
+        broken.sort();
+        broken.dedup();
+        if broken.is_empty() || past {
+            return Ok(broken);
+        }
+        if std::time::Instant::now() >= until {
+            return Err(Broken(broken.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join("\n")));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Settings files of the game could not be written ([`start`]): which, and why. They are as they were.
+#[derive(Debug)]
+pub struct Unwritten(String);
+
+impl std::fmt::Display for Unwritten {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unwritten {}
+
+/// This folder's game runs already ([`start`]).
+#[derive(Debug)]
+pub struct Running;
+
+impl std::fmt::Display for Running {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the game of this folder is running")
+    }
+}
+
+impl std::error::Error for Running {}
+
+fn start_unless(
+    s: &mut Settings,
+    layer: &Layer,
+    go: Go,
+    wait: std::time::Duration,
+    running: &dyn Fn() -> Vec<u32>,
+) -> anyhow::Result<std::process::Child> {
+    // Until its process is there, which the next one to start finds.
+    let one = crate::recovery::hold_start(&layer.home, if go.past_start { std::time::Duration::ZERO } else { wait });
+    if !running().is_empty() {
+        return Err(Running.into());
+    }
+    if one.is_err() && !go.past_start {
+        return Err(Starting.into());
+    }
+    let game = prepared(s, layer, go, running);
     match &game {
         // It runs from the files beside it now.
         Ok(_) => crate::rdnative::release(&layer.bin),
@@ -1667,12 +1787,17 @@ pub fn start(s: &mut Settings, layer: &Layer) -> anyhow::Result<std::process::Ch
         }
         Err(_) => {}
     }
+    drop(one);
     game
 }
 
-fn prepared(s: &mut Settings, layer: &Layer) -> anyhow::Result<std::process::Child> {
+fn prepared(s: &mut Settings, layer: &Layer, go: Go, running: &dyn Fn() -> Vec<u32>) -> anyhow::Result<std::process::Child> {
     // Not from files an update is moving.
     let _files = crate::recovery::hold(&layer.home, std::time::Duration::from_secs(20))?;
+    // (That may have taken a while.)
+    if !running().is_empty() {
+        return Err(Running.into());
+    }
     for d in ["data", "cache", "logs"] {
         std::fs::create_dir_all(layer.home.join(d))?;
     }
@@ -1683,18 +1808,26 @@ fn prepared(s: &mut Settings, layer: &Layer) -> anyhow::Result<std::process::Chi
     } else if !crate::paths::game_running() {
         anyhow::ensure!(crate::rdnative::put_away(&layer.bin), "RDNative: d3d12.dll");
     }
-    start_from(s, layer, extension)
+    start_from(s, layer, extension, go)
 }
 
 /// [`start`], once the files beside `larp.exe` are as they are to be: `extension` says whether the experimental driver
 /// extension's are there.
-fn start_from(s: &mut Settings, layer: &Layer, extension: bool) -> anyhow::Result<std::process::Child> {
+fn start_from(s: &mut Settings, layer: &Layer, extension: bool, go: Go) -> anyhow::Result<std::process::Child> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    apply_keyboard(s, layer)?;
     let id = crate::paths::title_id(s.get("game_dir"));
-    if let Some(id) = &id {
-        write_choices(s, layer, id)?;
+    // Before they are read, and again after they were written.
+    let mut cut = put_right(layer, id.as_deref(), go.past_cut)?;
+    let keys = apply_keyboard(s, layer).err().map(|e| naming(&controls_ini(layer), &e));
+    let choices = id.as_ref().and_then(|id| write_choices(s, layer, id).err()).map(|e| e.to_string());
+    cut.extend(put_right(layer, id.as_deref(), go.past_cut)?);
+    cut.sort();
+    cut.dedup();
+    // (Up to 1.0.16 the game did not start then. What stands in its files is good all the same.)
+    let unwritten: Vec<_> = keys.into_iter().chain(choices).collect();
+    if !unwritten.is_empty() && !go.old_settings {
+        return Err(Unwritten(unwritten.join("\n")).into());
     }
     let env = environment(s, layer, id.is_some(), &crate::paths::stamp_now());
     let logs = layer.home.join("logs");
@@ -1707,6 +1840,12 @@ fn start_from(s: &mut Settings, layer: &Layer, extension: bool) -> anyhow::Resul
     let _ = std::io::Write::write_fmt(&mut err, format_args!("{}\n", crate::gamefiles::note(s.get("game_dir"))));
     if let Some(note) = crate::recovery::build_note(&layer.exe) {
         let _ = std::io::Write::write_fmt(&mut err, format_args!("{note}\n"));
+    }
+    for path in &cut {
+        let _ = std::io::Write::write_fmt(&mut err, format_args!("launcher       warning: a settings file may be cut short, started all the same at the player's word: {}\n", path.display()));
+    }
+    for e in unwritten.iter().flat_map(|e| e.lines()) {
+        let _ = std::io::Write::write_fmt(&mut err, format_args!("launcher       warning: a settings file could not be written and is as before: {e}\n"));
     }
     if let Some(note) = crate::rdnative::head_note(s, layer, extension) {
         let _ = std::io::Write::write_fmt(&mut err, format_args!("{note}\n"));
@@ -1780,6 +1919,179 @@ mod tests {
             write_dll(&bin.join("dlss").join("nvngx_dlss.dll"));
         }
         Layer { exe: bin.join("larp.exe"), bin, replace: None, home: dir.to_path_buf() }
+    }
+
+    /// A settings file of the game that can neither be replaced nor written: said first, then started
+    /// with what is there, and the file is as it was.
+    #[test]
+    fn the_game_starts_with_its_old_settings_where_they_cannot_be_written() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("larp-old-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut layer = layer_in(&dir, false, false);
+        std::fs::create_dir_all(&layer.bin).unwrap();
+        layer.exe = layer.bin.join("stand-in.exe");
+        let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from).join("System32");
+        std::fs::copy(system.join("where.exe"), &layer.exe).unwrap();
+        let game = dir.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(game.join("MicrosoftGame.config"), "<Game><TitleId>7952987A</TitleId></Game>").unwrap();
+        let ini = dir.join("data").join("7952987A").join("settings.ini");
+        std::fs::create_dir_all(ini.parent().unwrap()).unwrap();
+        std::fs::write(&ini, "mine = 1\r\n").unwrap();
+        let mut s = Settings::default();
+        s.set("game_dir", game.display().to_string());
+        let start = |s: &mut Settings, old_settings| start_unless(s, &layer, Go { old_settings, ..Go::default() }, std::time::Duration::from_secs(20), &Vec::new);
+        {
+            let _held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&ini).unwrap();
+            let e = start(&mut s, false).unwrap_err();
+            assert!(e.is::<Unwritten>() && e.to_string().contains("settings.ini"), "{e}");
+            // Only the one that failed is named, and the other is written all the same.
+            assert!(!e.to_string().contains("menu_style.ini"), "{e}");
+            let menu = std::fs::read_to_string(ini.with_file_name("menu_style.ini")).unwrap_or_default();
+            assert!(!menu.is_empty());
+            start(&mut s, true).unwrap().wait().unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&ini).unwrap(), "mine = 1\r\n");
+        let log = std::fs::read_to_string(dir.join("logs").join("play.log")).unwrap();
+        assert!(log.contains("could not be written and is as before"), "{log}");
+        // Let go of: written as ever, nothing asked.
+        start(&mut s, false).unwrap().wait().unwrap();
+        let text = std::fs::read_to_string(&ini).unwrap();
+        assert!(text.contains("mine = 1") && text.len() > 12, "{text}");
+        // Cut short, and held so that the good one cannot be put back: no start, whatever was agreed to,
+        // until it can.
+        let mut held = None;
+        {
+            let hold = std::cell::RefCell::new(&mut held);
+            let cut = |path: &Path, bytes: &[u8]| -> std::io::Result<()> {
+                if hold.borrow().is_none() {
+                    std::fs::write(path, &bytes[..3])?;
+                    **hold.borrow_mut() = Some(std::fs::OpenOptions::new().read(true).share_mode(1).open(path)?);
+                }
+                Err(std::io::Error::from_raw_os_error(5))
+            };
+            assert!(crate::keptcopy::write_in_place(&ini, b"new = 5\r\n", &crate::keptcopy::places(), &cut).is_err());
+        }
+        for old_settings in [false, true, true] {
+            let e = start(&mut s, old_settings).unwrap_err();
+            assert!(e.is::<Broken>() && e.to_string().contains("settings.ini"), "{e}");
+        }
+        assert_eq!(std::fs::read_to_string(&ini).unwrap(), "new");
+        drop(held);
+        start(&mut s, false).unwrap().wait().unwrap();
+        let good = std::fs::read_to_string(&ini).unwrap();
+        assert!(good.contains("mine = 1"));
+        // Another window that stands still in the middle of its write: PLAY here neither starts nor
+        // touches the file, and starts once the other is done.
+        let log = dir.join("logs").join("play.log");
+        std::fs::write(&log, "of the run before").unwrap();
+        let new = format!("{good}more = 2\r\n");
+        let stands = |path: &Path, bytes: &[u8]| -> std::io::Result<()> {
+            let half = &bytes[..bytes.len() / 2];
+            std::fs::write(path, half)?;
+            for old_settings in [false, true] {
+                let mut s = Settings::default();
+                s.set("game_dir", game.display().to_string());
+                let e = start(&mut s, old_settings).unwrap_err();
+                assert!(e.is::<Broken>() && e.to_string().contains("settings.ini"), "{e}");
+            }
+            assert_eq!(std::fs::read(path).unwrap(), half);
+            assert_eq!(std::fs::read_to_string(&log).unwrap(), "of the run before");
+            crate::keptcopy::synced(path, bytes)
+        };
+        crate::keptcopy::write_in_place(&ini, new.as_bytes(), &crate::keptcopy::places(), &stands).unwrap();
+        start(&mut s, false).unwrap().wait().unwrap();
+        assert!(std::fs::read_to_string(&ini).unwrap().contains("more = 2"));
+        // A copy that nobody can open, the file whole: asked, and with the player's yes the game starts
+        // and the choices are written as ever.
+        let place = crate::keptcopy::places().remove(0);
+        std::fs::create_dir_all(&place).unwrap();
+        let copy = place.join(format!("{}stuck.kept", crate::keptcopy::named(&ini)));
+        let stuck = std::fs::OpenOptions::new().write(true).create(true).truncate(true).share_mode(0).open(&copy).unwrap();
+        std::fs::write(&ini, "mine = 1\r\n").unwrap();
+        assert!(start(&mut s, true).unwrap_err().is::<Broken>());
+        assert_eq!(std::fs::read_to_string(&ini).unwrap(), "mine = 1\r\n");
+        let go = Go { past_cut: true, ..Go::default() };
+        start_unless(&mut s, &layer, go, std::time::Duration::from_secs(20), &Vec::new).unwrap().wait().unwrap();
+        let text = std::fs::read_to_string(&ini).unwrap();
+        assert!(text.contains("mine = 1") && text.len() > 12, "{text}");
+        assert!(std::fs::read_to_string(&log).unwrap().contains("may be cut short"));
+        drop(stuck);
+        let _ = std::fs::remove_file(&copy);
+        // Really cut, and held so that it can be replaced but not written: after the yes the half is
+        // written anew with the choices, and the good one still lies beside the copies.
+        std::fs::write(&ini, "mine = 1\r\nonly_in_f10 = 7\r\n").unwrap();
+        let held = std::cell::RefCell::new(None);
+        let cut = |path: &Path, bytes: &[u8]| -> std::io::Result<()> {
+            if held.borrow().is_none() {
+                std::fs::write(path, &bytes[..5])?;
+                *held.borrow_mut() = Some(std::fs::OpenOptions::new().read(true).share_mode(1 | 4).open(path)?);
+            }
+            Err(std::io::Error::from_raw_os_error(5))
+        };
+        assert!(crate::keptcopy::write_in_place(&ini, b"new = 5\r\n", &crate::keptcopy::places(), &cut).is_err());
+        assert!(start(&mut s, false).unwrap_err().is::<Broken>());
+        start_unless(&mut s, &layer, go, std::time::Duration::from_secs(20), &Vec::new).unwrap().wait().unwrap();
+        assert!(std::fs::read_to_string(&log).unwrap().contains("may be cut short"));
+        drop(held);
+        start(&mut s, false).unwrap().wait().unwrap();
+        assert!(!std::fs::read_to_string(&ini).unwrap().contains("only_in_f10"));
+        let aside = crate::keptcopy::aside(&ini, &place);
+        assert!(String::from_utf8_lossy(&std::fs::read(&aside).unwrap()).contains("only_in_f10 = 7"));
+        let _ = std::fs::remove_file(&aside);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two windows that both found no game running start it at the same moment: one does, the other is
+    /// told, and the log of the game that runs is not begun anew.
+    #[test]
+    fn of_two_starts_at_once_one_is_told_that_the_game_runs() {
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        let dir = std::env::temp_dir().join(format!("larp-two-starts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut layer = layer_in(&dir, false, false);
+        std::fs::create_dir_all(&layer.bin).unwrap();
+        // (A program of Windows' in the game's place, that ends at once.)
+        layer.exe = layer.bin.join("stand-in.exe");
+        let system = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from("C:\\Windows"), PathBuf::from).join("System32");
+        std::fs::copy(system.join("where.exe"), &layer.exe).unwrap();
+        let log = dir.join("logs").join("play.log");
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+        let start = |running: &dyn Fn() -> Vec<u32>| {
+            let mut s = Settings::default();
+            start_unless(&mut s, &layer, Go::default(), WAIT, running).map(|mut game| game.wait()).map_err(|e| e.is::<Running>())
+        };
+        assert!(start(&Vec::new).is_ok(), "none runs: started");
+        std::fs::write(&log, "of the game that runs").unwrap();
+        assert_eq!(start(&|| vec![7]).unwrap_err(), true, "told that it runs");
+        // Two more, both let go while a third start is under way: neither looks before that one's game is there.
+        let held = crate::recovery::hold_start(&dir, std::time::Duration::ZERO).unwrap().unwrap();
+        assert!(crate::recovery::hold_start(&dir, std::time::Duration::from_millis(150)).is_err(), "one at a time");
+        // One that is at it for too long: said, not passed by.
+        let short = std::time::Duration::from_millis(150);
+        let mut s = Settings::default();
+        assert!(start_unless(&mut s, &layer, Go::default(), short, &Vec::new).unwrap_err().is::<Starting>());
+        assert!(start_unless(&mut s, &layer, Go::default(), short, &|| vec![7]).unwrap_err().is::<Running>());
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "of the game that runs");
+        // The player's yes goes past it, but not past a game that runs by now.
+        let past = Go { past_start: true, ..Go::default() };
+        assert!(start_unless(&mut s, &layer, past, short, &|| vec![7]).unwrap_err().is::<Running>());
+        start_unless(&mut s, &layer, past, short, &Vec::new).unwrap().wait().unwrap();
+        std::fs::write(&log, "of the game that runs").unwrap();
+        let runs = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            let both = [(); 2].map(|()| scope.spawn(|| start(&|| (0..runs.load(SeqCst)).collect())));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(both.iter().all(|t| !t.is_finished()));
+            runs.store(1, SeqCst);
+            drop(held);
+            for t in both {
+                assert_eq!(t.join().unwrap().unwrap_err(), true, "told that the game runs");
+            }
+        });
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "of the game that runs");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

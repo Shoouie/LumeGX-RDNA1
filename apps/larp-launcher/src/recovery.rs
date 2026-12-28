@@ -66,6 +66,23 @@ pub fn hold(dir: &Path, wait: Duration) -> Result<Option<fs::File>> {
         return Ok(None);
     }
     let Ok(file) = fs::OpenOptions::new().create(true).truncate(false).write(true).open(store.join("files.lock")) else { return Ok(None) };
+    wait_for(file, wait, "LumeGX is being updated")
+}
+
+/// Held while the game of the folder `dir` is being started, from the last look whether it runs until
+/// it does: of two windows or shortcuts that start it at once, the second looks when the first one's
+/// game is there. Windows lets go of it when the launcher ends, however it ends. None where the file
+/// cannot be made: the start goes on without it, as before. An error where another window has it for
+/// longer than `wait`.
+pub fn hold_start(dir: &Path, wait: Duration) -> Result<Option<fs::File>> {
+    let cache = dir.join("cache");
+    let _ = fs::create_dir_all(&cache);
+    let Ok(file) = fs::OpenOptions::new().create(true).truncate(false).write(true).open(cache.join("start.lock")) else { return Ok(None) };
+    wait_for(file, wait, "another window is starting the game")
+}
+
+/// `file` locked, once whoever has it lets go; an error that says `what` after `wait`.
+fn wait_for(file: fs::File, wait: Duration, what: &'static str) -> Result<Option<fs::File>> {
     let until = Instant::now() + wait;
     loop {
         match file.try_lock() {
@@ -73,7 +90,7 @@ pub fn hold(dir: &Path, wait: Duration) -> Result<Option<fs::File>> {
             Err(fs::TryLockError::WouldBlock) => {}
             Err(_) => return Ok(None),
         }
-        ensure!(Instant::now() < until, "LumeGX is being updated");
+        ensure!(Instant::now() < until, what);
         std::thread::sleep(Duration::from_millis(100));
     }
 }

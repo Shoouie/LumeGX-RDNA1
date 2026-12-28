@@ -642,6 +642,15 @@ fn free_and_total(drive: &str) -> Option<(f64, f64)> {
     ok.then(|| (free as f64 / f64::from(1u32 << 30), total as f64 / f64::from(1u32 << 30)))
 }
 
+/// The bytes that can still be written to the drive `folder` is on.
+pub fn free_bytes(folder: &std::path::Path) -> Option<u64> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let mut free = 0u64;
+    // SAFETY: a terminated path; one output, the others not asked for.
+    let ok = unsafe { GetDiskFreeSpaceExW(crate::paths::wide_path(folder).as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) } != 0;
+    ok.then_some(free)
+}
+
 /// With less than this to give in all (RAM and page files) Windows can run short in a run.
 const NEED_GB: f64 = 40.0;
 

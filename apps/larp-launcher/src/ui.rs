@@ -223,6 +223,8 @@ enum Work {
     Update(Release),
     /// The shader cache deleted (half a minute or more for a full one).
     ClearCache,
+    /// Of it, the translations of older versions alone.
+    ClearOld,
 }
 
 struct Task {
@@ -259,6 +261,9 @@ enum Then {
     NvHeap(bool),
     Update(Release),
     ClearCache,
+    /// Only the shaders of older versions; and the question whether to delete all of them.
+    ClearOld,
+    AskClear,
     Reset,
     /// The separate queue for frame generation on, its warning read.
     FgQueue,
@@ -374,10 +379,13 @@ pub struct App {
     frames: u32,
     check: Check,
     task: Option<Task>,
-    /// Whether the shader cache holds anything (Status). Not its size: a cache of millions of
-    /// files takes a minute to add up, and the window stood still for it.
-    cache_filled: Option<bool>,
-    /// Whether Status tells of Windows' Developer Mode, and the variables that was judged by;
+    /// What the shader cache holds, about (Status): found by a look at some of its folders on a thread
+    /// of its own. All of them take a minute to add up, and the window stood still for it once.
+    cache: Option<services::CacheLook>,
+    cache_rx: Option<Receiver<Option<services::CacheLook>>>,
+    /// Ends the look, or the removal of old shaders, when the window closes or the player says so.
+    cache_stop: Arc<std::sync::atomic::AtomicBool>,
+    /// What Status tells of ReBAR (none under Wine), and the variables and card that was judged by;
     /// looked at again when the window comes back to the front.
     dev_hint: Option<(bool, String)>,
     /// DLLs in place that are not the build the launcher fetches (Status), and their check while
@@ -530,8 +538,10 @@ impl App {
             frames: 0,
             check,
             task: None,
-            cache_filled: None,
-            dev_hint: None,
+            cache: None,
+            cache_rx: None,
+            cache_stop: Arc::default(),
+            rebar: None,
             swaps: Vec::new(),
             swaps_rx: Self::check_swaps(&root),
             reco_pending_first: first_open,
@@ -705,7 +715,7 @@ impl App {
         }
         if answer.is_none() {
             // What cannot be taken back is answered by its button only.
-            let by_button = matches!(d.yes, Then::Update(_) | Then::LabProgress(_) | Then::EndGame(_) | Then::Reset | Then::FgQueue | Then::ClearCache | Then::CloseAnyway | Then::ExtensionOn | Then::ExtensionRemove)
+            let by_button = matches!(d.yes, Then::Update(_) | Then::LabProgress(_) | Then::EndGame(_) | Then::Reset | Then::FgQueue | Then::ClearCache | Then::ClearOld | Then::CloseAnyway | Then::ExtensionOn | Then::ExtensionRemove)
                 // (It comes up some time after the window: that Enter was meant for PLAY.)
                 || matches!(d.three, Some((_, Then::DriverNever(_))));
             let enter = ctx.input_mut(take_enter) && !by_button;
@@ -791,6 +801,8 @@ impl App {
             }
             Then::Update(rel) => self.begin_update(rel, false),
             Then::ClearCache => self.start_task(Work::ClearCache),
+            Then::ClearOld => self.start_task(Work::ClearOld),
+            Then::AskClear => self.ask(self.t("m_clear"), Kind::Question, Then::ClearCache),
             Then::Profile16 => self.s.apply_16gb(play::dlss_runs(self.root.layer.as_ref())),
             Then::MixedAnyway => {
                 self.mixed_ok = true;
@@ -1824,7 +1836,8 @@ impl App {
         // Nothing is sent while the game runs: an upload under way ends here, and its session
         // is sent after this one.
         self.logs_stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let started = play::start(&mut self.s, &layer);
+        self.end_cache_look();
+        let started = play::start(&mut self.s, &layer, self.go);
         // What the game's files hold now is kept with the choices.
         let _ = self.keep();
         match started {
@@ -2247,6 +2260,18 @@ impl App {
                     let _ = tx.send(Ok(Vec::new()));
                 });
             }
+            Work::ClearOld => {
+                self.cache_stop = Arc::default();
+                let stop = self.cache_stop.clone();
+                std::thread::spawn(move || {
+                    let done = services::clear_old_cache(&root, &stop, &|n| {
+                        if let Ok(mut s) = p.lock() {
+                            *s = n.to_string();
+                        }
+                    });
+                    let _ = tx.send(Ok(vec![done.files.to_string(), crate::cachesize::gb(done.bytes)]));
+                });
+            }
             Work::Update(release) => {
                 let release = release.clone();
                 crate::recovery::begin();
@@ -2360,6 +2385,7 @@ impl App {
 
     /// What F10 changed is taken back; first what another window, which may have started the game, saved.
     fn after_game(&mut self) {
+        self.forget_cache();
         // (Where another window or Steam started it.)
         if let Some(layer) = &self.root.layer {
             rdnative::after_run(layer, rdnative::data().as_deref());
@@ -2413,6 +2439,66 @@ impl App {
                     self.game_ended(None, ctx);
                 }
             }
+        }
+    }
+
+    /// The cache is another by now: looked at again when it is next shown.
+    fn forget_cache(&mut self) {
+        self.end_cache_look();
+        self.cache = None;
+    }
+
+    /// A look under way ends: the drive is the game's from here on. What is known already stays shown.
+    fn end_cache_look(&mut self) {
+        self.cache_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.cache_rx = None;
+    }
+
+    /// Has the cache looked at on a thread of its own, once, where a page shows it. That thread is
+    /// never waited for: a drive that sleeps holds nobody up. Not while a game starts or runs, which
+    /// reads the same drive: [`App::after_game`] asks for a new look.
+    fn look_at_cache(&mut self, ctx: &egui::Context) {
+        if self.game_rx.is_some() || self.game_was_running {
+            if self.cache_rx.is_some() {
+                self.end_cache_look();
+            }
+            return;
+        }
+        if let Some(rx) = &self.cache_rx {
+            match rx.try_recv() {
+                Ok(look) => {
+                    self.cache_rx = None;
+                    self.cache = Some(look.unwrap_or(services::CacheLook { filled: false, size: None, free: None }));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.cache_rx = None;
+                    self.cache = Some(services::CacheLook { filled: true, size: None, free: None });
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        } else if self.cache.is_none() && self.root.layer.is_some() && self.task.is_none() {
+            self.cache_stop = Arc::default();
+            let (root, stop, wake) = (self.root.clone(), self.cache_stop.clone(), ctx.clone());
+            let (tx, rx) = channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(services::look_at_cache(&root, &stop));
+                wake.request_repaint();
+            });
+            self.cache_rx = Some(rx);
+        }
+    }
+
+    /// The question before anything of the shader cache goes: the old shaders alone, where there are
+    /// any to speak of, or all of them.
+    fn ask_clear(&mut self) {
+        if paths::game_running() {
+            self.say(self.t("m_close_game"), Kind::Warning);
+        } else if let Some(old) = self.cache.and_then(|c| c.size).filter(crate::cachesize::Size::has_old) {
+            let labels = ["b_clear_old", "b_clear_all", "b_no"].map(|key| self.t(key).to_owned());
+            let text = fmt(self.t("m_clear_old"), &[&crate::cachesize::gb(old.old)]);
+            self.ask_three(text, Kind::Question, labels, Then::ClearOld, Then::AskClear, Then::Nothing);
+        } else {
+            self.ask(self.t("m_clear"), Kind::Question, Then::ClearCache);
         }
     }
 
@@ -2492,7 +2578,14 @@ impl App {
                     self.say(fmt(self.t("m_update_bad"), &[&e]), Kind::Warning);
                 }
                 // Its size on the Status row read again.
-                (Some(Work::ClearCache), _) => self.cache_filled = None,
+                (Some(Work::ClearCache), _) => self.forget_cache(),
+                (Some(Work::ClearOld), done) => {
+                    self.forget_cache();
+                    // As counted, not as it was estimated.
+                    if let Ok([files, gb]) = done.as_deref() {
+                        self.say(fmt(self.t("m_clear_old_done"), &[files, gb]), Kind::Info);
+                    }
+                }
                 (Some(Work::Deps(_)), Err(e)) => {
                     self.swaps_rx = Self::check_swaps(&self.root);
                     self.extension_not_got(e);

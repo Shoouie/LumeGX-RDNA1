@@ -283,11 +283,11 @@ fn put_whole(
     done.map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))
 }
 
-/// Whether there is a file in `dir` or below it: looks no further than the first.
-pub fn holds_files(dir: &Path) -> bool {
-    std::fs::read_dir(dir).is_ok_and(|entries| {
+/// Whether there is a file in `dir` or below it: looks no further than the first, nor past `ends`.
+pub fn holds_files(dir: &Path, ends: &dyn Fn() -> bool) -> bool {
+    !ends() && std::fs::read_dir(dir).is_ok_and(|entries| {
         entries.flatten().any(|e| match e.file_type() {
-            Ok(t) if t.is_dir() => holds_files(&e.path()),
+            Ok(t) if t.is_dir() => holds_files(&e.path(), ends),
             Ok(_) => true,
             Err(_) => false,
         })
@@ -786,9 +786,10 @@ mod tests {
     fn a_folder_of_empty_folders_holds_no_files() {
         let dir = std::env::temp_dir().join(format!("larp-holds-files-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("a").join("b")).unwrap();
-        assert!(!holds_files(&dir) && !holds_files(&dir.join("missing")));
+        let on = || false;
+        assert!(!holds_files(&dir, &on) && !holds_files(&dir.join("missing"), &on));
         std::fs::write(dir.join("a").join("b").join("c"), "x").unwrap();
-        assert!(holds_files(&dir));
+        assert!(holds_files(&dir, &on) && !holds_files(&dir, &|| true));
         let _ = std::fs::remove_dir_all(dir);
     }
 

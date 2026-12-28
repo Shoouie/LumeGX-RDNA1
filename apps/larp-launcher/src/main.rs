@@ -13,6 +13,7 @@
 //! there); `--updated` (the window, opened again by an update); `--get-deps` (no window: the DLLs a new folder is offered, fetched and checked).
 #![windows_subsystem = "windows"]
 
+mod cachesize;
 mod community;
 mod keptcopy;
 mod lab;

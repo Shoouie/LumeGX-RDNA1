@@ -728,6 +728,23 @@ fn results_are_taken_over_only_from_the_same_sources_settings_and_programs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The maxima and minima of `LARP_MAX_SHORT` are checked with NVIDIA's profiles and left alone in AMD's.
+#[test]
+fn the_makers_of_the_profiles_are_told() {
+    let on: Vec<_> = HOSTS.iter().filter(|h| larp_shader::emit::max_short_for(Some(h.vendor()))).map(|h| h.name).collect();
+    assert_eq!(on, ["gtx10-records", "rtx"]);
+}
+
+/// The launcher deletes the translations of older epochs by their date (`larp_core::shaderage`).
+#[test]
+fn the_age_of_old_translations_is_of_the_present_epoch() {
+    assert_eq!(
+        larp_core::shaderage::EPOCH,
+        larp_shader::emit::key::EPOCH,
+        "the epoch was changed: set EPOCH and SINCE of larp-core's shaderage.rs to it and to the day of the change"
+    );
+}
+
 #[test]
 fn every_profile_is_named_once() {
     let names: std::collections::HashSet<_> = HOSTS.iter().map(|h| h.name).collect();

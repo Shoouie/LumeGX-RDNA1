@@ -91,6 +91,199 @@ fn monitor(p: &egui::Painter, pt: Pos2, mode: usize, tone: Color32) {
     }
 }
 #[cfg(test)]
+mod small_card_advice {
+    use super::*;
+
+    /// What takes a small card's memory is told of beside its choices, on such a card alone, and nothing is changed.
+    #[test]
+    fn it_is_shown_only_on_a_card_known_to_be_small() {
+        let dir = std::env::temp_dir().join(format!("larp-small-card-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let mut app = App::new(Root::at(&dir), Some("en".into()), None);
+        app.hw_rx = None;
+        let card = |vram_gb| Hardware { gpu: "AMD Radeon RX 5600 XT".into(), vram_gb, screen_w: 1920, screen_h: 1080, hz: 60, ram_gb: 16., cpu_cores: 8, cpu_threads: 16, card_refused: false, refused: Vec::new(), too_old: None, driver: None };
+        app.s.set("frame_generation", "mvfg 2x");
+        app.s.set("upscaler", "fsr native");
+        for (hw, told) in [(Some(card(6.)), true), (Some(card(4.)), true), (Some(card(8.)), false), (Some(card(0.)), false), (None, false)] {
+            app.hw = hw;
+            let mut texts = Vec::new();
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(area(0., 0., 1200., 4000.)), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| app.page_quality(ui));
+                out.textures_delta.clear();
+                texts = out.shapes.into_iter().filter_map(|s| if let egui::Shape::Text(t) = s.shape { Some(t.galley.text().to_owned()) } else { None }).collect();
+            }
+            for key in ["small_card_upscaler", "small_card_framegen"] {
+                assert_eq!(texts.iter().any(|t| t == app.t(key)), told, "{key}, {:?} GB", app.hw.as_ref().map(|h| h.vram_gb));
+            }
+            assert_eq!((app.s.get("frame_generation"), app.s.get("upscaler")), ("mvfg 2x", "fsr native"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// In every language's own table, not only in English behind it.
+    #[test]
+    fn it_is_there_in_every_language() {
+        for key in ["small_card_upscaler", "small_card_framegen", "rec_small_card"] {
+            let all: std::collections::HashSet<_> = Lang::ALL.iter().map(|&l| text(l, key)).collect();
+            assert_eq!(all.len(), Lang::ALL.len(), "{key}");
+            assert!(!all.contains(key));
+        }
+    }
+}
+
+#[cfg(test)]
+mod rebar_check {
+    use super::*;
+
+    /// Status says how ReBAR stands, with what to do about it above; the button is Developer Mode's alone.
+    #[test]
+    fn it_is_told_in_status_with_what_to_do() {
+        use system::Rebar;
+        let dir = std::env::temp_dir().join(format!("larp-rebar-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let mut app = App::new(Root::at(&dir), Some("en".into()), None);
+        (app.hw, app.hw_rx) = (None, None);
+        let states = [Rebar::On, Rebar::Unchecked, Rebar::Off, Rebar::DeveloperMode, Rebar::Bios, Rebar::Rx5000, Rebar::OldCard, Rebar::OtherDll("dxgi.dll".into())];
+        for told in states.into_iter().map(Some).chain([None]) {
+            app.rebar = Some((told.clone(), format!("{}\n", app.s.get("extra"))));
+            let mut texts = Vec::new();
+            for _ in 0..3 {
+                let input = egui::RawInput { screen_rect: Some(area(0., 0., 1200., 4000.)), ..Default::default() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    app.rebar_hint(ui);
+                    app.status(ui);
+                });
+                out.textures_delta.clear();
+                texts = out.shapes.into_iter().filter_map(|s| if let egui::Shape::Text(t) = s.shape { Some(t.galley.text().to_owned()) } else { None }).collect();
+            }
+            let shown = |t: &str| texts.iter().any(|x| x == t);
+            assert_eq!(shown(app.t("st_rebar")), told.is_some(), "{told:?}");
+            assert_eq!(shown(app.t("b_open")), told == Some(Rebar::DeveloperMode), "{told:?}");
+            assert_eq!(shown(app.t("rebar_unchecked")), told == Some(Rebar::Unchecked), "{told:?}");
+            if let Some(advice) = told.as_ref().and_then(|t| t.advice(Lang::En)) {
+                assert!(shown(&advice), "{told:?}");
+            }
+            assert_eq!(app.rebar.as_ref().map(|(t, _)| t), Some(&told), "not looked at again");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod cache_line {
+    use super::*;
+    use crate::cachesize::Size;
+
+    const GB: u64 = 1 << 30;
+
+    fn texts(ctx: &egui::Context, app: &mut App, click: Option<Pos2>) -> Vec<(String, Pos2)> {
+        let events = click.map_or(vec![], |pos| {
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+        });
+        let input = egui::RawInput { screen_rect: Some(area(0., 0., 1200., 4000.)), events, ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            app.cache_hint(ui);
+            app.status(ui);
+        });
+        out.textures_delta.clear();
+        out.shapes.into_iter().filter_map(|s| if let egui::Shape::Text(t) = s.shape { Some((t.galley.text().to_owned(), t.pos)) } else { None }).collect()
+    }
+
+    /// The line is there only for a large cache, says what is old, and its button asks: the old ones
+    /// first, all of them only by its own question. No look runs in the window's own thread.
+    #[test]
+    fn a_large_cache_has_a_line_with_a_question_and_nothing_goes_by_itself() {
+        let dir = std::env::temp_dir().join(format!("larp-cache-line-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        fonts(&ctx);
+        style(&ctx);
+        let mut app = App::new(Root::at(&dir), Some("en".into()), None);
+        (app.hw, app.hw_rx) = (None, None);
+        app.root.layer = Some(paths::Layer { exe: dir.join("larp.exe"), bin: dir.clone(), replace: None, home: dir.clone() });
+        for (size, line, old) in [
+            (Size { all: 3 * GB, old: GB }, None, true),
+            (Size { all: 9 * GB, old: 0 }, Some("Shader cache: about 9.0 GB"), false),
+            (Size { all: 5 * GB, old: 3 * GB }, Some("Shader cache: about 5.0 GB, of which about 3.0 GB are no longer needed"), true),
+        ] {
+            app.dialogs.clear();
+            app.cache = Some(services::CacheLook { filled: true, size: Some(size), free: None });
+            texts(&ctx, &mut app, None);
+            let shown = texts(&ctx, &mut app, None);
+            assert_eq!(shown.iter().find(|(t, _)| t.contains("GB")).map(|(t, _)| t.as_str()), line);
+            assert!(app.cache_rx.is_none(), "known: not looked at again");
+            let button = shown.iter().find(|(t, _)| t == app.t("b_clear")).map(|&(_, pos)| pos);
+            assert_eq!(button.is_some(), line.is_some());
+            if let Some(pos) = button {
+                texts(&ctx, &mut app, Some(pos + vec2(4., 4.)));
+                assert_eq!(app.dialogs.len(), 1, "the button asks");
+                assert!(app.task.is_none(), "and nothing goes before the answer");
+                app.dialogs.clear();
+            }
+            app.ask_clear();
+            let d = app.dialogs.pop_front().unwrap();
+            if paths::game_running() {
+                continue;
+            }
+            assert_eq!(matches!(d.yes, Then::ClearOld), old);
+            assert_eq!(matches!(d.three, Some((_, Then::AskClear))), old);
+            assert_eq!(matches!(d.yes, Then::ClearCache), !old);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_look_goes_on_beside_a_game() {
+        let dir = std::env::temp_dir().join(format!("larp-cache-game-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(Root::at(&dir), Some("en".into()), None);
+        app.root.layer = Some(paths::Layer { exe: dir.join("larp.exe"), bin: dir.clone(), replace: None, home: dir.clone() });
+        let stopped = |app: &App| app.cache_stop.load(std::sync::atomic::Ordering::Relaxed);
+        // One found running, and one just started from here.
+        for own in [false, true] {
+            app.forget_cache();
+            (app.game_was_running, app.game_rx) = (false, None);
+            app.look_at_cache(&ctx);
+            assert!(app.cache_rx.is_some() && !stopped(&app), "no game: looked at");
+            let (_game, rx) = channel();
+            if own { app.game_rx = Some(rx) } else { app.game_was_running = true }
+            app.look_at_cache(&ctx);
+            assert!(app.cache_rx.is_none() && stopped(&app), "ended with the game's start");
+            app.look_at_cache(&ctx);
+            assert!(app.cache_rx.is_none(), "and none begun beside it");
+        }
+        // What was known stays shown while it runs.
+        app.cache = Some(services::CacheLook { filled: true, size: None, free: None });
+        app.end_cache_look();
+        app.look_at_cache(&ctx);
+        assert!(app.cache.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn its_words_are_in_every_language() {
+        for key in ["b_clear_all", "b_clear_old", "b_clear_stop", "cache_size", "cache_size_old", "m_clear_old", "m_clear_old_done"] {
+            let all: std::collections::HashSet<_> = Lang::ALL.iter().map(|&l| text(l, key)).collect();
+            // (The two Chinese may share a word, and German and Spanish a number's.)
+            assert!(all.len() >= 8 && !all.contains(key), "{key}: {all:?}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod rate_slider {
     use super::*;
 
@@ -866,42 +1059,58 @@ impl App {
         self.developer_hint(ui);
         self.status(ui);
     }
-    /// A quiet line on Windows before 24H2 with Developer Mode off, and a button to Windows' own
-    /// page for it (see `system::developer_mode_hint`). Takes no room elsewhere.
-    fn developer_hint(&mut self, ui: &mut egui::Ui) {
-        let back = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true))));
-        let extra = self.s.get("extra");
-        if back || self.dev_hint.as_ref().is_none_or(|(_, by)| by != extra) {
-            self.dev_hint = Some((system::developer_mode_hint(extra), extra.to_owned()));
-        }
-        if !matches!(self.dev_hint, Some((true, _))) {
-            return;
-        }
-        let button = 84.;
-        let galley = ui.painter().layout(self.t("dev_mode").to_owned(), desc(), c::BANNER_TEXT, ui.available_width() - 44. - button - 24.);
+    /// A quiet line above Status with what there is to say, and a button where `button` names one:
+    /// whether it was clicked.
+    fn quiet_line(&self, ui: &mut egui::Ui, text: String, button: Option<(&str, &str, f32)>) -> Option<egui::Response> {
+        let wide = button.map_or(0., |b| b.2);
+        let galley = ui.painter().layout(text, desc(), c::BANNER_TEXT, ui.available_width() - 44. - wide - 24.);
         let r = slot(ui, (galley.size().y + 22.).max(48.));
         let p = ui.painter();
         panel(p, r, self.color(), false, false);
         center(p, pos2(r.left() + 20., r.center().y), "\u{e946}", icon(12.), c::SUB);
         p.galley(pos2(r.left() + 39., r.center().y - galley.size().y / 2.), galley, c::BANNER_TEXT);
-        let open = area(r.right() - button - 7., r.center().y - 17., button, 34.);
-        let res = hit(ui, open, "developer_mode").on_hover_text("ms-settings:developers");
+        let (id, label, wide) = button?;
+        let open = area(r.right() - wide - 7., r.center().y - 17., wide, 34.);
+        let res = hit(ui, open, id);
         p.rect_filled(open, 7., if res.hovered() { c::FIELD_HOVER } else { c::FIELD });
-        center(p, open.center(), self.t("b_open"), face("semibold", 13.), c::TEXT);
-        if res.clicked() {
+        center(p, open.center(), label, face("semibold", 13.), c::TEXT);
+        Some(res)
+    }
+    /// A quiet line where the shader cache has become large, with the button that asks what to delete.
+    /// Nothing is deleted by itself. Takes no room elsewhere.
+    fn cache_hint(&mut self, ui: &mut egui::Ui) {
+        self.look_at_cache(ui.ctx());
+        let Some(look) = self.cache.filter(|_| self.task.is_none()) else { return };
+        let Some(size) = look.size.filter(|s| s.worth_a_word(look.free)) else { return };
+        let text = format!("{}: {}", self.t("st_cache"), self.cache_words(&size));
+        if self.quiet_line(ui, text, Some(("clear_cache", self.t("b_clear"), 104.))).is_some_and(|res| res.clicked()) {
+            self.ask_clear();
+        }
+    }
+    /// A quiet line where ReBAR is not in use, with what to do about it; where that is Windows' Developer
+    /// Mode, a button to Windows' own page for it (see `system::rebar`). Takes no room elsewhere.
+    fn rebar_hint(&mut self, ui: &mut egui::Ui) {
+        let back = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true))));
+        let extra = self.s.get("extra");
+        // (The card is read on a thread of its own, and may be known only later.)
+        let card = self.hw.as_ref().map_or("", |h| h.gpu.as_str());
+        let by = format!("{extra}\n{card}");
+        if back || self.rebar.as_ref().is_none_or(|(_, was)| *was != by) {
+            let log = self.root.layer.as_ref().and_then(services::log_head);
+            self.rebar = Some((system::rebar(log.as_deref(), extra, card), by));
+        }
+        let Some((Some(rebar), _)) = &self.rebar else { return };
+        let Some(advice) = rebar.advice(self.lang) else { return };
+        let button = (*rebar == system::Rebar::DeveloperMode).then(|| ("developer_mode", self.t("b_open"), 84.));
+        let res = self.quiet_line(ui, advice, button).map(|res| res.on_hover_text("ms-settings:developers"));
+        if res.is_some_and(|res| res.clicked()) {
             paths::open("ms-settings:developers");
         }
     }
     fn status(&mut self, ui: &mut egui::Ui) {
         let layer = self.root.layer.clone();
         let l = layer.as_ref();
-        if self.cache_filled.is_none()
-            && let Some(layer) = l
-        {
-            // The two folders a start fills; the others hold a file or two whatever was compiled.
-            let cache = layer.home.join("cache");
-            self.cache_filled = Some(["shaders", "pipelines"].iter().any(|d| paths::holds_files(&cache.join(d))));
-        }
+        self.look_at_cache(ui.ctx());
         #[derive(Clone, Copy, PartialEq)]
         enum Dot {
             Good,
@@ -1103,14 +1312,17 @@ impl App {
             ),
         };
         rows.push(("st_game", game.0, game.1, dir, None));
-        match (l, self.cache_filled) {
-            (Some(layer), Some(filled)) => rows.push((
-                "st_cache",
-                Dot::Good,
-                self.t(if filled { "cache_ready" } else { "cache_empty" }).to_owned(),
-                layer.home.join("cache").display().to_string(),
-                None,
-            )),
+        match (l, self.cache) {
+            (Some(layer), look) => {
+                let size = look.and_then(|c| c.size).map(|s| self.cache_words(&s));
+                let value = self.clearing().unwrap_or_else(|| match look {
+                    None => "…".to_owned(),
+                    Some(c) => self.t(if c.filled { "cache_ready" } else { "cache_empty" }).to_owned(),
+                });
+                let place = layer.home.join("cache").display().to_string();
+                let tip = size.map_or_else(|| place.clone(), |size| format!("{size}\n{place}"));
+                rows.push(("st_cache", Dot::Good, value, tip, None));
+            }
             _ => rows.push(("st_cache", Dot::Bad, "-".to_owned(), String::new(), None)),
         }
         let busy = self.task.is_some();
@@ -1873,7 +2085,22 @@ impl App {
             self.show_feature(ui, row, feature);
         }
     }
+    /// While the cache is being cleared: the files removed so far.
+    fn clearing(&self) -> Option<String> {
+        let t = self.task.as_ref().filter(|t| matches!(t.work, Work::ClearCache | Work::ClearOld))?;
+        let n = t.progress.lock().map(|p| p.clone()).unwrap_or_default();
+        let text = fmt(self.t("b_clearing"), &[if n.is_empty() { "0" } else { &n }]);
+        Some(if matches!(t.work, Work::ClearOld) { format!("{text} {}", self.t("b_clear_stop")) } else { text })
+    }
+
+    /// The cache's size as Status says it.
+    fn cache_words(&self, size: &crate::cachesize::Size) -> String {
+        let [all, old] = [size.all, size.old].map(crate::cachesize::gb);
+        if size.has_old() { fmt(self.t("cache_size_old"), &[&all, &old]) } else { fmt(self.t("cache_size"), &[&all]) }
+    }
+
     fn page_tools(&mut self, ui: &mut egui::Ui) {
+        self.look_at_cache(ui.ctx());
         self.update_center(ui);
         self.extension_group(ui);
         let layer = self.root.layer.clone();
@@ -1881,11 +2108,9 @@ impl App {
         let sharing = self.share_rx.is_some();
         let checking = self.check_rx.is_some() || self.check_fix_rx.is_some();
         let busy = self.task.is_some();
-        // While the cache is being cleared: the files removed so far.
-        let clearing = self.task.as_ref().filter(|t| matches!(t.work, Work::ClearCache)).map(|t| {
-            let n = t.progress.lock().map(|p| p.clone()).unwrap_or_default();
-            fmt(self.t("b_clearing"), &[if n.is_empty() { "0" } else { &n }])
-        });
+        let clearing = self.clearing();
+        // (Only the old shaders' removal is stopped by a click: what is left is a whole cache at any time.)
+        let stops = matches!(self.task.as_ref().map(|t| &t.work), Some(Work::ClearOld));
         let items = [
             ("saves", "t_saves", "b_open", "\u{e74e}"),
             ("logs", "t_logs", "b_open", "\u{e8a5}"),
@@ -1909,7 +2134,7 @@ impl App {
             for (j, &(op, key, button, gl)) in pair.iter().enumerate() {
                 let r = cell(row, j, pair.len());
                 let note = self.t(&format!("{key}_note"));
-                let ready = (i != 2 || !(sharing || checking)) && (op != "cache" || !busy);
+                let ready = (i != 2 || !(sharing || checking)) && (op != "cache" || (!busy && self.cache_rx.is_none()) || stops);
                 let resp = if ready {
                     hit(ui, r, op)
                 } else {
@@ -1989,12 +2214,10 @@ impl App {
             }
             "zip" => self.report(None),
             "cache" => {
-                if layer.is_some() {
-                    if paths::game_running() {
-                        self.say(self.t("m_close_game"), Kind::Warning);
-                    } else {
-                        self.ask(self.t("m_clear"), Kind::Question, Then::ClearCache);
-                    }
+                if stops {
+                    self.cache_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                } else if layer.is_some() {
+                    self.ask_clear();
                 }
             }
             // A game that runs would write its files again.

@@ -580,6 +580,65 @@ pub fn clear_cache(layer: &Layer, progress: &dyn Fn(u64)) -> u64 {
     n
 }
 
+/// About what the shader cache takes (`crate::cachesize`), on the caller's thread of its own: whether
+/// there is anything in it, its size, and the drive's free room. No old translations are told of where
+/// `larp.exe` is another build than this launcher: what that one reads is not known here.
+pub fn look_at_cache(root: &Root, stop: &std::sync::atomic::AtomicBool) -> Option<CacheLook> {
+    let layer = root.layer.as_ref()?;
+    let cache = layer.home.join("cache");
+    // (One time limit for all of it.)
+    let ends = crate::cachesize::ends_with(stop);
+    // The two folders a start fills; the others hold a file or two whatever was compiled. Not known in
+    // time: a cache that takes so long to look at is not empty.
+    let filled = ["shaders", "pipelines"].iter().any(|d| crate::paths::holds_files(&cache.join(d), &ends)) || ends();
+    let mut size = crate::cachesize::measured(&crate::cachesize::Drive, &cache, &ends);
+    if let Some(size) = size.as_mut().filter(|s| s.old > 0)
+        && !same_build(root)
+    {
+        size.old = 0;
+    }
+    Some(CacheLook { filled, size, free: crate::system::free_bytes(&layer.home) })
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CacheLook {
+    pub filled: bool,
+    /// None where it could not be told in a few seconds.
+    pub size: Option<crate::cachesize::Size>,
+    pub free: Option<u64>,
+}
+
+/// Whether `larp.exe` is of this launcher's own build, as far as they name themselves.
+fn same_build(root: &Root) -> bool {
+    let Some(layer) = &root.layer else { return false };
+    let me = std::env::current_exe().ok();
+    layer.exe.is_file()
+        && me.is_some_and(|me| crate::recovery::two_releases(root, &me).is_none())
+        && crate::recovery::build_note(&layer.exe).is_none()
+}
+
+/// The translations of older versions deleted, and nothing else (`crate::cachesize::remove_old`): until
+/// `stop`, or until the game runs (another window may start it), which is looked at now and then.
+pub fn clear_old_cache(root: &Root, stop: &std::sync::atomic::AtomicBool, progress: &dyn Fn(u64)) -> crate::cachesize::Removed {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(layer) = root.layer.as_ref().filter(|_| same_build(root)) else { return Default::default() };
+    let looked = std::cell::Cell::new(None::<std::time::Instant>);
+    let ends = || {
+        if stop.load(Relaxed) {
+            return true;
+        }
+        if looked.get().is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(2)) {
+            looked.set(Some(std::time::Instant::now()));
+            if crate::paths::game_running() {
+                stop.store(true, Relaxed);
+                return true;
+            }
+        }
+        false
+    };
+    crate::cachesize::remove_old(&crate::cachesize::Drive, &layer.home.join("cache"), &ends, progress)
+}
+
 /// NVIDIA's shader heap for `larp.exe` in MiB as `larp.exe nv-profile` reads it (512, the
 /// driver's, where no profile sets it); `None` where it cannot be asked.
 pub fn nv_heap_mb(layer: &Layer) -> Option<u32> {

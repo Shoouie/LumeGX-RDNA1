@@ -1133,9 +1133,9 @@ impl App {
             [] => match &crash.foreign {
                 Some(file) => fmt(
                     self.tr(
-                        "El juego se cerró con un error el {0}, en un archivo que no es de LumeGX ni del juego:\n\n{1}\n\nEs de un mod o de otro programa (un overlay, por ejemplo). Quítalo o cierra ese programa y prueba de nuevo.\n\n¿Informar igualmente?",
-                        "O jogo fechou com um erro em {0}, em um arquivo que não é do LumeGX nem do jogo:\n\n{1}\n\nEle é de um mod ou de outro programa (um overlay, por exemplo). Remova-o ou feche esse programa e tente de novo.\n\nRelatar mesmo assim?",
-                        "The game closed with an error on {0}, in a file that belongs to neither LumeGX nor the game:\n\n{1}\n\nIt comes from a mod or another program (an overlay, for example). Take it out or close that program, and try again.\n\nReport it all the same?",
+                        "El juego se cerró con un error el {0}. Estaba implicado {1}, que no es parte de LumeGX.\n\nEl archivo es de un mod, de otro programa (un overlay, por ejemplo) o de un controlador. No tiene por qué ser la causa, pero si vuelve a ocurrir, prueba sin él.\n\n¿Informar igualmente?",
+                        "O jogo fechou com um erro em {0}. {1} estava envolvido e não faz parte do LumeGX.\n\nO arquivo é de um mod, de outro programa (um overlay, por exemplo) ou de um driver. Não é necessariamente a causa, mas se acontecer de novo, tente sem ele.\n\nRelatar mesmo assim?",
+                        "The game closed with an error on {0}. {1} was involved, which is not part of LumeGX.\n\nThe file belongs to a mod, another program (an overlay, for example) or a driver. It need not be the cause, but if this happens again, try without it.\n\nReport it all the same?",
                     ),
                     &[&when, file],
                 ),

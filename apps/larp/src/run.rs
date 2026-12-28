@@ -239,9 +239,9 @@ pub fn run(
     let crashes = temp.with_file_name("crashes.log");
     let last_end = temp.with_file_name("last-end.txt");
     if std::env::var_os("LARP_D3D12_DRED").is_none()
-        && let Ok(text) = std::fs::read_to_string(&crashes)
+        && let Ok(log) = std::fs::read(&crashes)
         && let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        && last_crash_was_gpu_failure(&text, now.as_secs(), larp_core::runlog::last_end(&last_end))
+        && last_crash_was_gpu_failure(&String::from_utf8_lossy(&log), now.as_secs(), larp_core::runlog::last_end(&last_end))
     {
         larp_gpu::dred_after_crash();
         println!(

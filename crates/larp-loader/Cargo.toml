@@ -34,6 +34,10 @@ windows-sys = { workspace = true, features = [
     "Win32_System_WindowsProgramming",
 ] }
 
+[dev-dependencies]
+# The game's own allocator, whose records a crash record reads (`crash/words.rs`).
+mimalloc.workspace = true
+
 [features]
 # Debugging switches (scheduled stack dumps and the like).
 diagnostics = []

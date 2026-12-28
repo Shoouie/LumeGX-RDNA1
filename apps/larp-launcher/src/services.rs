@@ -40,7 +40,8 @@ pub fn last_crash(layer: Option<&Layer>) -> Option<Crash> {
 /// The newest crash the games' `crashes.log` hold, however old.
 pub fn written_crash(layer: &Layer) -> Option<Crash> {
     let titles = std::fs::read_dir(layer.home.join("data")).ok()?.flatten();
-    let newest = titles.filter_map(|title| newest_in(&std::fs::read_to_string(title.path().join("crashes.log")).ok()?));
+    // (A byte that is no text, of a record cut short, must not hide the others.)
+    let newest = titles.filter_map(|title| newest_in(&String::from_utf8_lossy(&std::fs::read(title.path().join("crashes.log")).ok()?)));
     // (of two at the same second, the first)
     newest.reduce(|best, c| if c.when > best.when { c } else { best })
 }
@@ -646,6 +647,22 @@ mod tests {
         assert_eq!(newest_zip_since(&dir, later), None);
         let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
         assert_eq!(newest_zip_since(&dir, earlier), Some(dir.join("larp-logs-1.zip")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A record cut inside a character, as earlier versions could leave one, hides neither itself nor the others.
+    #[test]
+    fn a_crash_log_with_a_byte_that_is_no_text_is_read() {
+        let dir = std::env::temp_dir().join(format!("larp-crash-bytes-{}", std::process::id()));
+        let title = dir.join("data").join("7952987A");
+        std::fs::create_dir_all(&title).unwrap();
+        let layer = Layer { exe: dir.join("larp.exe"), bin: dir.join("bin"), replace: None, home: dir.clone() };
+        let mut log = b"unix time 100, process 1\nlarp: old\n  cut \xC3\n".to_vec();
+        std::fs::write(title.join("crashes.log"), &log).unwrap();
+        assert_eq!(written_crash(&layer).unwrap().what, "larp: old");
+        log.extend_from_slice(b"unix time 200, process 2\nlarp: new\n");
+        std::fs::write(title.join("crashes.log"), &log).unwrap();
+        assert_eq!(written_crash(&layer).unwrap().when, 200);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

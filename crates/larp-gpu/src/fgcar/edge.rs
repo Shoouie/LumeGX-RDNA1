@@ -75,8 +75,14 @@ fn travel(to_now: &Matrix, near: f32) -> Option<f32> {
     (to_now[3][3] >= 0.94 && ahead.is_finite()).then_some(ahead)
 }
 
-fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
-    static SHARED: std::sync::OnceLock<Result<Shared, String>> = std::sync::OnceLock::new();
+static SHARED: std::sync::OnceLock<Result<Shared, String>> = std::sync::OnceLock::new();
+
+/// Whether its programs are made, or could not be.
+pub(super) fn settled() -> bool {
+    SHARED.get().is_some()
+}
+
+pub(super) fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
     SHARED
         .get_or_init(|| {
             let sources: Vec<String> = (0..PASSES).map(source).collect();

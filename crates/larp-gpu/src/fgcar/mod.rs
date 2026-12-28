@@ -80,6 +80,40 @@ pub(crate) fn wanted() -> swap::Wanted {
     swap::Wanted { car: on(), edge: edge_on(), low_fps: low_fps(), moment: false }
 }
 
+/// Whether the programs of [`turn`] and [`edge`] are there, or could not be made. If not, a thread of ours is at it, and
+/// the pictures go without the two meanwhile: compiled in the present, they would hold the game up. The thread only
+/// compiles and makes pipelines; it touches no list and no queue. Where it could not run or did not come through, the
+/// two are left out for the run.
+pub(crate) fn moment_ready() -> bool {
+    static ASIDE: crate::fgaside::Aside<(), ()> = crate::fgaside::Aside::new();
+    static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering::Relaxed;
+    if turn::settled() && edge::settled() {
+        return true;
+    }
+    if FAILED.load(Relaxed) {
+        return false;
+    }
+    let asked = ASIDE.ask((), || {
+        // Below the title's threads, as `crate::ours::warm`: nothing waits for these.
+        // SAFETY: a plain call on our own thread.
+        unsafe {
+            use windows::Win32::System::Threading::*;
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+        let device = &crate::host::host()?.device;
+        // (A failure is kept, and told where they are used.)
+        let _ = (turn::shared(device), edge::shared(device));
+        tracing::info!("FSR frame generation to a frame rate: the programs for flicks and the picture's edges are made");
+        Some(())
+    });
+    if asked == crate::fgaside::Asked::Done(None) {
+        FAILED.store(true, Relaxed);
+        tracing::warn!("FSR frame generation to a frame rate: the programs for flicks and the picture's edges could not be made; it goes on without them");
+    }
+    turn::settled() && edge::settled()
+}
+
 /// Hooks the new host `device` for the fixes that are on and for pictures of any
 /// moment ([`crate::fsrfg::any_moment`]), before any other thread has it. In a build
 /// without our passes, or with no folder of AMD's runtime named (`LARP_FSR_PATH`), it

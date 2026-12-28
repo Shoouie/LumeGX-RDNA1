@@ -69,6 +69,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Frame generation
 
+#### Added
+- **FSR frame generation to a frame rate: Auto 30, 40 and 60** (by Ticklect). FSR adds just the pictures it takes to reach that rate, at even steps, as MVFG does. It needs FSR 3.1.6. On cards that run FSR 4's frame generation (RX 9000), and with AMD's own swap chain (`LARP_FSR_FG_PROXY=1`), FSR stays at 2x, and the log says why. **If your settings already say FSR with Auto, that was 2x until now and aims at the frame rate from this version on.** Choose *2x* to have it as before. The first time Auto is used the graphics driver makes its shaders, and the game can stand still for a while, as with FSR 2x. FSR 2x itself is not changed.
+
 #### Fixed
 - **MVFG: the game no longer stands still the first time it is used after an update.** Its shaders were compiled in the middle of the game, which took many seconds. They are now made while the game starts, or on the side: until they are ready, which can take a minute or two the first time and longer on small processors, the game goes on without generated pictures (`LARP_MVFG_MAKE_ASIDE`, on; `0` turns it off).
 - **FSR and MVFG: pieces of the black bars no longer appear in the middle of the picture** in cutscenes and with the idle camera (`LARP_FG_BARS`, on; `0` goes back). The generator took the bars for a part of the scene and moved them with it. Not with DLSS, HelixSR or FSR under AMD's own swap chain (`LARP_FSR_FG_PROXY=1`), where nothing changes.

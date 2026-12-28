@@ -18,6 +18,11 @@ const SOURCE: &str = include_str!("turn.hlsl");
 const LOOK: usize = 0;
 const WRITE: usize = 1;
 
+/// t0-t1: the depth and the vectors; u0-u1: the depth kept and the vectors made. (No slot is left empty: a card of a
+/// lower binding tier must not have one.)
+const SRVS: u32 = 2;
+const TABLE: u32 = 4;
+
 pub(super) type Matrix = [[f32; 4]; 4];
 
 #[repr(C)]
@@ -69,9 +74,15 @@ pub(crate) fn turned(to_earlier: &[[f32; 4]; 3], render: [u32; 2], planes: [f32;
     (of(w) < 1e-4 || turn > 0.1 * render[0] as f32) && x[2].hypot(y[2]) * near < 4.0 * x[3].hypot(y[3]) && w[2].abs() * near < 3.0
 }
 
-fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
-    static SHARED: std::sync::OnceLock<Result<Shared, String>> = std::sync::OnceLock::new();
-    SHARED.get_or_init(|| Shared::new(device, SETTINGS, &[source(LOOK), source(WRITE)])).as_ref().map_err(Clone::clone)
+static SHARED: std::sync::OnceLock<Result<Shared, String>> = std::sync::OnceLock::new();
+
+/// Whether its programs are made, or could not be.
+pub(super) fn settled() -> bool {
+    SHARED.get().is_some()
+}
+
+pub(super) fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
+    SHARED.get_or_init(|| Shared::with(device, SETTINGS, &[source(LOOK), source(WRITE)], SRVS, TABLE)).as_ref().map_err(Clone::clone)
 }
 
 fn source(pass: usize) -> String {
@@ -91,11 +102,23 @@ pub(crate) struct Turn {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Turn {}
 
+/// The small texture of every [`Turn`], made once and never let go, as the mask's ([`super::mask`]). Each list leaves in
+/// it what the next one reads, and all run on one queue; what a [`Turn`] before left is not read (`before`).
+fn kept() -> Result<ID3D12Resource, String> {
+    static KEPT: std::sync::Mutex<Option<ID3D12Resource>> = std::sync::Mutex::new(None);
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(kept) = &*kept {
+        return Ok(kept.clone());
+    }
+    let made = texture([16, 10], DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "the depth kept")?;
+    Ok(kept.insert(made).clone())
+}
+
 impl Turn {
     pub(crate) fn new(vectors_size: [u32; 2]) -> Result<Turn, String> {
         Ok(Turn {
             vectors_size,
-            kept: texture([16, 10], DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "the depth kept")?,
+            kept: kept()?,
             // (At 16 bits a vector in parts of the picture is a tenth of a pixel off at the most.)
             vectors: texture(vectors_size, DXGI_FORMAT_R16G16_FLOAT, REST, "the vectors")?,
             before: None,
@@ -132,8 +155,8 @@ impl Turn {
         let set = shared.views(device, &table);
         set.srv(f.depth, crate::mvfg::read_format(depth), 0, 0);
         set.srv(f.vectors, crate::mvfg::read_format(vectors), 0, 1);
-        set.uav(&self.kept, DXGI_FORMAT_R32_FLOAT, 4);
-        set.uav(&self.vectors, DXGI_FORMAT_R16G16_FLOAT, 5);
+        set.uav(&self.kept, DXGI_FORMAT_R32_FLOAT, 2);
+        set.uav(&self.vectors, DXGI_FORMAT_R16G16_FLOAT, 3);
         let write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let done = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
         // SAFETY: an open list; every resource is in its resting state, left there, and kept by the caller until the

@@ -1757,7 +1757,9 @@ impl App {
             let row = slot(ui, 64.);
             self.rate_slider(ui, row);
         }
-        if uses_fsr && let Some(("mvfg" | "fsr", fps)) = self.s.get("frame_generation").split_once(" auto ") {
+        // (Not of FSR's where AMD's DLL runs FSR 4's: a rate kept from another card is 2x there.)
+        let whole = self.hw.as_ref().is_some_and(|hw| crate::system::fsr4_frames(&hw.gpu));
+        if uses_fsr && let Some((by @ ("mvfg" | "fsr"), fps)) = self.s.get("frame_generation").split_once(" auto ") && !(by == "fsr" && whole) {
             banner(ui, &fmt(self.t("fg_rate_auto"), &[fps]), false);
         }
         if rdnative::on(&self.s, self.root.layer.as_ref()) {

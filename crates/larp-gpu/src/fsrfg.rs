@@ -698,6 +698,36 @@ impl Moments {
     }
 }
 
+/// A context by `create`: of the pinned version, or where that one is refused of the runtime's own pick, as without
+/// the pin. One for any moment (`moment`) is made once: what a refused one left (passes swapped, a picture of the frame
+/// before) would count for another version's.
+fn made_or_newest(
+    pin: Option<u64>,
+    moment: bool,
+    create: impl Fn(Option<u64>) -> Result<(u32, ffx::Context), String>,
+) -> Result<(u32, ffx::Context), String> {
+    let (result, handle) = create(pin)?;
+    if pin.is_none() || moment || (result == OK && !handle.is_null()) {
+        return Ok((result, handle));
+    }
+    tracing::warn!(result, "FSR frame generation: the pinned version was refused; made with the newest instead");
+    create(None)
+}
+
+/// Why a context that runs `provider` makes no pictures of any moment, if it does not: with the passes `swapped`, and
+/// whether its picture of the frame before was `found`.
+fn not_for_moments(provider: &str, swapped: crate::fgcar::swap::Passes, found: bool) -> Option<&'static str> {
+    if provider != MOMENT_VERSION {
+        Some("it is for another version")
+    } else if !swapped.any_moment() {
+        Some("not every pass of AMD's was swapped")
+    } else if !found {
+        Some("its picture of the frame before was not found")
+    } else {
+        None
+    }
+}
+
 /// `value` with `share` (0 to 1) in its last 12 bits, a two thousandth of it at the most.
 fn told(value: f32, share: f32) -> f32 {
     f32::from_bits(value.to_bits() & !0xfff | (share * 4096.0).round().clamp(0.0, 4095.0) as u32)
@@ -877,15 +907,8 @@ impl Context {
             Ok((result, handle))
         };
         let pinned = pinned_version();
-        let make = || {
-            let (mut result, mut handle) = create(pinned.as_ref().map(|(id, _)| *id))?;
-            if pinned.is_some() && (result != OK || handle.is_null()) {
-                // The pin refused: the runtime's own pick, as without the switch.
-                tracing::warn!(result, "FSR frame generation: the pinned version was refused; made with the newest instead");
-                (result, handle) = create(None)?;
-            }
-            Ok::<_, String>((result, handle))
-        };
+        TEXTURES.with(|all| all.borrow_mut().clear());
+        let make = || made_or_newest(pinned.as_ref().map(|(id, _)| *id), fixes.moment, create);
         // The runtime makes its pipelines in this call.
         let host = crate::host::host().filter(|_| fixes.any());
         let (made, swapped) = match host {
@@ -907,8 +930,7 @@ impl Context {
             Context { handle, configured_onto: AtomicUsize::new(0), next: AtomicU64::new(0), provider, memory, patched: swapped, moments };
         if fixes.moment {
             // (Let go again: a pass of AMD's among ours reads as the middle what lies elsewhere.)
-            if !swapped.any_moment() || context.moments.is_none() {
-                let what = if swapped.any_moment() { "its picture of the frame before was not found" } else { "not every pass of AMD's was swapped" };
+            if let Some(what) = not_for_moments(&context.provider, swapped, context.moments.is_some()) {
                 return Err(format!("to a frame rate it is not there with version {}: {what}; 2x from here on", context.provider));
             }
             tracing::info!(version = %context.provider, car = swapped.car(), "FSR frame generation to a frame rate: active, AMD's passes swapped for ours");
@@ -1090,6 +1112,29 @@ mod tests {
             // (Out of range: the nearest that can be told.)
             assert_eq!(told(value, 1.5).to_bits() & 0xfff, 0xfff);
             assert_eq!(told(value, -0.5).to_bits() & 0xfff, 0);
+        }
+    }
+
+    /// A refused pin goes on with the newest at 2x, as ever; a context for any moment is never made of a second try, nor
+    /// of another version, whatever was swapped and found by then.
+    #[test]
+    fn a_refused_version_is_never_one_for_any_moment() {
+        let there = std::ptr::dangling_mut::<c_void>() as ffx::Context;
+        let refuses = |tried: &RefCell<Vec<Option<u64>>>, pin: Option<u64>| {
+            tried.borrow_mut().push(pin);
+            Ok(if pin.is_some() { (ffx::ERROR, std::ptr::null_mut()) } else { (OK, there) })
+        };
+        for (moment, tries, result) in [(false, vec![Some(7), None], OK), (true, vec![Some(7)], ffx::ERROR)] {
+            let tried = RefCell::new(Vec::new());
+            assert_eq!(made_or_newest(Some(7), moment, |pin| refuses(&tried, pin)).unwrap().0, result);
+            assert_eq!(*tried.borrow(), tries);
+        }
+        let tried = RefCell::new(Vec::new());
+        assert_eq!(made_or_newest(None, true, |pin| refuses(&tried, pin)).unwrap(), (OK, there));
+        let every = crate::fgcar::swap::Passes::every_moment();
+        assert_eq!(not_for_moments(MOMENT_VERSION, every, true), None);
+        for (provider, swapped, found) in [("4.0.0", every, true), ("?", every, true), (MOMENT_VERSION, Default::default(), true), (MOMENT_VERSION, every, false)] {
+            assert!(not_for_moments(provider, swapped, found).is_some(), "{provider}");
         }
     }
 

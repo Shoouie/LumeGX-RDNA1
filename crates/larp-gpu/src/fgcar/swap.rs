@@ -140,6 +140,9 @@ static MOMENT_DISOCCLUSION: [&[u8]; 2] = [
 static MOMENT_INTERPOLATION: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moment-interpolation.dxil"));
 static MOMENT_NOTHING: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/moment-nothing.dxil"));
 
+/// In [`Passes::moment`]: a pass of ours was refused, and AMD's stands in its place.
+const MOMENT_REFUSED: u32 = 1 << 31;
+
 /// The passes a context for any moment has of ours: five, and nothing for each of [`FLOW`]'s.
 const MOMENT_PASSES: u32 = 5 + FLOW.len() as u32;
 
@@ -242,9 +245,15 @@ pub(crate) struct Passes {
 }
 
 impl Passes {
-    /// Whether every pass was swapped that a picture of any moment needs.
+    /// Whether every pass was swapped that a picture of any moment needs, and none refused.
     pub(crate) fn any_moment(self) -> bool {
         self.moment == (1 << MOMENT_PASSES) - 1
+    }
+
+    /// Every pass of a context for any moment.
+    #[cfg(test)]
+    pub(crate) fn every_moment() -> Passes {
+        Passes { disocclusion: true, interpolation: true, moment: (1 << MOMENT_PASSES) - 1 }
     }
 
     /// Whether the car's mask may be handed to the generator. Given the mask,
@@ -478,6 +487,9 @@ unsafe extern "system" fn create_compute(
             MAKING.with(|m| m.set(Some((inverted, wanted, swapped))));
             result
         } else {
+            // (AMD may make one of them twice: the other's bit is no word for this one.)
+            swapped.moment |= if wanted.moment { MOMENT_REFUSED } else { 0 };
+            MAKING.with(|m| m.set(Some((inverted, wanted, swapped))));
             tracing::warn!(
                 hr = format_args!("{:#x}", result.0),
                 disocclusion = pass.disocclusion,
@@ -580,6 +592,8 @@ mod tests {
                 swapped.moment |= pass.moment;
             }
             assert!(swapped.any_moment() && swapped.car());
+            // One refused is AMD's pass among ours, though its like was swapped before.
+            assert!(!Passes { moment: swapped.moment | MOMENT_REFUSED, ..swapped }.any_moment());
         }
         assert_eq!(ours_for(DEPTH[0], true, moment(true)).unwrap().0.as_ptr(), MOMENT_DEPTH[1].as_ptr());
         assert_eq!(ours_for(DISOCCLUSION[0], false, moment(true)).unwrap().0.as_ptr(), MOMENT_DISOCCLUSION[0].as_ptr());

@@ -434,6 +434,8 @@
     "setting.ped_prop_max_texture_quality.label": "People props texture limit",
     "setting.pom_quality.about": "Quality of parallax occlusion mapping.",
     "setting.pom_quality.label": "Parallax occlusion quality",
+    "setting.real_frame_cap.about": "A second cap on the frames the game itself makes, in steps of 1 and evenly spaced. The lower of the two caps counts. Set it to a rate your PC nearly always holds: frame generation then runs more evenly and the card has less to do. Goes best with Auto 30: 15 or 20; Auto 40: 20; Auto 60: 20 or 30.",
+    "setting.real_frame_cap.label": "Real frame cap",
     "setting.reflection_quality.about": "Quality of reflections.",
     "setting.reflection_quality.label": "Reflection quality",
     "setting.reflex.about": "Shortens the delay between your input and the picture. Boost also keeps the card at its highest clock.",

@@ -332,6 +332,8 @@
     "setting.ped_prop_max_texture_quality.label": "Accessoire-Texturen",
     "setting.pom_quality.about": "Qualität des Parallax Occlusion Mapping.",
     "setting.pom_quality.label": "POM-Qualität",
+    "setting.real_frame_cap.about": "Ein zweites Limit für die Bilder, die das Spiel selbst berechnet, in Einerschritten und mit gleichen Abständen. Das niedrigere der beiden Limits gilt. Nimm eine Rate, die dein PC fast immer hält: Dann läuft die Bildgenerierung gleichmäßiger und die Karte hat weniger zu tun. Passt am besten zu Auto 30: 15 oder 20; Auto 40: 20; Auto 60: 20 oder 30.",
+    "setting.real_frame_cap.label": "Limit echter Bilder",
     "setting.reflection_quality.about": "Qualität von Reflexionen.",
     "setting.reflection_quality.label": "Reflexionsqualität",
     "setting.reflex.about": "Startet jeden Frame-Tick so spät wie möglich für geringere Eingabelatenz. Boost hält den höchsten Takt (NVIDIA).",

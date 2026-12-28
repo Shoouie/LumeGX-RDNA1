@@ -1686,7 +1686,8 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
 /// `frame_game_state_ingame_tick_q` as it was.
 static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 
-/// In place of `frame_game_state_ingame_tick_q(state)`: the driver's Anti-Lag
+/// In place of `frame_game_state_ingame_tick_q(state)`: the real frame cap's
+/// wait (`larp_gpu::frame::real`), the driver's Anti-Lag
 /// 2 update just before the tick reads the pad (`larp_gpu::antilag`), then
 /// the driver's sleep with the start of a frame's simulation and that
 /// simulation's end (`larp_gpu::reflex`).
@@ -1700,6 +1701,8 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
     larp_gpu::threadpol::tag(larp_gpu::threadpol::Role::Update);
     let _tick = larp_gpu::timeline::span(larp_gpu::timeline::TICK);
+    // Before the drivers' own sleeps, which then go by the card alone.
+    larp_gpu::frame::real::tick_begins();
     #[cfg(windows)]
     larp_hle::antilag::tick_start();
     larp_hle::reflex::tick_begin();

@@ -332,6 +332,8 @@
     "setting.ped_prop_max_texture_quality.label": "行人配件紋理",
     "setting.pom_quality.about": "視差遮蔽貼圖品質。",
     "setting.pom_quality.label": "視差遮蔽品質",
+    "setting.real_frame_cap.about": "對遊戲本身算繪的幀再設一個上限，以 1 為單位調整，幀間隔均勻。兩個上限中取較低者。請設為電腦幾乎總能維持的幀率：幀生成會更均勻，顯示卡負擔也更小。最適合的搭配：自動 30 用 15 或 20；自動 40 用 20；自動 60 用 20 或 30。",
+    "setting.real_frame_cap.label": "真實幀上限",
     "setting.reflection_quality.about": "反射品質。",
     "setting.reflection_quality.label": "反射品質",
     "setting.reflex.about": "驅動程式盡量延遲每幀遊戲邏輯以降低控制器延遲；增強模式還會鎖定顯示卡高頻。僅限 NVIDIA 顯示卡。",

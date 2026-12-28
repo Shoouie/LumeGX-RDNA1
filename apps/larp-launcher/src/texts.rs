@@ -64,7 +64,7 @@ impl Lang {
     }
 }
 
-static ES: [(&str, &str); 423] = [
+static ES: [(&str, &str); 425] = [
     ("achievement_popup", "Aviso en el juego"),
     ("achievement_popup_note", "Muestra un aviso con sonido sobre el juego al desbloquear un logro. Se guardan igual con esto apagado."),
     ("agility_missing", "Falta este componente obligatorio"),
@@ -337,6 +337,8 @@ static ES: [(&str, &str); 423] = [
     ("rdn_xess", "La generación de fotogramas Intel XeSS queda desactivada mientras RDNative está activado: con los dos juntos se perdió la tarjeta gráfica. Elige otra generación de fotogramas o ninguna."),
     ("ready", "Listo para jugar"),
     ("ready_without", "Listo para jugar, sin {0}"),
+    ("real_cap", "Límite de fotogramas reales"),
+    ("real_cap_note", "Un segundo límite para los fotogramas que crea el propio juego, de 1 en 1 y a intervalos iguales. Cuenta el más bajo de los dos límites. Elige un valor que tu PC mantenga casi siempre: la generación de fotogramas será más regular y la tarjeta trabajará menos. Va mejor con Auto 30: 15 o 20; Auto 40: 20; Auto 60: 20 o 30."),
     ("rebar_bios", "ReBAR no está en uso: activa Resizable BAR (AMD: Smart Access Memory) en la BIOS y en el controlador gráfico. El juego también funciona sin él."),
     ("rebar_old_card", "ReBAR no está en uso. Puede que esta tarjeta gráfica no lo admita; el juego también funciona sin él."),
     ("rebar_other_dll", "No se pidió ReBAR, porque junto a LumeGX está cargado {0}, de otro programa. Con ese archivo queda desactivado en esta versión de Windows."),
@@ -490,7 +492,7 @@ static ES: [(&str, &str); 423] = [
     ("xess_missing", "Sin instalar o incompleto. Descarga 73 MB para usar Intel XeSS (reescalado y generación de fotogramas)."),
 ];
 
-static EN: [(&str, &str); 423] = [
+static EN: [(&str, &str); 425] = [
     ("achievement_popup", "Popup in the game"),
     ("achievement_popup_note", "Shows a popup with a chime over the game when an achievement unlocks. They are kept all the same with this off."),
     ("agility_missing", "missing (required)"),
@@ -763,6 +765,8 @@ static EN: [(&str, &str); 423] = [
     ("rdn_xess", "Intel XeSS frame generation is off while RDNative is on: the graphics card was lost with the two together. Choose another frame generation, or none."),
     ("ready", "Ready to play"),
     ("ready_without", "Ready to play, without {0}"),
+    ("real_cap", "Real frame cap"),
+    ("real_cap_note", "A second cap on the frames the game itself makes, in steps of 1 and evenly spaced. The lower of the two caps counts. Set it to a rate your PC nearly always holds: frame generation then runs more evenly and the card has less to do. Goes best with Auto 30: 15 or 20; Auto 40: 20; Auto 60: 20 or 30."),
     ("rebar_bios", "ReBAR is not in use: turn on Resizable BAR (AMD: Smart Access Memory) in the BIOS and in the graphics driver. The game runs without it too."),
     ("rebar_old_card", "ReBAR is not in use. This graphics card may not support it; the game runs without it too."),
     ("rebar_other_dll", "ReBAR was not asked for, as another program's {0} is loaded beside LumeGX. With that file it stays off on this version of Windows."),
@@ -916,7 +920,7 @@ static EN: [(&str, &str); 423] = [
     ("xess_missing", "not there or incomplete: Get it (73 MB) for the Intel XeSS upscaler and frame generation choices"),
 ];
 
-static PT: [(&str, &str); 423] = [
+static PT: [(&str, &str); 425] = [
     ("achievement_popup", "Aviso no jogo"),
     ("achievement_popup_note", "Mostra um aviso com som sobre o jogo quando uma conquista desbloqueia. Elas são guardadas mesmo com isto desligado."),
     ("agility_missing", "faltando (obrigatório)"),
@@ -1189,6 +1193,8 @@ static PT: [(&str, &str); 423] = [
     ("rdn_xess", "A frame generation Intel XeSS fica desligada enquanto o RDNative está ligado: com os dois juntos a placa de vídeo foi perdida. Escolha outra frame generation ou nenhuma."),
     ("ready", "Pronto para jogar"),
     ("ready_without", "Pronto para jogar, sem {0}"),
+    ("real_cap", "Limite de quadros reais"),
+    ("real_cap_note", "Um segundo limite para os quadros que o próprio jogo cria, de 1 em 1 e em intervalos iguais. Vale o menor dos dois limites. Escolha um valor que o seu PC mantenha quase sempre: a geração de quadros fica mais regular e a placa trabalha menos. Combina melhor com Auto 30: 15 ou 20; Auto 40: 20; Auto 60: 20 ou 30."),
     ("rebar_bios", "O ReBAR não está em uso: ligue o Resizable BAR (AMD: Smart Access Memory) na BIOS e no driver de vídeo. O jogo também funciona sem ele."),
     ("rebar_old_card", "O ReBAR não está em uso. Esta placa de vídeo talvez não tenha suporte a ele; o jogo também funciona sem ele."),
     ("rebar_other_dll", "O ReBAR não foi pedido, pois {0}, de outro programa, está carregado ao lado do LumeGX. Com esse arquivo ele fica desligado nesta versão do Windows."),

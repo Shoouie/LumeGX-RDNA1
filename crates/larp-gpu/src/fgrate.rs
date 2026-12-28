@@ -286,4 +286,45 @@ mod tests {
             assert!(last.len() == 1 && last.generated().is_empty(), "{rate}: {last:?}");
         }
     }
+
+    /// A steady cap under a target (`LARP_REAL_FRAME_CAP`): the pictures a second that are the title's own, and
+    /// the longest and shortest step between two pictures, ms. `late`: one frame in 100 comes 7 ms late.
+    fn capped(cap: u32, target: u32, late: bool) -> (f64, f64, f64, f64) {
+        let mut steps = Steps::new();
+        let (mut time, mut own, mut all) = (0.0, 0, Vec::new());
+        let frames = cap * 200;
+        for n in 0..frames {
+            let frame = f64::from((1_000_000 + cap / 2) / cap) / 1e3 + if late && n % 100 == 50 { 7.0 } else { 0.0 };
+            let p = steps.next(Rate::Target(target), ms(frame));
+            all.extend((0..p.len()).map(|k| time + p.at(k) * frame));
+            own += u32::from(p.own);
+            time += frame;
+        }
+        let gaps: Vec<f64> = all.windows(2).skip(20).map(|w| w[1] - w[0]).collect();
+        let (short, long) = gaps.iter().fold((f64::MAX, 0.0f64), |(a, b), &g| (a.min(g), b.max(g)));
+        (all.len() as f64 / time * 1e3, f64::from(own) / time * 1e3, short, long)
+    }
+
+    /// The target is met in even steps; how many are the title's own goes by the two rates, and a late frame
+    /// moves the steps off its pictures for good, except from 15 to 30.
+    #[test]
+    fn what_a_steady_cap_gives_with_a_target() {
+        for target in [30, 40, 60] {
+            for cap in 15..=60 {
+                let ((shown, own, short, long), late) = (capped(cap, target, false), capped(cap, target, true));
+                // (A cap just under the target is shown as it is.)
+                let want = if f64::from(target) < f64::from(cap) * NEARLY { cap } else { target };
+                assert!((shown - f64::from(want)).abs() < 0.1, "{cap} to {target}: {shown}");
+                assert!(long - short < 3.0 * (1.0 - OWN) * 1e3 / f64::from(cap), "{cap} to {target}: {short} to {long}");
+                match (cap, target) {
+                    (25, 30) => assert!((own - 5.0).abs() < 0.1, "{own}"),
+                    (20, 30) => assert!((own - 10.0).abs() < 0.1, "{own}"),
+                    (15, 30) => assert!((own - 15.0).abs() < 0.1 && (late.1 - 15.0).abs() < 0.1, "{own}"),
+                    (20, 40) => assert!((own - 20.0).abs() < 0.1, "{own}"),
+                    _ => {}
+                }
+                println!("cap {cap} to {target}: {shown:.1} shown, {own:.1} own, steps {short:.1} to {long:.1} ms; with late frames {:.1} own of {:.1}", late.1, late.0);
+            }
+        }
+    }
 }

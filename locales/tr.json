@@ -332,6 +332,8 @@
     "setting.ped_prop_max_texture_quality.label": "Aksesuar doku sınırı",
     "setting.pom_quality.about": "Paralaks oklüzyon haritalama (POM) kalitesi.",
     "setting.pom_quality.label": "POM kalitesi",
+    "setting.real_frame_cap.about": "Oyunun kendi ürettiği kareler için ikinci bir sınır: birer birer ayarlanır, kareler eşit aralıklarla gelir. İki sınırdan düşük olanı geçerlidir. Bilgisayarınızın neredeyse her zaman koruduğu bir değer seçin: kare üretimi daha düzenli çalışır, kart daha az yorulur. En uygun değerler: Oto 30 için 15 veya 20; Oto 40 için 20; Oto 60 için 20 veya 30.",
+    "setting.real_frame_cap.label": "Gerçek kare sınırı",
     "setting.reflection_quality.about": "Yansıma kalitesi.",
     "setting.reflection_quality.label": "Yansıma kalitesi",
     "setting.reflex.about": "Daha düşük giriş gecikmesi için oyun adımını en geç başlatır. Boost en yüksek saat hızını korur (NVIDIA).",

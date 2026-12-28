@@ -332,6 +332,8 @@
     "setting.ped_prop_max_texture_quality.label": "Textures accessoires",
     "setting.pom_quality.about": "Qualité du Parallax Occlusion Mapping.",
     "setting.pom_quality.label": "Qualité POM",
+    "setting.real_frame_cap.about": "Une seconde limite pour les images calculées par le jeu lui-même, par pas de 1 et à intervalles égaux. La plus basse des deux limites compte. Choisissez une valeur que votre PC tient presque toujours : la génération d'images est plus régulière et la carte travaille moins. Idéal avec Auto 30 : 15 ou 20 ; Auto 40 : 20 ; Auto 60 : 20 ou 30.",
+    "setting.real_frame_cap.label": "Limite d'images réelles",
     "setting.reflection_quality.about": "Qualité des reflets.",
     "setting.reflection_quality.label": "Qualité reflets",
     "setting.reflex.about": "Démarre la logique de jeu au plus tard pour réduire la latence. Boost maintient l'horloge max (NVIDIA).",

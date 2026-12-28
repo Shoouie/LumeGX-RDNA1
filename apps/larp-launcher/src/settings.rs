@@ -13,6 +13,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("window_mode", "windowed"),
     ("resolution", "default"),
     ("frame_rate", "60"),
+    // The layer's own cap on the game's frames beside it: off, or 15 to 60.
+    ("real_frame_cap", "off"),
     ("exposure", "0"),
     ("upscaler", "fsr balanced"),
     ("fsr_version", "newest"),

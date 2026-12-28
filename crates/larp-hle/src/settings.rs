@@ -478,6 +478,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         Target::TextureMemory => larp_gpu::pager::limit::value_of(&text),
         // The same, or its number.
         Target::ShaderNotice | Target::Lighting => parse(s, text.trim()).flatten().map(|i| s.choices[i].value),
+        Target::RealFrameCap => match text.trim() {
+            "0" => Some(0.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
         // Also the switch's old numbers, which the documented variable
         // takes: 0 off, 1 on.
         Target::AntiLag2 => match text.trim() {
@@ -550,6 +554,7 @@ fn ours(target: Target, value: Option<f64>) {
             _ => Mode::On,
         }),
         Target::AntiLag2 => larp_gpu::antilag::set(value == Some(1.0)),
+        Target::RealFrameCap => larp_gpu::frame::real::set(value.unwrap_or(0.0) as u32),
         Target::FrameGeneration => {
             larp_gpu::dlssfg::ask_rate(value.unwrap_or(0.0));
         }
@@ -689,7 +694,7 @@ fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => larp_gpu::reflex::status(),
         // The menu's line for Anti-Lag 2 comes with its status text.
-        Target::AntiLag2 => String::new(),
+        Target::AntiLag2 | Target::RealFrameCap => String::new(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
@@ -1482,6 +1487,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             Target::UpscalerScale
             | Target::Reflex
             | Target::AntiLag2
+            | Target::RealFrameCap
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
@@ -1532,6 +1538,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             Target::UpscalerScale
             | Target::Reflex
             | Target::AntiLag2
+            | Target::RealFrameCap
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
@@ -2162,6 +2169,24 @@ mod tests {
         let opt = test_state().opts.into_iter().find(|o| o.def.key == s.key).expect("a row");
         assert!(opt.env.is_none() && opt.wanted.is_none());
         assert_eq!(opt.when(false), When::Now);
+    }
+
+    /// The real frame cap: off and every rate from 15 to 60, each the same again from the file; the variable takes
+    /// `0` for off too, and nothing but these.
+    #[test]
+    fn every_real_frame_cap_comes_back_from_the_file() {
+        let s = SETTINGS.iter().find(|s| s.key == "real_frame_cap").expect("the option");
+        assert_eq!((s.when, s.env, s.target.layer_default()), (When::Now, Some("LARP_REAL_FRAME_CAP"), Some("off")));
+        assert_eq!(s.choices.iter().map(|c| c.value as u32).collect::<Vec<_>>(), std::iter::once(0).chain(15..=60).collect::<Vec<_>>());
+        for (i, c) in s.choices.iter().enumerate() {
+            assert_eq!(c.text, if i == 0 { "off".to_owned() } else { (i + 14).to_string() });
+            let mut file = file::File::parse(&file::default_text());
+            file.set(s.key, c.text, s.page);
+            let again = file::File::parse(&file.text());
+            let kept = again.entries().filter(|e| e.key == s.key).last().expect("written");
+            assert_eq!(parse(s, kept.value), Some(Some(i)), "{}", c.text);
+        }
+        assert_eq!((parse(s, "default"), parse(s, "14"), parse(s, "61"), parse(s, "24.5")), (Some(None), None, None, None));
     }
 
     /// The light's choice, by its name or its number, is the same again from the file it is written to; no choice is the

@@ -3,7 +3,7 @@
 //! key, as `texts.rs`'s own; the second (`_INLINE`) by the English of a text written in the code.
 //! Machine translated, not yet read by a native speaker. A text missing here shows in English.
 #![allow(clippy::all)]
-pub static FR: [(&str, &str); 444] = [
+pub static FR: [(&str, &str); 446] = [
     ("achievement_popup", "Notification en jeu"),
     ("achievement_popup_note", "Affiche une notification sonore par-dessus le jeu quand un succès se déverrouille. Ils sont conservés même si ceci est désactivé."),
     ("agility_missing", "manquant (requis)"),
@@ -290,6 +290,8 @@ pub static FR: [(&str, &str); 444] = [
     ("rdn_xess", "La génération d'images Intel XeSS est désactivée tant que RDNative est activé : la carte graphique a été perdue avec les deux ensemble. Choisissez une autre génération d'images, ou aucune."),
     ("ready", "Prêt à jouer"),
     ("ready_without", "Prêt à jouer, sans {0}"),
+    ("real_cap", "Limite d'images réelles"),
+    ("real_cap_note", "Une seconde limite pour les images calculées par le jeu lui-même, par pas de 1 et à intervalles égaux. La plus basse des deux limites compte. Choisissez une valeur que votre PC tient presque toujours : la génération d'images est plus régulière et la carte travaille moins. Idéal avec Auto 30 : 15 ou 20 ; Auto 40 : 20 ; Auto 60 : 20 ou 30."),
     ("rebar_bios", "ReBAR n'est pas utilisé : activez Resizable BAR (AMD : Smart Access Memory) dans le BIOS et dans le pilote graphique. Le jeu fonctionne aussi sans."),
     ("rebar_old_card", "ReBAR n'est pas utilisé. Cette carte graphique ne le prend peut-être pas en charge ; le jeu fonctionne aussi sans."),
     ("rebar_other_dll", "ReBAR n'a pas été demandé, car {0}, d'un autre programme, est chargé à côté de LumeGX. Avec ce fichier, il reste désactivé sur cette version de Windows."),
@@ -649,7 +651,7 @@ pub static FR_INLINE: [(&str, &str); 198] = [
     ("one of the game's .rpf archives: which one is not known", "l'une des archives .rpf du jeu : on ne sait pas laquelle"),
     ("{0} (opened last: check this one first)", "{0} (ouvert en dernier : à vérifier d'abord)"),
 ];
-pub static PL: [(&str, &str); 444] = [
+pub static PL: [(&str, &str); 446] = [
     ("achievement_popup", "Powiadomienie w grze"),
     ("achievement_popup_note", "Pokazuje nad grą powiadomienie z dźwiękiem, gdy odblokujesz osiągnięcie. Są zapisywane także po wyłączeniu."),
     ("agility_missing", "brak (wymagane)"),
@@ -936,6 +938,8 @@ pub static PL: [(&str, &str); 444] = [
     ("rdn_xess", "Generowanie klatek Intel XeSS jest wyłączone, gdy RDNative jest włączony: przy obu naraz utracono kartę graficzną. Wybierz inne generowanie klatek albo żadne."),
     ("ready", "Gotowe do gry"),
     ("ready_without", "Gotowe do gry, bez {0}"),
+    ("real_cap", "Limit prawdziwych klatek"),
+    ("real_cap_note", "Drugi limit klatek, które tworzy sama gra: co 1 i w równych odstępach. Liczy się niższy z dwóch limitów. Ustaw wartość, którą komputer prawie zawsze utrzymuje: generowanie klatek działa wtedy równiej, a karta ma mniej pracy. Najlepiej pasuje do Auto 30: 15 lub 20; Auto 40: 20; Auto 60: 20 lub 30."),
     ("rebar_bios", "ReBAR nie jest używany: włącz Resizable BAR (AMD: Smart Access Memory) w BIOS-ie i w sterowniku karty graficznej. Gra działa też bez niego."),
     ("rebar_old_card", "ReBAR nie jest używany. Ta karta graficzna może go nie obsługiwać; gra działa też bez niego."),
     ("rebar_other_dll", "Nie poproszono o ReBAR, bo obok LumeGX wczytany jest plik {0} innego programu. Z tym plikiem ReBAR pozostaje wyłączony w tej wersji systemu Windows."),
@@ -1295,7 +1299,7 @@ pub static PL_INLINE: [(&str, &str); 198] = [
     ("one of the game's .rpf archives: which one is not known", "jedno z archiwów .rpf gry: nie wiadomo które"),
     ("{0} (opened last: check this one first)", "{0} (otwarte jako ostatnie: sprawdź najpierw to)"),
 ];
-pub static RU: [(&str, &str); 444] = [
+pub static RU: [(&str, &str); 446] = [
     ("achievement_popup", "Уведомление в игре"),
     ("achievement_popup_note", "Показывает поверх игры уведомление со звуком, когда открывается достижение. Они сохраняются и при выключенном уведомлении."),
     ("agility_missing", "нет (обязателен)"),
@@ -1582,6 +1586,8 @@ pub static RU: [(&str, &str); 444] = [
     ("rdn_xess", "Генерация кадров Intel XeSS выключена, пока включён RDNative: вместе с ним терялась видеокарта. Выберите другую генерацию кадров или никакую."),
     ("ready", "Готово к игре"),
     ("ready_without", "Готово к игре, без {0}"),
+    ("real_cap", "Предел настоящих кадров"),
+    ("real_cap_note", "Второй предел для кадров, которые создаёт сама игра: с шагом 1 и через равные промежутки. Действует меньший из двух пределов. Выберите частоту, которую ПК держит почти всегда: генерация кадров станет ровнее, а видеокарта будет меньше загружена. Лучше всего подходит: Auto 30 — 15 или 20; Auto 40 — 20; Auto 60 — 20 или 30."),
     ("rebar_bios", "ReBAR не используется: включите Resizable BAR (AMD: Smart Access Memory) в BIOS и в драйвере видеокарты. Игра работает и без него."),
     ("rebar_old_card", "ReBAR не используется. Возможно, эта видеокарта его не поддерживает; игра работает и без него."),
     ("rebar_other_dll", "ReBAR не запрашивался, так как рядом с LumeGX загружен {0} другой программы. С этим файлом он остаётся выключенным в этой версии Windows."),
@@ -1941,7 +1947,7 @@ pub static RU_INLINE: [(&str, &str); 198] = [
     ("one of the game's .rpf archives: which one is not known", "один из архивов .rpf игры: какой именно, неизвестно"),
     ("{0} (opened last: check this one first)", "{0} (открыт последним: сначала проверьте его)"),
 ];
-pub static DE: [(&str, &str); 444] = [
+pub static DE: [(&str, &str); 446] = [
     ("achievement_popup", "Hinweis im Spiel"),
     ("achievement_popup_note", "Zeigt über dem Spiel einen Hinweis mit Ton, wenn ein Erfolg freigeschaltet wird. Gespeichert werden sie auch, wenn dies aus ist."),
     ("agility_missing", "fehlt (erforderlich)"),
@@ -2228,6 +2234,8 @@ pub static DE: [(&str, &str); 444] = [
     ("rdn_xess", "Die Frame-Generierung von Intel XeSS ist aus, solange RDNative an ist: Mit beiden zusammen ging die Grafikkarte verloren. Wähle eine andere Frame-Generierung oder keine."),
     ("ready", "Spielbereit"),
     ("ready_without", "Spielbereit, ohne {0}"),
+    ("real_cap", "Limit echter Bilder"),
+    ("real_cap_note", "Ein zweites Limit für die Bilder, die das Spiel selbst berechnet, in Einerschritten und mit gleichen Abständen. Das niedrigere der beiden Limits gilt. Nimm eine Rate, die dein PC fast immer hält: Dann läuft die Bildgenerierung gleichmäßiger und die Karte hat weniger zu tun. Passt am besten zu Auto 30: 15 oder 20; Auto 40: 20; Auto 60: 20 oder 30."),
     ("rebar_bios", "ReBAR wird nicht genutzt: Schalte Resizable BAR (AMD: Smart Access Memory) im BIOS und im Grafiktreiber ein. Das Spiel läuft auch ohne."),
     ("rebar_old_card", "ReBAR wird nicht genutzt. Diese Grafikkarte unterstützt es vielleicht nicht; das Spiel läuft auch ohne."),
     ("rebar_other_dll", "ReBAR wurde nicht angefragt, weil neben LumeGX die Datei {0} eines anderen Programms geladen ist. Mit dieser Datei bleibt es in dieser Windows-Version aus."),
@@ -2587,7 +2595,7 @@ pub static DE_INLINE: [(&str, &str); 198] = [
     ("one of the game's .rpf archives: which one is not known", "eines der .rpf-Archive des Spiels: welches, ist nicht bekannt"),
     ("{0} (opened last: check this one first)", "{0} (zuletzt geöffnet: diese Datei zuerst prüfen)"),
 ];
-pub static TR: [(&str, &str); 444] = [
+pub static TR: [(&str, &str); 446] = [
     ("achievement_popup", "Oyun içi bildirim"),
     ("achievement_popup_note", "Bir başarım açıldığında oyunun üzerinde sesli bir bildirim gösterir. Bu kapalıyken de kaydedilirler."),
     ("agility_missing", "eksik (gerekli)"),
@@ -2874,6 +2882,8 @@ pub static TR: [(&str, &str); 444] = [
     ("rdn_xess", "RDNative açıkken Intel XeSS kare üretimi kapalıdır: ikisi birlikteyken ekran kartı kaybedildi. Başka bir kare üretimi seçin veya hiçbirini seçmeyin."),
     ("ready", "Oynamaya hazır"),
     ("ready_without", "Oynamaya hazır, {0} olmadan"),
+    ("real_cap", "Gerçek kare sınırı"),
+    ("real_cap_note", "Oyunun kendi ürettiği kareler için ikinci bir sınır: birer birer ayarlanır, kareler eşit aralıklarla gelir. İki sınırdan düşük olanı geçerlidir. Bilgisayarınızın neredeyse her zaman koruduğu bir değer seçin: kare üretimi daha düzenli çalışır, kart daha az yorulur. En uygun değerler: Oto 30 için 15 veya 20; Oto 40 için 20; Oto 60 için 20 veya 30."),
     ("rebar_bios", "ReBAR kullanılmıyor: Resizable BAR'ı (AMD: Smart Access Memory) BIOS'ta ve ekran kartı sürücüsünde açın. Oyun onsuz da çalışır."),
     ("rebar_old_card", "ReBAR kullanılmıyor. Bu ekran kartı onu desteklemiyor olabilir; oyun onsuz da çalışır."),
     ("rebar_other_dll", "ReBAR istenmedi, çünkü LumeGX'in yanında başka bir programın {0} dosyası yüklü. Bu dosyayla, bu Windows sürümünde kapalı kalır."),
@@ -3233,7 +3243,7 @@ pub static TR_INLINE: [(&str, &str); 198] = [
     ("one of the game's .rpf archives: which one is not known", "oyunun .rpf arşivlerinden biri: hangisi olduğu bilinmiyor"),
     ("{0} (opened last: check this one first)", "{0} (en son açılan: önce bunu denetleyin)"),
 ];
-pub static ZH_CN: [(&str, &str); 444] = [
+pub static ZH_CN: [(&str, &str); 446] = [
     ("achievement_popup", "游戏内提示"),
     ("achievement_popup_note", "解锁成就时，在游戏画面上显示带音效的提示。关闭此项后成就仍会保存。"),
     ("agility_missing", "缺失（必需）"),
@@ -3520,6 +3530,8 @@ pub static ZH_CN: [(&str, &str); 444] = [
     ("rdn_xess", "RDNative 开启时，Intel XeSS 帧生成会关闭：两者同时使用时曾丢失显卡。请选择其他帧生成，或不使用。"),
     ("ready", "可以开始游戏"),
     ("ready_without", "可以开始游戏，但没有 {0}"),
+    ("real_cap", "真实帧上限"),
+    ("real_cap_note", "对游戏自身渲染的帧再设一个上限，以 1 为单位调节，帧间隔均匀。两个上限中取较低者。请设为电脑几乎总能保持的帧率：帧生成会更均匀，显卡负担也更小。最适合的搭配：自动 30 用 15 或 20；自动 40 用 20；自动 60 用 20 或 30。"),
     ("rebar_bios", "ReBAR 未启用：请在 BIOS 和显卡驱动中开启 Resizable BAR（AMD：Smart Access Memory）。没有它游戏也能运行。"),
     ("rebar_old_card", "ReBAR 未启用。此显卡可能不支持它；没有它游戏也能运行。"),
     ("rebar_other_dll", "未请求 ReBAR，因为 LumeGX 旁加载了其他程序的 {0}。有该文件时，在此 Windows 版本上它会保持关闭。"),
@@ -3879,7 +3891,7 @@ pub static ZH_CN_INLINE: [(&str, &str); 198] = [
     ("one of the game's .rpf archives: which one is not known", "游戏的某个 .rpf 档案：无法确定是哪一个"),
     ("{0} (opened last: check this one first)", "{0}（最后打开的文件：请先检查它）"),
 ];
-pub static ZH_TW: [(&str, &str); 444] = [
+pub static ZH_TW: [(&str, &str); 446] = [
     ("achievement_popup", "遊戲內提示"),
     ("achievement_popup_note", "解鎖成就時，在遊戲畫面上顯示帶音效的提示。關閉此項後成就仍會保存。"),
     ("agility_missing", "缺少（必要）"),
@@ -4166,6 +4178,8 @@ pub static ZH_TW: [(&str, &str); 444] = [
     ("rdn_xess", "RDNative 開啟時，Intel XeSS 影格生成會關閉：兩者同時使用時曾遺失顯示卡。請選擇其他影格生成，或不使用。"),
     ("ready", "可以開始遊戲"),
     ("ready_without", "可以開始遊戲，但沒有 {0}"),
+    ("real_cap", "真實幀上限"),
+    ("real_cap_note", "對遊戲本身算繪的幀再設一個上限，以 1 為單位調整，幀間隔均勻。兩個上限中取較低者。請設為電腦幾乎總能維持的幀率：幀生成會更均勻，顯示卡負擔也更小。最適合的搭配：自動 30 用 15 或 20；自動 40 用 20；自動 60 用 20 或 30。"),
     ("rebar_bios", "ReBAR 未啟用：請在 BIOS 和顯示卡驅動程式中開啟 Resizable BAR（AMD：Smart Access Memory）。沒有它遊戲也能執行。"),
     ("rebar_old_card", "ReBAR 未啟用。此顯示卡可能不支援它；沒有它遊戲也能執行。"),
     ("rebar_other_dll", "未要求 ReBAR，因為 LumeGX 旁載入了其他程式的 {0}。有該檔案時，在此 Windows 版本上它會保持關閉。"),

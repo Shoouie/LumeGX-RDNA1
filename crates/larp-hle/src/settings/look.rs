@@ -163,7 +163,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.performance",
         &[
-            ("look.section.frame_rate", &["frame_rate", "sync_interval", "frame_generation", "frame_generator", "+fg_present_queue", "reflex", "antilag2"]),
+            ("look.section.frame_rate", &["frame_rate", "real_frame_cap", "sync_interval", "frame_generation", "frame_generator", "+fg_present_queue", "reflex", "antilag2"]),
             ("look.section.world_draws", &["draw_scale", "crowd_density", "traffic_density"]),
             ("look.section.memory", &["texture_detail", "texture_memory", "+stream_budget", "+card_budget", "*heap"]),
         ],
@@ -609,12 +609,16 @@ fn slide_to(s: &mut State, item: Option<Item>, to: usize) -> bool {
 
 /// Whether the option's row is a slider.
 fn is_slider(opt: &super::Opt) -> bool {
-    opt.def.target == Target::FrameGeneration && opt.env.is_none()
+    matches!(opt.def.target, Target::FrameGeneration | Target::RealFrameCap) && opt.env.is_none()
 }
 
-/// The marked stops of a slider's values, which Enter goes through: off, the targets and the whole multipliers.
+/// The marked stops of a slider's values, which Enter goes through: off, the targets and the whole multipliers;
+/// of the real frame cap those that go well with a target, and some between.
 fn marks(opt: &super::Opt, picks: &[super::Pick]) -> Vec<usize> {
-    let marked = |v: f64| v.fract() == 0.0;
+    let marked = |v: f64| match opt.def.target {
+        Target::RealFrameCap => [15.0, 20.0, 25.0, 30.0, 40.0, 50.0, 60.0].contains(&v),
+        _ => v.fract() == 0.0,
+    };
     (0..picks.len()).filter(|&n| picks[n].is_none_or(|i| marked(opt.def.choices[i].value))).collect()
 }
 
@@ -1345,7 +1349,7 @@ fn view(s: &State) -> View {
             // A slider shows its own; a list of them all would fill the page.
             let options = if is_slider(opt) { Vec::new() } else { options };
             let mut notes = Vec::new();
-            if is_slider(opt) && !larp_gpu::dlssfg::makes_any_rate() {
+            if opt.def.target == Target::FrameGeneration && is_slider(opt) && !larp_gpu::dlssfg::makes_any_rate() {
                 let kind = opt_of(s, "frame_generator").map_or("", |o| menu::setting_label(o.def));
                 let targets = larp_gpu::dlssfg::makes_rate(30.0);
                 let key = if targets { "look.slider.steps_need_mvfg" } else { "look.slider.needs_mvfg" };
@@ -1584,6 +1588,7 @@ fn choice_text(opt: &super::Opt, i: usize) -> String {
         ("taa", "1") => t("menu.choice.on").to_owned(),
         ("resolution", text) => text.replace('x', " × "),
         ("frame_rate", text) => format!("{text} fps"),
+        ("real_frame_cap", text) if text != "off" => format!("{text} fps"),
         ("exposure", text) => format!("{text} EV"),
         (_, text) => super::display_choice(opt.def.target, text),
     }
@@ -2696,6 +2701,57 @@ mod tests {
         let left = picks(&s.opts[o]);
         assert_eq!((left.len(), picked_of(&s.opts[o], &left)), (5, 3));
         larp_gpu::dlssfg::ask_rate(0.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The real frame cap's slider: every rate from 15 to 60 by the arrows, which repeat while held, far steps by
+    /// Enter, any by the mouse; each reaches the frame clock and the file.
+    #[test]
+    fn the_real_frame_cap_is_a_slider() {
+        let dir = std::env::temp_dir().join(format!("larp-real-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = crate::settings::test_state();
+        s.path = dir.join("settings.ini");
+        s.menu.values = Some(Default::default());
+        let o = at(&s, "real_frame_cap");
+        let (tab, row) = tabs(&s).iter().enumerate().find_map(|(i, t)| Some((i, rows(t).iter().position(|r| *r == Item::Opt(o))?))).unwrap();
+        s.menu.look.row = vec![0; tabs(&s).len()];
+        (s.menu.look.tab, s.menu.look.row[tab]) = (tab, row);
+        let text = |s: &State| s.opts[o].text(s.opts[o].wanted).to_owned();
+        assert_eq!((s.opts[o].wanted, picks(&s.opts[o]).len()), (None, 47));
+        for fps in 15..=60 {
+            act_on(&mut s, RIGHT);
+            assert_eq!(text(&s), fps.to_string());
+            let saved = std::fs::read_to_string(&s.path).expect("saved");
+            let file = crate::settings::file::File::parse(&saved);
+            assert_eq!(file.entries().filter(|e| e.key == "real_frame_cap").last().map(|e| e.value.to_owned()), Some(fps.to_string()));
+        }
+        act_on(&mut s, RIGHT);
+        assert_eq!(text(&s), "60", "its end");
+        for fps in (15..60).rev() {
+            act_on(&mut s, LEFT);
+            assert_eq!(text(&s), fps.to_string());
+        }
+        act_on(&mut s, LEFT);
+        act_on(&mut s, LEFT);
+        assert_eq!(s.opts[o].wanted, None);
+        for want in ["15", "20", "25", "30", "40", "50", "60"] {
+            act_on(&mut s, CONFIRM);
+            assert_eq!(text(&s), want);
+        }
+        act_on(&mut s, CONFIRM);
+        assert_eq!(s.opts[o].wanted, None, "round");
+        // Each has its own place under the mouse.
+        let (_, _, parts) = paint_with(&view(&s), 1920, 1080, true).unwrap();
+        let hits = Hits { size: (1920, 1080), parts };
+        for (k, fps) in (0..47).zip(std::iter::once(0).chain(15..=60)) {
+            let ((x0, y0, x1, y1), _) = *hits.parts.iter().find(|p| p.1 == Hit::Set(row, k)).expect("a place");
+            assert!(x1 - x0 >= 5.0, "{k} is {} wide", x1 - x0);
+            point(&mut s, hits.at((x0 + x1) / 2.0 / 1920.0, (y0 + y1) / 2.0 / 1080.0), Pointer::Pressed);
+            assert_eq!(s.opts[o].wanted.map_or(0, |i| s.opts[o].def.choices[i].value as u32), fps);
+            point(&mut s, None, Pointer::Moved);
+        }
+        larp_gpu::frame::real::set(0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

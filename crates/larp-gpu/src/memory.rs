@@ -420,7 +420,8 @@ impl Memory {
         // page that has no copy, and the host reads them once a frame (16
         // KiB; from the card's write-combined memory that is a read over the
         // bus).
-        let fault_dwords = u64::from(MEMORY_FAULTS);
+        // LoadInstances' count, first rejected address, coordinate and reason.
+        let fault_dwords = u64::from(MEMORY_FAULTS) + 5;
         let faults = make(fault_dwords, "faults")?;
         Some(Memory {
             directory,
@@ -862,6 +863,28 @@ impl Memory {
     /// The pages shaders found empty since the last frame: each gets its
     /// copy now.
     fn take_faults(&mut self) {
+        // SAFETY: five dwords reserved after the page notes in Memory::new.
+        // The card may still be writing the example. Try again next frame.
+        let (count, reason, rejected, coordinate) = unsafe {
+            let at = self.faults.1.add(MEMORY_FAULTS as usize);
+            let count = at.read_volatile();
+            let reason = at.add(4).read_volatile();
+            let address = u64::from(at.add(1).read_volatile()) | (u64::from(at.add(2).read_volatile()) << 32);
+            (count, reason, address, f32::from_bits(at.add(3).read_volatile()))
+        };
+        let cause = match reason {
+            1 => "bound",
+            2 => "transform",
+            3 => "zero header",
+            _ => "",
+        };
+        if count != 0 && rejected != 0 && !cause.is_empty() && (reason == 3 || !coordinate.is_finite() || coordinate.abs() > 1e6) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(count, blas = format_args!("{rejected:#x}"), cause, coordinate,
+                    "the title's ray structures: instances left out of the top level so far, first example");
+            });
+        }
         let mut pages = Vec::new();
         for i in 1..MEMORY_FAULTS as usize {
             // SAFETY: inside the faults' mapping; the GPU may be writing, a

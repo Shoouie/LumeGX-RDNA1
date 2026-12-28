@@ -540,6 +540,34 @@ struct NestRounds {
     phis: Vec<(V, usize)>,
 }
 
+/// Compare magnitudes as unsigned bits. Infinities and all NaNs sort past the limit too.
+fn invalid_bound(m: &mut super::bitcode::Module, block: usize, bits: V) -> V {
+    let signless = m.i32(0x7fff_ffff);
+    let magnitude = m.bin(block, Bin::And, bits, signless);
+    let limit = m.i32(1_000_000_f32.to_bits());
+    m.cmp(block, pred::IUGT, magnitude, limit)
+}
+
+#[test]
+fn instance_bound_rejects_large_finite_coordinates_and_nonfinite_values() {
+    use super::bitcode::{Module, opt};
+    for (bound, reject) in [(5e4_f32, false), (-1e6, false), (1e6, false), (1e13, true), (-1e13, true),
+        (f32::INFINITY, true), (f32::NEG_INFINITY, true), (f32::NAN, true)] {
+        let mut m = Module::default();
+        let void = m.void();
+        let main = m.func_ty(void, Vec::new());
+        m.function("main", main, None, true);
+        let [entry, skip, keep] = [(); 3].map(|_| m.new_block());
+        let bits = m.i32(bound.to_bits());
+        let bad = invalid_bound(&mut m, entry, bits);
+        m.terminate(entry, Term::CondBr(bad, skip, keep));
+        m.terminate(skip, Term::Ret);
+        m.terminate(keep, Term::Ret);
+        m.optimise(opt::FOLD);
+        assert_eq!(m.term(entry), Some(Term::Br(if reject { skip } else { keep })), "{bound}");
+    }
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -5760,8 +5788,8 @@ impl<'a> Lower<'a> {
         let (copy, start) = (self.as_int(copy), self.as_int(start));
         // A page without a copy: its number, at a place by the number, for
         // lanes that run. Only those store: the faults are in the PC's
-        // memory, and a store by every access (to the sink, dword 0, which
-        // the host never reads) was a write over the bus for each node a
+        // memory, and a store by every access (to the old sink, dword 0)
+        // was a write over the bus for each node a
         // walk read. What the host reads (dwords 1 on) is the same.
         let zero = k(self, 0);
         let mut missing = self.s.m.cmp(c, pred::EQ, copy, zero);
@@ -5982,6 +6010,75 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// LoadInstances reads the mask and the bottom level's address together. Give it
+    /// its own absent-instance case before it transforms an invalid box.
+    fn check_instance_box(&mut self, words: &mut [V], guard: Option<V>, matrix: &[V; 12]) {
+        let (lo, hi) = (words[2], words[3]);
+        let zero = self.s.m.i32(0);
+        let id = self.s.m.i32(0x00ff_ffff);
+        let present = self.s.m.cmp(self.cur, pred::IUGT, words[0], id);
+        let address = self.s.m.bin(self.cur, Bin::Or, lo, hi);
+        let named = self.s.m.cmp(self.cur, pred::NE, address, zero);
+        let mut active = self.s.m.bin(self.cur, Bin::And, present, named);
+        if let Some(g) = guard {
+            active = self.s.m.bin(self.cur, Bin::And, active, g);
+        }
+        let gate = self.begin_guarded(Some(active));
+        let (h, byte) = self.memory(lo, hi, None);
+        let c = self.cur;
+        let (iu, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let four = self.s.m.i8(15);
+        let no = self.s.m.bool(false);
+        let mut offending = zero;
+        // A null view returns zeros. Check the full 64-byte header, since
+        // a point at the origin can have six zero bounds and a valid root.
+        let mut header = zero;
+        for offset in [0, 16, 32, 48] {
+            let delta = self.s.m.i32(offset);
+            let at = self.s.m.bin(c, Bin::Add, byte, delta);
+            let r = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[h, at, iu, four, align]);
+            for k in 0..4 {
+                let v = self.s.m.extract(c, r, k);
+                let bits = self.as_int(v);
+                header = self.s.m.bin(c, Bin::Or, header, bits);
+                if (16..40).contains(&(offset + 4 * k)) {
+                    let invalid = invalid_bound(&mut self.s.m, c, bits);
+                    offending = self.s.m.select(c, invalid, bits, offending);
+                }
+            }
+        }
+        let empty = self.s.m.cmp(c, pred::EQ, header, zero);
+        let mut transform = zero;
+        for &bits in matrix {
+            let invalid = invalid_bound(&mut self.s.m, c, bits);
+            transform = self.s.m.select(c, invalid, bits, transform);
+        }
+        let broken = self.s.m.cmp(c, pred::NE, transform, zero);
+        let example = self.s.m.select(c, broken, transform, offending);
+        let invalid = self.s.m.cmp(c, pred::NE, example, zero);
+        let bad = self.s.m.bin(c, Bin::Or, invalid, empty);
+        // Count rejected instances. Only the first lane writes its example.
+        let faults = self.s.root_uav_handle(super::shader::SLOT_FAULTS);
+        let note = self.begin_guarded(Some(bad));
+        let one = self.s.m.i32(1);
+        let counter = self.s.m.i32(super::shader::MEMORY_FAULTS * 4);
+        let prior = self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, self.s.t.i32, 78, &[faults, zero, counter, iu, iu, one]);
+        let first = self.s.m.cmp(self.cur, pred::EQ, prior, zero);
+        let sample = self.begin_guarded(Some(first));
+        let (two, three) = (self.s.m.i32(2), self.s.m.i32(3));
+        let reason = self.s.m.select(self.cur, invalid, one, three);
+        let reason = self.s.m.select(self.cur, broken, two, reason);
+        let at = self.s.m.i32((super::shader::MEMORY_FAULTS + 1) * 4);
+        self.s.op(self.cur, "rawBufferStore.i32", Attr::NoUnwind, self.s.t.void, 140, &[faults, at, iu, lo, hi, example, reason, four, align]);
+        self.end_guarded(sample, &[]);
+        self.end_guarded(note, &[]);
+        let reject = self.end_guarded(gate, &[(bad, no)])[0];
+        let hidden = self.s.m.bin(self.cur, Bin::And, words[0], id);
+        words[0] = self.s.m.select(self.cur, reject, hidden, words[0]);
+        words[2] = self.s.m.select(self.cur, reject, zero, lo);
+        words[3] = self.s.m.select(self.cur, reject, zero, hi);
+    }
+
     /// `global_load_*`, `global_store_*` and `global_atomic_*` on title
     /// memory by address (`resource::MEMORY`): the address is the VGPR
     /// pair, each lane its own.
@@ -6085,7 +6182,38 @@ impl<'a> Lower<'a> {
                 return Ok(());
             }
             let (h, byte) = self.memory(lo, hi, guard);
-            for (k, x) in (0..n).zip(load(self, h, byte)) {
+            let mut words = load(self, h, byte);
+            if inst.machine.offset == 0x164 && n == 4 && *offset == 48
+                && self.x.native.code.len() == super::by_hash::LOAD_INSTANCES.0
+                && super::by_hash::code_key(&self.x.native.code) == super::by_hash::LOAD_INSTANCES.1
+            {
+                // 0x14c, 0x154, 0x15c load the transform into v7..v18.
+                // Reuse those values without reading the instance again.
+                let mut matrix = [iu; 12];
+                for (j, row) in matrix.chunks_exact_mut(4).enumerate() {
+                    let prior = i.checked_sub(3 - j).map(|at| &self.x.p.blocks[b].insts[at]);
+                    let values = prior.filter(|p| p.machine.offset == 0x14c + 8 * j).and_then(|p| {
+                        let mut values = [iu; 4];
+                        for (k, slot) in values.iter_mut().enumerate() {
+                            let value = p.write(Reg::V(7 + (4 * j + k) as u8))?;
+                            let Val::I32(bits) = self.vals.get(&value)? else { return None };
+                            *slot = *bits;
+                        }
+                        Some(values)
+                    });
+                    if let Some(values) = values {
+                        row.copy_from_slice(&values);
+                    } else {
+                        // A split block or an unused register. The row could
+                        // be on the page before the tail.
+                        let (a, b) = self.address_plus(lo, hi, 16 * j as i32 - 48);
+                        let (view, at) = self.memory(a, b, guard);
+                        row.copy_from_slice(&load(self, view, at));
+                    }
+                }
+                self.check_instance_box(&mut words, guard, &matrix);
+            }
+            for (k, x) in (0..n).zip(words) {
                 self.write(inst, Reg::V(reg + k), x, guard);
             }
             return Ok(());
@@ -8082,7 +8210,9 @@ impl<'a> Lower<'a> {
             self.s.m.i32(mesh.max_vertices),
             self.s.m.i32(mesh.max_primitives),
         );
-        self.mesh_counts_out(e, v, p);
+        if !matches!(&self.records, Some(Ok(layout)) if layout.fixed_counts()) {
+            self.mesh_counts_out(e, v, p);
+        }
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those

@@ -669,6 +669,19 @@ impl Pending {
         if !hold_drawn() {
             return Lane::Rest;
         }
+        if lighting_hold() {
+            // Only defer pipelines that will wait on first use. A missing list
+            // says nothing about demand. Keep the two histories independent.
+            if HEARTBEAT.load(Ordering::Relaxed) != 0 && !self.first_lane() {
+                if self.computes() && self.shaders[0].name().is_some_and(|name| name.starts_with(RT_RESOLVE)) {
+                    return Lane::Rest;
+                }
+                if self.draws_shadows() && drawn_list().len() >= DRAWN_HOLD_MIN && !self.lasting() {
+                    return Lane::Rest;
+                }
+            }
+            return Lane::First(self.expected_ms());
+        }
         let ms = self.expected_ms();
         if self.first_lane() {
             return Lane::First(ms);
@@ -1158,7 +1171,13 @@ fn computes_kept(only_dispatched: bool, dispatched: &HashSet<String>, key: &str)
     !only_dispatched || dispatched.is_empty() || dispatched.contains(key)
 }
 
-/// `LARP_PIPELINE_HOLD` (`all`, the default, or `drawn`): what the title is
+/// Keep the full startup set except for unused reflection hit shaders and shadow draws.
+fn lighting_hold() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PIPELINE_HOLD").is_ok_and(|s| s.trim().eq_ignore_ascii_case("lighting")))
+}
+
+/// `LARP_PIPELINE_HOLD` (`all`, the default, `lighting`, `drawn` or `none`): what the title is
 /// held at its menu for ([`holding_input`]) and its render phases wait for
 /// ([`wait_until_all_made`]).
 ///
@@ -1197,6 +1216,10 @@ fn computes_kept(only_dispatched: bool, dispatched: &HashSet<String>, key: &str)
 fn hold_drawn() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
+        if lighting_hold() {
+            tracing::info!("pipelines: unlisted reflection hit and shadow pipelines may be made in the background (LARP_PIPELINE_HOLD=lighting)");
+            return true;
+        }
         if hold_none() {
             tracing::info!(
                 background_workers = background_workers(),

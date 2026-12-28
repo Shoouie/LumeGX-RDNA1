@@ -139,6 +139,13 @@ fn chosen(var: &impl Fn(&str) -> Option<String>, file: Option<bool>, memory: imp
     (by_card, by_card)
 }
 
+/// Whether a run with no light chosen would be the simple one, by the `memory` in MB of the card it uses: that is asked for only
+/// where the PC's `cards` differ in it.
+fn default_simple(cards: &[u64], memory: impl FnOnce() -> Option<u64>) -> bool {
+    let little = cards.iter().filter(|&&mb| small(mb)).count();
+    little != 0 && (little == cards.len() || memory().is_some_and(small))
+}
+
 /// Puts the light of this run into the environment: `file`, what the settings file chooses (none: nothing), unless
 /// `LARP_SCREEN_PROBES_LIGHT` says it; `lowers`: whether `LARP_RT_LOWERED` can be with this build of the game. A line for the start of the run's output.
 ///
@@ -156,8 +163,13 @@ pub unsafe fn choose(file: Option<bool>, lowers: impl FnOnce() -> bool) -> Strin
     }
     let card = std::cell::LazyCell::new(card);
     let (simple, by_card) = chosen(&var, file, || card.as_ref().map(|c| c.memory_mb));
-    // (The menu says what the light is with none chosen, also where one was. For that alone no card is asked.)
-    BY_CARD.store(by_card || cards().first().is_some_and(|c| small(c.memory_mb)), Relaxed);
+    // (The menu says what the light is with none chosen, also where the file chose one.)
+    let default_simple = if file.is_some() {
+        default_simple(&cards().iter().map(|c| c.memory_mb).collect::<Vec<_>>(), || card.as_ref().map(|c| c.memory_mb))
+    } else {
+        by_card
+    };
+    BY_CARD.store(default_simple, Relaxed);
     if by_card && let Some(c) = &*card {
         tracing::info!(card = %c.name, memory_mb = c.memory_mb, "lighting: none chosen, and the card has little memory of its own: simple (lighting = normal in settings.ini, or the F10 menu, for the game's ray light)");
     }
@@ -366,6 +378,16 @@ mod tests {
         assert_eq!(chosen(&vars(&[("LARP_SCREEN_PROBES_LIGHT", "default")]), Some(true), unasked), (false, false));
         assert_eq!(chosen(&vars(&[("LARP_SCREEN_PROBES_LIGHT", "simple")]), Some(false), unasked), (true, false));
         assert_eq!(chosen(&vars(&[("LARP_RT_LOWERED", "1")]), None, unasked), (false, false));
+    }
+
+    /// The menu's default is the card's the run uses, not the first one's.
+    #[test]
+    fn the_default_is_that_of_the_card_used() {
+        let unasked = || panic!("the card is asked");
+        assert!(!default_simple(&[], unasked) && !default_simple(&[8176, 16_304], unasked) && default_simple(&[6144, 512], unasked));
+        for cards in [[512, 32_479], [32_479, 512]] {
+            assert!(!default_simple(&cards, || Some(32_479)) && default_simple(&cards, || Some(512)) && !default_simple(&cards, || None));
+        }
     }
 
     /// A run started in place of another takes back what that one set, not what the player set or has changed since.

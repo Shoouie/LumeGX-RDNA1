@@ -326,6 +326,9 @@ pub fn code_key(bytes: &[u8]) -> u64 {
     })
 }
 
+/// LoadInstances of the console's structure builder. Its last instance load is at byte 0x164.
+pub(super) const LOAD_INSTANCES: (usize, u64) = (100_800, 0x31bb_34c4_9087_29a2);
+
 /// The shared memory of a program whose replaced code ([`CODE`], for every host) keeps more there than its header
 /// allocates: the same key as [`Code`]'s, then the bytes.
 const LDS_BYTES: &[(usize, u64, u32)] = include!("by_hash/lds_bytes.rs");
@@ -905,6 +908,11 @@ pub fn rules_for_code(container: &[u8], code: Option<(usize, u64)>) -> [u8; 32] 
     let h = hash(&c);
     let mut f = Feed(blake3::Hasher::new());
     let mut any = false;
+    if code == Some(LOAD_INSTANCES) {
+        f.u64(32);
+        f.u64(3);
+        any = true;
+    }
     // [`CODE`], by the code of the program `translate` builds from
     // (`NativeProgram::patched_code`), on this host
     for rule in code.into_iter().flat_map(code_rules_of) {

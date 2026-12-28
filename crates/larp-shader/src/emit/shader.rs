@@ -187,7 +187,7 @@ pub fn loop_report_read(d: [u32; 4]) -> Option<(u64, u32)> {
 ///   the user-data dword of kind [`USER_MEMORY_BASE`]; slot `base` itself
 ///   reads zeros and drops writes;
 /// - the root UAV `u<SLOT_FAULTS>` takes the page numbers of accesses that
-///   found no copy ([`MEMORY_FAULTS`] dwords, dword 0 a sink), which the
+///   found no copy ([`MEMORY_FAULTS`] dwords, followed by five for instance rejections), which the
 ///   host reads afterwards to make those copies for the frames to come.
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
@@ -199,7 +199,7 @@ pub const MEMORY_PAGES: u32 = 1 << 21;
 pub const MEMORY_PARTS: u32 = MEMORY_PAGES - 3;
 /// Behind the copies' views, from [`USER_MEMORY_BASE`]'s slot on: a raw view of each of those parts, whole.
 pub const MEMORY_PART_VIEWS: u32 = 1024;
-/// Dwords of the [`SLOT_FAULTS`] buffer.
+/// Dwords for page notes at the start of the [`SLOT_FAULTS`] buffer.
 pub const MEMORY_FAULTS: u32 = 4096;
 /// `RootType::Other` code of a user-data dword the host computes: the view
 /// heap slot of the memory copies' views ([`SLOT_MEMORY`]).

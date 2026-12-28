@@ -5746,7 +5746,7 @@ impl State {
             }
             // A program that reads title memory by address and traces no host structure walks
             // the console's structures, which nothing builds.
-            if plan.memory && !plan.structures {
+            if plan.memory && !plan.structures && !larp_shader::emit::lowered_walks() {
                 crate::rt::walks_unbuilt(&stage.shader.hash);
             }
             STORES.set(t.stores);
@@ -6708,6 +6708,11 @@ impl State {
         if !p.compute {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
+        }
+        // At most so many of the title's rays a probe (`crate::screenprobes::raycap`, LARP_PROBE_RAYS).
+        if p.stages.first().is_some_and(|s| crate::screenprobes::raycap::before(&s.shader.hash)) {
+            let views = self.table_views(p, true);
+            crate::screenprobes::raycap::capped(list, self, &views);
         }
         let resolves = self.light_put_back(list, p);
         let bound = self.bind(list, p, true);

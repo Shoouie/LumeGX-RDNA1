@@ -107,7 +107,7 @@ mod buffer_tests;
 #[cfg(all(test, windows))]
 mod intersect_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{cascade_point, code_identity, code_key, rules_for, rules_for_code, set_title_light};
+pub use by_hash::{cascade_point, code_identity, code_key, fog_steps, rules_for, rules_for_code, set_title_light};
 pub mod sites;
 mod container;
 mod counted;
@@ -147,7 +147,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::{StaticSampler, lod_bias};
 pub use lower::{
     bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_nonuniform_programs, host_barycentrics, host_max_wave,
-    host_ray_queries, host_uses_wave32, lowered_walks, set_host_amd, set_host_barycentrics, set_host_max_wave, set_host_ray_queries,
+    host_ray_queries, host_uses_wave32, lowered_walks, node_reads, set_host_amd, set_host_barycentrics, set_host_max_wave, set_host_ray_queries,
     set_host_rdna1, set_host_rdna2, set_host_vendor,
 };
 pub use bary::{barycentrics_gs, needs_barycentrics_gs};
@@ -158,7 +158,7 @@ pub use mesh_records::{
 };
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, STRUCTURE_UNIT, SLOT_SHIFTS, SLOT_STRIDES,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_PARTS, MEMORY_PART_VIEWS, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, STRUCTURE_UNIT, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_BOX_THREADS, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ROOT_VIEW,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_VIEW_END, VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, ps_nonuniform_first_lane, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
@@ -1265,6 +1265,16 @@ fn translate_structured(c: &Container, native: &NativeProgram, p: &ir::Program) 
 
 /// [`translate_structured`] of one structurisation.
 fn structured_as_set(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+    let first = structured_once(c, native, p);
+    // With its loops over table offsets kept ([`keep_resolve_offsets`]) it does not translate: folded, rather than not at all.
+    if matches!(first, Err(ShaderError::Unsupported { .. })) && resource::keeps_offsets(native.stage) {
+        return resource::with_folded_offsets(|| structured_once(c, native, p)).or(first);
+    }
+    first
+}
+
+/// [`structured_as_set`], once.
+fn structured_once(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(p);
@@ -1294,6 +1304,38 @@ pub fn emit(
             r => r,
         }
     })
+}
+
+/// Whether a compute program keeps the console's loops over table offsets as they are: each pass takes the first waiting lane's
+/// offset, one for the wave, and serves the lanes with the same one under its own mask. On by default on an AMD RDNA 1 host
+/// ([`lower::set_host_rdna1`]), else off; `LARP_KEEP_RESOLVE_OFFSETS=0|1` overrides (part of the shader cache key, and the
+/// `resolve_offsets` revision).
+///
+/// Why: elsewhere such a loop is folded into one access at each lane's own offset, marked non-uniform
+/// ([`resource::Waterfall::loads`]), and AMD's compiler makes a loop of its own for the mark. On an RX 5700 XT that loop did not
+/// end: the programs that light the rays' hits hung the card 3 to 5 seconds into the world, and with their loops kept did not.
+/// Pixel programs have [`shader::ps_nonuniform_first_lane`] for the same; this form is exact.
+///
+/// It is asked where the loops are found ([`resource::track`]), so every form of a program tried has it. One that does not
+/// translate so is folded after all ([`structured_as_set`]).
+pub(crate) fn keep_resolve_offsets() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if let Some(on) = KEEP_OFFSETS.get() {
+        return on;
+    }
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_KEEP_RESOLVE_OFFSETS").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    });
+    asked.unwrap_or_else(lower::host_rdna1)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`keep_resolve_offsets`] on this thread, for tests.
+    pub(crate) static KEEP_OFFSETS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// [`emit`]: the forms tried.

@@ -408,6 +408,67 @@ pub(super) mod gpu {
         }
     }
 
+    /// The console's loop over table offsets, one of a program that lights rays' hits: folded into one access at each lane's
+    /// own offset; with the loops kept (AMD RDNA 1), each pass at the first waiting lane's, and nothing is per lane.
+    #[test]
+    fn a_loop_over_table_offsets_is_folded_or_kept() {
+        use super::super::KEEP_OFFSETS;
+        // s[4:5]: the table; v5: the lane's offset in it. s6 keeps EXEC, s7 the lanes still waiting.
+        let mut words = vec![
+            s_mov_b32(5, 0x80),
+            0xBE86_037E, // s_mov_b32 s6, exec_lo
+            0xBE87_037E, // s_mov_b32 s7, exec_lo
+        ];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend([
+            0x340A_0085, // v_lshlrev_b32 v5, 5, v0
+            0x7E00_0505, // loop: v_readfirstlane_b32 s0, v5
+            0x7DA4_0A00, // v_cmpx_eq_u32 exec_lo, s0, v5
+            0xF408_0002, 0x0000_0000, // s_load_dwordx4 s[0:3], s[4:5], s0
+            0xE030_0000, 0x8000_0100, // buffer_load_dword v1, s[0:3], 0
+            0xBE87_4707, // s_andn2_wrexec_b32 s7, s7
+            0xBF89_FFF8, // s_cbranch_execnz loop
+            0xBEFE_0306, // s_mov_b32 exec_lo, s6
+        ]);
+        words.extend_from_slice(&buffer_store_dword(1, 8, 0));
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            layout: vec![RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [32, 1, 1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        let form = |keep| {
+            KEEP_OFFSETS.set(Some(keep));
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+            let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
+            KEEP_OFFSETS.set(None);
+            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                v.validate(&mut shader.dxil.clone()).expect("DXIL validation failed");
+            }
+            (res.waterfall.loads.len(), res.waterfall.compares.len(), shader.dxil)
+        };
+        let (folded, kept) = (form(false), form(true));
+        assert_eq!((folded.0, folded.1), (1, 1));
+        assert_eq!((kept.0, kept.1), (0, 0));
+        assert_ne!(folded.2, kept.2);
+        // Pixel programs are not asked, and a program that has to be folded is.
+        KEEP_OFFSETS.set(Some(true));
+        assert!(resource::keeps_offsets(HwStage::Cs) && !resource::keeps_offsets(HwStage::Ps));
+        assert!(!resource::with_folded_offsets(|| resource::keeps_offsets(HwStage::Cs)));
+        assert!(resource::keeps_offsets(HwStage::Cs));
+        KEEP_OFFSETS.set(None);
+    }
+
     /// The user data and the loads that a program reading a root SRV (`s[0:1]`) as `load` says
     /// comes out with: `load` is given the buffer built of it in `s[0:3]`, `v1` an offset.
     fn root_srv_cs(load: [u32; 2]) -> HostShader {

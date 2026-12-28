@@ -135,6 +135,68 @@ pub(super) fn takes_own_hits(code: &[u8]) -> bool {
 /// that it lights any ray's hit: see the entries.
 const OWN_HITS_CODE: &[Code] = include!("by_hash/own_hits.rs");
 
+/// Those that hold only with [`super::parts::Part::RoomCells`] on for the program.
+pub(super) const ROOM_CELLS: u64 = 0x39f0_e9ae_b156_a61c;
+pub(super) const ROOM_CELLS_CODE: &[Code] = include!("by_hash/room_cells.rs");
+
+/// Where a program of the fog and cloud march (`CS_Gather_Classified_*`) settles the length of its next step.
+#[derive(Debug)]
+struct FogStep {
+    hash: u64,
+    len: usize,
+    fnv: u64,
+    at: usize,
+    step: u8,
+    distance: u8,
+}
+
+const FOG_STEPS: &[FogStep] = include!("by_hash/fog_steps.rs");
+
+/// The title's least step, 0.1, by its bits.
+pub(super) const FOG_LEAST_STEP: u32 = 0x3dcc_cccd;
+
+/// Whether the instruction at `offset` of the program being translated is a step made longer ([`FogStep::longer`]).
+pub(super) fn fog_step_at(offset: usize) -> bool {
+    fog_steps() != 0 && FOG_STEPS.iter().any(|e| e.at == offset && e.hash == current_hash())
+}
+
+/// `LARP_FOG_STEPS`: by how many thousandths of the distance walked each step of the fog and cloud march is longer; 0, the
+/// title's own steps, where it is not set or no number. In dense haze the title's march goes on in steps of some metres to
+/// the horizon, thousands of them from a place inside a fog volume that fills the picture.
+pub fn fog_steps() -> u32 {
+    static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| fog_steps_of(std::env::var("LARP_FOG_STEPS").ok().as_deref()))
+}
+
+fn fog_steps_of(value: Option<&str>) -> u32 {
+    value.and_then(|v| v.trim().parse::<u32>().ok()).map_or(0, |v| v.min(500))
+}
+
+impl FogStep {
+    /// `v_max_f32 vS, 0.1, vS`, the title's.
+    fn title(&self) -> [u32; 2] {
+        let s = u32::from(self.step);
+        [0x10 << 25 | s << 17 | s << 9 | 0xff, FOG_LEAST_STEP]
+    }
+
+    /// `v_fmamk_f32 vS, vD, k, vS`: the step and k times the distance walked. The lowering keeps the title's 0.1 there
+    /// ([`fog_step_at`]), for the step comes to nothing or less where the map of the next occupied slice is empty, and there
+    /// is no room for a second instruction: k times the distance, and the title's step of 0.1 or more.
+    fn longer(&self, thousandths: u32) -> [u32; 2] {
+        let (s, d) = (u32::from(self.step), u32::from(self.distance));
+        [0x2c << 25 | s << 17 | s << 9 | (0x100 + d), (thousandths as f32 / 1000.0).to_bits()]
+    }
+
+    fn put(&self, code: &mut [u8], thousandths: u32) {
+        let at = |k: usize| self.at + 4 * k..self.at + 4 * k + 4;
+        if (0..2).all(|k| code[at(k)] == self.title()[k].to_le_bytes()) {
+            for (k, word) in self.longer(thousandths).into_iter().enumerate() {
+                code[at(k)].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+    }
+}
+
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
 /// this host.
 pub(crate) fn replace_code(code: &mut [u8]) {
@@ -142,6 +204,17 @@ pub(crate) fn replace_code(code: &mut [u8]) {
     if OWN_HITS.get() {
         let key = (code.len(), code_key(code));
         rules.extend(OWN_HITS_CODE.iter().filter(|r| (r.len, r.fnv) == key));
+    }
+    // (the program's hash is not known here: its code names it)
+    if ROOM_CELLS_CODE[0].len == code.len() && super::parts::part_of(ROOM_CELLS) == Some(super::parts::Part::RoomCells) {
+        let key = (code.len(), code_key(code));
+        rules.extend(ROOM_CELLS_CODE.iter().filter(|r| (r.len, r.fnv) == key));
+    }
+    if fog_steps() != 0 && FOG_STEPS.iter().any(|e| e.len == code.len()) {
+        let key = code_key(code);
+        if let Some(e) = FOG_STEPS.iter().find(|e| (e.len, e.fnv) == (code.len(), key)) {
+            e.put(code, fog_steps());
+        }
     }
     for rule in rules {
         let words = rule.words.iter().copied().chain(std::iter::repeat(S_NOP));
@@ -775,6 +848,17 @@ pub fn rules_for_code(container: &[u8], code: Option<(usize, u64)>) -> [u8; 32] 
     if let Some(part) = super::parts::part_of(h) {
         f.u64(20);
         f.u64(part as u64);
+        if part == super::parts::Part::RoomCells {
+            f.list(ROOM_CELLS_CODE, |f, rule| {
+                let Code { len, fnv, from, to, words, every_host } = rule;
+                f.usize(*len);
+                f.u64(*fnv);
+                f.usize(*from);
+                f.usize(*to);
+                f.list(words, |f, &w| f.u64(u64::from(w)));
+                f.bool(*every_host);
+            });
+        }
         any = true;
     }
     // quad reads past a kill (`LARP_QUAD_GONE`), where it is on for the program
@@ -810,6 +894,15 @@ pub fn rules_for_code(container: &[u8], code: Option<(usize, u64)>) -> [u8; 32] 
     // maxima and minima with a constant ([`super::max_short_of`])
     if super::max_short_of(h) {
         f.u64(27);
+        any = true;
+    }
+    // longer steps of the fog's march ([`fog_steps`])
+    if let Some(e) = FOG_STEPS.iter().find(|e| e.hash == h).filter(|_| fog_steps() != 0) {
+        f.u64(28);
+        f.usize(e.at);
+        for word in e.longer(fog_steps()) {
+            f.u32(word);
+        }
         any = true;
     }
     // [`WHOLE`]
@@ -1097,5 +1190,35 @@ mod picture_rules_tests {
             assert_eq!(own.samplers, title.samplers);
             binds_within(&own, &title, &ours).expect("within the title's");
         }
+    }
+}
+
+#[cfg(test)]
+mod fog_steps_tests {
+    use super::*;
+
+    /// The words are what they are meant to be, for each program, and only the title's instruction is replaced.
+    #[test]
+    fn a_step_of_the_fog_is_longer_by_a_share_of_the_distance() {
+        assert_eq!(FOG_STEPS.len(), 32);
+        assert!(FOG_STEPS.is_sorted_by_key(|e| e.hash));
+        for e in FOG_STEPS {
+            let text = |w: [u32; 2]| {
+                let bytes: Vec<u8> = w.into_iter().chain([0xBF81_0000]).flat_map(u32::to_le_bytes).collect();
+                crate::gfx10::decode(&bytes).unwrap()[0].text(false)
+            };
+            let (s, d) = (e.step, e.distance);
+            assert_eq!(text(e.title()).trim(), format!("v_max_f32 v{s}, lit(0x3dcccccd), v{s}"));
+            assert_eq!(text(e.longer(20)).trim(), format!("v_fmamk_f32 v{s}, v{d}, lit(0x3ca3d70a), v{s}"));
+            let mut code = vec![0u8; e.len];
+            e.put(&mut code, 20);
+            assert!(code.iter().all(|&b| b == 0));
+            for (k, w) in e.title().into_iter().enumerate() {
+                code[e.at + 4 * k..][..4].copy_from_slice(&w.to_le_bytes());
+            }
+            e.put(&mut code, 20);
+            assert_eq!(code[e.at..e.at + 4], e.longer(20)[0].to_le_bytes());
+        }
+        assert_eq!([None, Some(""), Some("0"), Some("20"), Some(" 7 "), Some("9999"), Some("x")].map(fog_steps_of), [0, 0, 0, 20, 7, 500, 0]);
     }
 }

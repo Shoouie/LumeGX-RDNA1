@@ -40,7 +40,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use larp_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES};
+use larp_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_PART_VIEWS, MEMORY_PARTS};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
@@ -52,6 +52,17 @@ use crate::shadow::Shadow;
 /// Copies that can be numbered (the run of heap slots is one longer). A
 /// listed frame of the opening cutscene names about 50 windows.
 const COPIES: u32 = 1023;
+/// The parts of title memory with structures (`crate::trees`) that have a view of their own behind the copies'
+/// (`larp_shader::emit::MEMORY_PARTS`), and the most of one its view shows: the shader's offset is of 32 bits.
+const PARTS: u32 = 2;
+const PART_MOST: u64 = (4 << 30) - PAGE;
+
+/// The pages the directory says a part of `len` bytes has in its view: one less where the view ends before the part does, so
+/// that a node of 128 bytes that begins in the last of them lies in the view whole. What is behind them goes by the directory.
+fn part_pages(len: u64) -> u32 {
+    if len > PART_MOST { (PART_MOST / PAGE - 1) as u32 } else { (len / PAGE) as u32 }
+}
+const _: () = assert!(MEMORY_PART_VIEWS == COPIES + 1);
 type CopyNumber = u16;
 const _: () = assert!(COPIES <= CopyNumber::MAX as u32);
 /// A window of memory outside buffers (`shadow.rs`).
@@ -128,6 +139,8 @@ struct HeapRun {
     base: u32,
     shown: Vec<u64>,
     handed: u64,
+    /// How many of the parts with a view of their own ([`PARTS`]) it shows.
+    parts: usize,
 }
 
 /// A number is given back only if nothing named its copy for this many
@@ -324,6 +337,11 @@ impl Memory {
         }
         // A piece's address is no memory of the process's (`crate::pieces`).
         if !crate::pieces::holds(start, PAGE) && !crate::texture::committed(start as *const u8, PAGE as usize) {
+            if crate::regions::owned(start as usize, PAGE as usize) {
+                // The title's pool on the card (the builder's scratch memory): what a program stores there
+                // by address is lost, and a root view of the same place does not see it ([`stand_in`]).
+                return Err("memory only the card has");
+            }
             self.refused.insert(page);
             return Err("not the title's memory");
         }
@@ -722,6 +740,23 @@ fn stand_base() -> Option<u64> {
 pub(crate) fn stand_in(list: &HostList, at: u64, len: u64) -> Result<u64, &'static str> {
     let base = stand_base().ok_or("no address range")?;
     let copy = crate::shadow::find(at, len).filter(|c| c.offset_in(at).is_some() && c.left(at) >= len).ok_or("no copy holds it")?;
+    stand_in_copy(list, base, &copy, at, len)
+}
+
+/// [`stand_in`] for a range that programs reach through root views as well: the copy is the one such a
+/// view of its first byte binds, and of its last. (Buffers of the title's pool may lie over one another:
+/// what holds the whole range need not be what holds a byte of it.)
+pub(crate) fn stand_in_with_views(list: &HostList, at: u64, len: u64) -> Result<u64, &'static str> {
+    let base = stand_base().ok_or("no address range")?;
+    let copy = crate::shadow::find(at, 1).filter(|c| c.offset_in(at).is_some()).ok_or("no copy holds it")?;
+    let last = crate::shadow::find(at + len.max(1) - 1, 1);
+    if copy.left(at) < len || last.is_none_or(|l| !Arc::ptr_eq(&l, &copy)) {
+        return Err("its views bind more than one copy");
+    }
+    stand_in_copy(list, base, &copy, at, len)
+}
+
+fn stand_in_copy(list: &HostList, base: u64, copy: &Arc<Shadow>, at: u64, len: u64) -> Result<u64, &'static str> {
     copy.refresh(list, at, len, Ask::sized(Who::RtRange, len));
     let mut guard = memory();
     if guard.is_none() {
@@ -729,7 +764,7 @@ pub(crate) fn stand_in(list: &HostList, at: u64, len: u64) -> Result<u64, &'stat
     }
     let m = guard.as_mut().ok_or("no directory")?;
     m.now = crate::frame::current();
-    m.stand(base, &copy, at, len)
+    m.stand(base, copy, at, len)
 }
 
 /// The title's address behind a stand-in ([`stand_in`]); any other as it is.
@@ -931,12 +966,31 @@ pub(crate) fn ready(
     let key = std::ptr::from_ref(heap) as usize;
     if !m.heaps.contains_key(&key) {
         // Held for the heap's life: not given back with a list's slots.
-        let base = heap.dynamic(COPIES + 1)?;
+        let views = if larp_shader::emit::node_reads() { PARTS } else { 0 };
+        let base = heap.dynamic(COPIES + 1 + views)?;
         heap.null_raw_uav_at(base);
-        m.heaps.insert(key, HeapRun { base, shown: Vec::new(), handed: 0 });
+        for part in 0..views {
+            heap.null_raw_uav_at(base + MEMORY_PART_VIEWS + part);
+        }
+        m.heaps.insert(key, HeapRun { base, shown: Vec::new(), handed: 0, parts: 0 });
     }
+    let parts = if larp_shader::emit::node_reads() { crate::trees::parts() } else { Vec::new() };
     let (handed, copies) = (m.handed, &m.copies);
     let run = m.heaps.get_mut(&key)?;
+    // The parts of title memory the structures lie in, whole: they come once and stay.
+    for (n, copy) in parts.iter().enumerate().take(PARTS as usize).skip(run.parts) {
+        let (start, len) = copy.span();
+        let len = len.min(PART_MOST);
+        heap.raw_uav_at(run.base + MEMORY_PART_VIEWS + n as u32, &copy.buffer, copy.base(), len);
+        // Where it lies, for every heap the same: written before any list whose heap has its view.
+        // SAFETY: the directory is mapped for good and has these entries.
+        unsafe {
+            let entry = m.directory.1.add(2 * (MEMORY_PARTS as usize + n));
+            entry.write_volatile((start / PAGE) as u32);
+            entry.add(1).write_volatile(part_pages(copy.span().1));
+        }
+        run.parts = n + 1;
+    }
     if run.handed != handed {
         // Slots of numbers handed out (or given back) since: the copy that
         // has the number now, or the null view.
@@ -1050,6 +1104,17 @@ pub(crate) fn pages_for_test(start: u64, n: u64) -> Vec<(u16, u32)> {
 mod tests {
     use super::*;
 
+    /// A node of 128 bytes in the last page the directory gives a part lies in the part's view whole.
+    #[test]
+    fn a_node_at_the_end_of_a_parts_view_is_there_whole() {
+        for len in [PAGE, 3840 << 20, PART_MOST, PART_MOST + PAGE, 16 << 30] {
+            let (view, last) = (len.min(PART_MOST), u64::from(part_pages(len)) * PAGE - 64);
+            assert!(last + 128 <= view || view == len, "{len:#x}");
+            assert!(u64::from(part_pages(len)) * PAGE <= view);
+        }
+        assert_eq!(part_pages(3840 << 20), 61440);
+    }
+
     /// A numbered copy another holder still has (the table that hands it
     /// out, a list that reads it) keeps its number however long ago it was
     /// named: its pages stay as shaders reach them.
@@ -1076,6 +1141,51 @@ mod tests {
         // Named in a frame after the one asked about (another thread moved
         // the frame on): not idle.
         assert!(!orphaned(1, used, used - 1));
+    }
+
+    /// Memory only the card has (the title's pool, where its structures' scratch memory lies) has no page in the
+    /// directory, whatever a program asks; a stand-in reaches the very copy a root view of it binds.
+    #[test]
+    fn a_stand_in_reaches_memory_only_the_card_has() {
+        let Some(host) = crate::host::host() else {
+            assert!(std::env::var_os("LARP_WARP").is_none(), "LARP_WARP is set, and no software device was made");
+            return;
+        };
+        const ROOM: usize = 1 << 20;
+        let base = (0x9_0000_0000usize..0xF_0000_0000)
+            .step_by(1 << 28)
+            .find_map(|at| {
+                use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+                // SAFETY: address space alone, where it is free, or none.
+                let got = unsafe { VirtualAlloc(at as *const _, ROOM, MEM_RESERVE, PAGE_READWRITE) };
+                (!got.is_null()).then_some(got as usize)
+            })
+            .expect("addresses below 64 GiB");
+        let (kind, flags, protect) = crate::regions::POOL;
+        crate::regions::reserved(base, ROOM, kind, flags, protect, false);
+        let (at, len) = (base as u64 + 0x1_0100, 0x4_0000);
+        crate::shadow::register(0x1234_5678, at, len);
+        let list = host.new_list().unwrap();
+        let bound = crate::shadow::find(at + 0x2_0040, 1).expect("what a root view binds");
+        assert!(bound.owned());
+        {
+            let mut guard = memory();
+            if guard.is_none() {
+                *guard = Memory::new();
+            }
+            assert_eq!(guard.as_mut().unwrap().map(at + 0x2_0040), Err("memory only the card has"));
+        }
+        let stand = stand_in_with_views(&list, at, len).expect("a stand-in");
+        assert_eq!(original(stand + 0x2_0040), at + 0x2_0040);
+        let mut guard = memory();
+        let m = guard.as_mut().unwrap();
+        let n = m.copy_number((stand + 0x2_0040) / PAGE);
+        assert!(n != 0 && Arc::ptr_eq(&m.copies[usize::from(n) - 1].as_ref().unwrap().shadow, &bound));
+        drop(guard);
+        // Another buffer of the pool over its end: a view there binds that one's copy.
+        crate::shadow::register(0x1234_5679, at + len - 0x1000, 0x800);
+        crate::shadow::register(0x1234_567A, at + len - 0x800, 0x800);
+        assert!(stand_in_with_views(&list, at, len).is_err());
     }
 
     /// A range that begins and ends inside pages, and goes over a page's end, is reached byte for

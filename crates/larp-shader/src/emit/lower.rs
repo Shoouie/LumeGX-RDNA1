@@ -2793,6 +2793,38 @@ pub fn lowered_walks() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_RT_LOWERED").is_ok_and(|v| v.trim() == "1"))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The tests' way to translate as with [`node_reads`].
+    pub(in crate::emit) static TEST_NODE_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `LARP_NODE_READS=1` (off): the programs of [`STRUCTURE_READS`] read the title's structures through one view of the part of
+/// memory each lies in ([`Lower::structure_places`]): a node in one go (`intersect::bvh_read`), and what they load by
+/// address. Each of these reads looked in the directory and was a loop of the driver's own over the views of the wave's lanes.
+pub fn node_reads() -> bool {
+    #[cfg(test)]
+    if TEST_NODE_READS.get() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_NODE_READS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Programs all of whose loads by address are of the title's ray structures (top levels, instances, bottom levels: read one
+/// by one, 115 of them in the first): only those may read past the directory. The parts the structures lie in hold streamed
+/// memory as well, which has its bytes in other copies.
+const STRUCTURE_READS: [u64; 1] = [0xf22a_76fc_b967_ee59];
+
+/// Whether the program being emitted reads the title's structures as [`node_reads`] says.
+pub(super) fn structure_reads_here() -> bool {
+    #[cfg(test)]
+    if TEST_NODE_READS.get() {
+        return true;
+    }
+    node_reads() && STRUCTURE_READS.contains(&super::by_hash::current_hash())
+}
+
 static HOST_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Tells the translator whether the host GPU has barycentrics in pixel shaders
@@ -5579,6 +5611,22 @@ impl<'a> Lower<'a> {
     /// number is left for the host, for lanes that run (`guard`). Ends in a
     /// block of its own (`self.cur`), after the note.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>) -> (V, V) {
+        let (slot, start) = self.memory_slot(lo, hi, guard);
+        let c = self.cur;
+        let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000, 0));
+        (h, self.memory_byte(lo, start))
+    }
+
+    /// The byte of [`Lower::memory`]'s view, which begins `start` bytes before the address' page.
+    fn memory_byte(&mut self, lo: V, start: V) -> V {
+        let c = self.cur;
+        let k64k = self.s.m.i32(0xFFFF);
+        let within = self.s.m.bin(c, Bin::And, lo, k64k);
+        self.s.m.bin(c, Bin::Add, start, within)
+    }
+
+    /// [`Lower::memory`]'s view by its place in the heap, and the byte the address' page begins at in it.
+    fn memory_slot(&mut self, lo: V, hi: V, guard: Option<V>) -> (V, V) {
         use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
@@ -5640,12 +5688,38 @@ impl<'a> Lower<'a> {
         // Callers go on in the block after the store (`self.cur`).
         let c = self.cur;
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
-        let slot = self.s.m.bin(c, Bin::Add, base, copy);
-        let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000, 0));
-        let k64k = k(self, 0xFFFF);
-        let within = self.s.m.bin(c, Bin::And, lo, k64k);
-        let byte = self.s.m.bin(c, Bin::Add, start, within);
-        (h, byte)
+        (self.s.m.bin(c, Bin::Add, base, copy), start)
+    }
+
+    /// The two parts of title memory the title's structures lie in, each in one buffer of the host (`larp-gpu`'s `trees`):
+    /// for each the raw view of the whole part, the byte of the address `lo`, `hi` in it, and whether it lies there. Where the
+    /// parts lie stands in the directory's entries [`MEMORY_PARTS`] on (first page, pages; no pages: not there yet), their
+    /// views behind the copies' ([`MEMORY_PART_VIEWS`]). Both are the same for every lane.
+    fn structure_places(&mut self, lo: V, hi: V) -> [(V, V, V); 2] {
+        use super::shader::{MEMORY_PART_VIEWS, MEMORY_PARTS, SLOT_MEMORY, USER_MEMORY_BASE};
+        let (c, res) = (self.cur, self.s.t.res_ret);
+        let (k16, k8, low_bits) = (self.s.m.i32(16), self.s.m.i32(0xFF), self.s.m.i32(0xFFFF));
+        let low = self.s.m.bin(c, Bin::LShr, lo, k16);
+        let high = self.s.m.bin(c, Bin::And, hi, k8);
+        let high = self.s.m.bin(c, Bin::Shl, high, k16);
+        let page = self.s.m.bin(c, Bin::Or, low, high);
+        let within = self.s.m.bin(c, Bin::And, lo, low_bits);
+        let directory = self.s.root_srv_handle(SLOT_MEMORY);
+        let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
+        let (iu, both, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i8(3), self.s.m.i32(4));
+        std::array::from_fn(|part| {
+            let at = self.s.m.i32(8 * (MEMORY_PARTS + part as u32));
+            let e = self.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[directory, at, iu, both, align]);
+            let (first, pages) = (self.s.m.extract(c, e, 0), self.s.m.extract(c, e, 1));
+            let (first, pages) = (self.as_int(first), self.as_int(pages));
+            let from = self.s.m.bin(c, Bin::Sub, page, first);
+            let there = self.s.m.cmp(c, pred::IULT, from, pages);
+            let byte = self.s.m.bin(c, Bin::Shl, from, k16);
+            let byte = self.s.m.bin(c, Bin::Or, byte, within);
+            let k = self.s.m.i32(MEMORY_PART_VIEWS + part as u32);
+            let slot = self.s.m.bin(c, Bin::Add, base, k);
+            (self.s.heap_handle(c, slot, false, false, (11 | 0x1000, 0)), byte, there)
+        })
     }
 
     /// `global_load_*`, `global_store_*` and `global_atomic_*` on title
@@ -5693,20 +5767,52 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let (h, byte) = self.memory(lo, hi, guard);
-            let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
-            let r = self.s.op(
-                c,
-                "rawBufferLoad.f32",
-                Attr::ReadOnly,
-                res,
-                139,
-                &[h, byte, iu, mask, align],
-            );
-            for k in 0..n {
-                let x = self.s.m.extract(c, r, u32::from(k));
-                let x = self.as_int(x);
+            let load = |l: &mut Self, h: V, byte: V| -> Vec<V> {
+                let c = l.cur;
+                let r = l.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[h, byte, iu, mask, align]);
+                (0..n)
+                    .map(|k| {
+                        let x = l.s.m.extract(c, r, u32::from(k));
+                        l.as_int(x)
+                    })
+                    .collect()
+            };
+            if structure_reads_here() && !self.x.res.bvh.is_empty() {
+                // By the part it lies in; in neither, by the directory.
+                let zero = self.s.m.i32(0);
+                let gate = self.begin_guarded(guard);
+                let join = self.s.m.new_block();
+                let mut ways = Vec::with_capacity(3);
+                for (h, byte, there) in self.structure_places(lo, hi) {
+                    let [mine, other] = std::array::from_fn(|_| self.s.m.new_block());
+                    self.s.m.terminate(self.cur, Term::CondBr(there, mine, other));
+                    self.cur = mine;
+                    let words = load(self, h, byte);
+                    self.s.m.terminate(self.cur, Term::Br(join));
+                    ways.push((words, self.cur));
+                    self.cur = other;
+                }
+                let (h, byte) = self.memory(lo, hi, None);
+                let words = load(self, h, byte);
+                self.s.m.terminate(self.cur, Term::Br(join));
+                ways.push((words, self.cur));
+                self.cur = join;
+                let words: Vec<(V, V)> = (0..usize::from(n))
+                    .map(|k| {
+                        let phi = self.s.m.phi(join, i32t);
+                        self.s.m.set_phi(phi, ways.iter().map(|(w, from)| (w[k], *from)).collect());
+                        (phi, zero)
+                    })
+                    .collect();
+                let words = self.end_guarded(gate, &words);
+                for (k, &x) in (0..n).zip(&words) {
+                    self.write(inst, Reg::V(reg + k), x, guard);
+                }
+                return Ok(());
+            }
+            let (h, byte) = self.memory(lo, hi, guard);
+            for (k, x) in (0..n).zip(load(self, h, byte)) {
                 self.write(inst, Reg::V(reg + k), x, guard);
             }
             return Ok(());
@@ -12381,7 +12487,12 @@ impl<'a> Lower<'a> {
             }
             "v_fma_f32" | "v_fmaak_f32" | "v_fmamk_f32" => {
                 // shortcut: DXIL has no fused f32 multiply-add; FMad lets the driver fuse.
-                let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
+                let (a, bb, mut cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
+                if super::by_hash::fog_step_at(inst.machine.offset) {
+                    // (the title's least step stays, whatever its own came to: `by_hash::FogStep`)
+                    let least = self.s.m.f32(super::by_hash::FOG_LEAST_STEP);
+                    cc = self.max_min(true, least, cc);
+                }
                 let r = self.fmad(a, bb, cc);
                 float(self, r)
             }

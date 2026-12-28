@@ -37,6 +37,8 @@ enum NodeAt {
     /// first 64 bytes and the node's byte in it ([`Lower::memory`]),
     /// and the node's address, for the second half of a 128-byte node.
     Memory { handle: V, byte: V, low: V, high: V },
+    /// Read already ([`Lower::bvh_read`]): its first 28 dwords, those from the 16th on only for kind 5.
+    Read { words: [V; 28] },
 }
 
 /// The ray operands, as floats.
@@ -139,6 +141,8 @@ impl<'a> Lower<'a> {
             inverse: [f[7], f[8], f[9]],
         };
         let c = self.cur;
+        // The node's address, where it is read in one go.
+        let mut once = None;
         let at = match nodes {
             BvhNodes::Resource => {
                 let src = self
@@ -175,17 +179,21 @@ impl<'a> Lower<'a> {
                 // One look for the node's copy, before the branches: a
                 // node is 64 bytes on 64, so its first half lies in one
                 // 64 KiB page whatever its kind.
-                let (handle, byte) = self.memory(low, high, guard);
-                NodeAt::Memory {
-                    handle,
-                    byte,
-                    low,
-                    high,
+                if super::structure_reads_here() {
+                    once = Some((low, high));
+                    NodeAt::Read { words: [pointer; 28] }
+                } else {
+                    let (handle, byte) = self.memory(low, high, guard);
+                    NodeAt::Memory { handle, byte, low, high }
                 }
             }
         };
         let zero = self.s.m.i32(0);
         let gate = self.begin_guarded(guard);
+        let at = match once {
+            Some(place) => NodeAt::Read { words: self.bvh_read(pointer, place) },
+            None => at,
+        };
         let head = self.cur;
         let (k4, k6, k7) = (self.s.m.i32(4), self.s.m.i32(6), self.s.m.i32(7));
         let kind = self.s.m.bin(head, Bin::And, pointer, k7);
@@ -239,6 +247,10 @@ impl<'a> Lower<'a> {
     /// four at a time. Bytes from 64 on end in another block
     /// ([`Lower::memory`]): `self.cur` is where they are.
     fn bvh_node_words(&mut self, at: NodeAt, base: Option<V>, offset: u32, count: u32) -> Vec<V> {
+        if let NodeAt::Read { words } = at {
+            let from = offset as usize / 4;
+            return words[from..from + count as usize].to_vec();
+        }
         let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         // The second half of a 128-byte node may lie in the next 64 KiB
         // page, which may be in another copy: its own look, made once.
@@ -250,6 +262,7 @@ impl<'a> Lower<'a> {
             let (handle, mut byte) = match at {
                 NodeAt::Buffer { handle, byte } => (handle, byte),
                 NodeAt::Memory { handle, byte, .. } if node_byte < 64 => (handle, byte),
+                NodeAt::Read { .. } => unreachable!(),
                 NodeAt::Memory { low, high, .. } => *second.get_or_insert_with(|| {
                     let (low, high) = self.address_plus(low, high, 64);
                     // Every lane in this block runs the instruction.
@@ -279,6 +292,53 @@ impl<'a> Lower<'a> {
             }
         }
         out
+    }
+
+    /// The dwords of the node at the title address `low`, `high`, read through the one view of the part of title memory it
+    /// lies in ([`Lower::structure_places`]): two ways, each with a view the whole wave shares, and no look in the directory.
+    /// Its two halves lie in one part. A node in neither is read by the directory, as without this.
+    fn bvh_read(&mut self, pointer: V, (low, high): (V, V)) -> [V; 28] {
+        let i32t = self.s.t.i32;
+        let places = self.structure_places(low, high);
+        let before = self.cur;
+        let (kinds, k5, nothing) = (self.s.m.i32(7), self.s.m.i32(5), self.s.m.i32(0));
+        let kind = self.s.m.bin(before, Bin::And, pointer, kinds);
+        let wide = self.s.m.cmp(before, pred::EQ, kind, k5);
+        let join = self.s.m.new_block();
+        let mut ways = Vec::with_capacity(3);
+        for (handle, byte, there) in places {
+            let [mine, more, read, other] = std::array::from_fn(|_| self.s.m.new_block());
+            self.s.m.terminate(self.cur, Term::CondBr(there, mine, other));
+            self.cur = mine;
+            let at = NodeAt::Buffer { handle, byte };
+            let mut words = self.bvh_node_words(at, None, 0, 16);
+            self.s.m.terminate(mine, Term::CondBr(wide, more, read));
+            self.cur = more;
+            let second = self.bvh_node_words(at, None, 64, 12);
+            self.s.m.terminate(more, Term::Br(read));
+            for w in second {
+                let phi = self.s.m.phi(read, i32t);
+                self.s.m.set_phi(phi, vec![(w, more), (nothing, mine)]);
+                words.push(phi);
+            }
+            self.s.m.terminate(read, Term::Br(join));
+            ways.push((words, read));
+            self.cur = other;
+        }
+        let (handle, byte) = self.memory(low, high, None);
+        let at = NodeAt::Memory { handle, byte, low, high };
+        let mut words = self.bvh_node_words(at, None, 0, 16);
+        let gate = self.begin_guarded(Some(wide));
+        let second: Vec<(V, V)> = self.bvh_second_words(at).into_iter().map(|w| (w, nothing)).collect();
+        words.extend(self.end_guarded(gate, &second));
+        self.s.m.terminate(self.cur, Term::Br(join));
+        ways.push((words, self.cur));
+        self.cur = join;
+        std::array::from_fn(|n| {
+            let phi = self.s.m.phi(join, i32t);
+            self.s.m.set_phi(phi, ways.iter().map(|(words, from)| (words[n], *from)).collect());
+            phi
+        })
     }
 
     /// The 12 box dwords in the second 64 bytes of a 128-byte node (its bytes 64 to 111).
@@ -506,8 +566,23 @@ impl<'a> Lower<'a> {
             let nibble = self.s.m.bin(c, Bin::Shl, n, k2);
             let vertex = self.s.m.bin(c, Bin::LShr, map, nibble);
             let vertex = self.s.m.bin(c, Bin::And, vertex, k15);
-            let byte = self.s.m.bin(c, Bin::Mul, vertex, k12);
-            let words = self.bvh_node_words(at, Some(byte), 0, 3);
+            let words = if let NodeAt::Read { words } = at {
+                // One of the node's five vertices.
+                (0..3)
+                    .map(|a| {
+                        let mut w = words[a];
+                        for v in 1..5 {
+                            let kv = k(self, v as u32);
+                            let is = self.s.m.cmp(c, pred::EQ, vertex, kv);
+                            w = self.s.m.select(c, is, words[3 * v + a], w);
+                        }
+                        w
+                    })
+                    .collect()
+            } else {
+                let byte = self.s.m.bin(c, Bin::Mul, vertex, k12);
+                self.bvh_node_words(at, Some(byte), 0, 3)
+            };
             // Relative to the ray's origin.
             let r: Vec<V> = (0..3)
                 .map(|a| {

@@ -56,6 +56,16 @@ const WITHIN: usize = 16384;
 /// all are kept. A report so names up to as many works for the place the card stood at, for a
 /// quarter of the cost.
 const STEP: u32 = 4;
+
+/// [`STEP`], or 1 with `LARP_CARD_MARKS_ALL=1`: every mark is written, so that a report names one work.
+fn step() -> u32 {
+    static ALL: OnceLock<bool> = OnceLock::new();
+    step_of(*ALL.get_or_init(|| std::env::var("LARP_CARD_MARKS_ALL").is_ok_and(|v| v.trim() == "1")))
+}
+
+fn step_of(all: bool) -> u32 {
+    if all { 1 } else { STEP }
+}
 /// Works with a mark on the card of their own, whatever [`STEP`] says, by the end of their name: where a card
 /// stopped and four works were all that could be said.
 const APART: [u128; 15] = [
@@ -103,11 +113,15 @@ const fn tail(name: &str) -> u128 {
 
 /// Whether mark `number` of a list whose marks have these `names` is written on the card.
 fn written(number: u32, names: &[Cow<'static, str>], skin: bool) -> bool {
+    written_by(step(), number, names, skin)
+}
+
+fn written_by(step: u32, number: u32, names: &[Cow<'static, str>], skin: bool) -> bool {
     // (A name ends with the program's hash, unless a file of names gives it another.)
     let apart = |n: u32| {
         names.get(n as usize - 1).map(|name| tail(name)).is_some_and(|t| APART.contains(&t) || skin && APART_SKIN.contains(&t))
     };
-    number % STEP == 1 || apart(number) || number > 1 && apart(number - 1)
+    (number - 1) % step == 0 || apart(number) || number > 1 && apart(number - 1)
 }
 
 /// The words' memory, for the run.
@@ -842,6 +856,14 @@ mod tests {
         let on = |skin| (1..=names.len() as u32).filter(|&n| written(n, &names, skin)).collect::<Vec<_>>();
         assert_eq!(on(false), [1, 5, 9], "one in four, as before");
         assert_eq!(on(true), [1, 4, 5, 6, 7, 8, 9, 10, 11]);
+    }
+
+    #[test]
+    fn every_mark_is_written_when_asked() {
+        let names: Vec<Cow<'static, str>> = (0..9).map(|k| Cow::Owned(format!("compute {k:016x}"))).collect();
+        let of = |all| (1..=9).filter(|&n| written_by(step_of(all), n, &names, false)).collect::<Vec<_>>();
+        assert_eq!(of(true), (1..=9).collect::<Vec<_>>());
+        assert_eq!(of(false), [1, 5, 9]);
     }
 
     #[test]

@@ -194,6 +194,11 @@ pub const SLOT_MEMORY: u8 = 254;
 pub const SLOT_FAULTS: u8 = 253;
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
+/// The directory's entries that say where the two parts of title memory with structures lie (first page, pages), at
+/// addresses the title has nothing at; the last entry stays empty.
+pub const MEMORY_PARTS: u32 = MEMORY_PAGES - 3;
+/// Behind the copies' views, from [`USER_MEMORY_BASE`]'s slot on: a raw view of each of those parts, whole.
+pub const MEMORY_PART_VIEWS: u32 = 1024;
 /// Dwords of the [`SLOT_FAULTS`] buffer.
 pub const MEMORY_FAULTS: u32 = 4096;
 /// `RootType::Other` code of a user-data dword the host computes: the view

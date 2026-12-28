@@ -116,6 +116,11 @@ impl Table {
     }
 }
 
+/// The parts of title memory structures lie in, in the order they came; each stays.
+pub(crate) fn parts() -> Vec<Arc<Shadow>> {
+    table().spaces.iter().map(|s| s.copy.clone()).collect()
+}
+
 /// The copy of the structures' memory that holds `address`; none where no structure lies.
 pub(crate) fn copy_at(address: u64) -> Option<Arc<Shadow>> {
     if !within_reach(address, address.saturating_add(1)) {

@@ -472,6 +472,11 @@ fn filled(device: &ID3D12Device, words: &[u32]) -> ID3D12Resource {
     b
 }
 
+thread_local! {
+    /// The nodes lie in one part of title memory that has a view of its own (`super::MEMORY_PARTS`).
+    static PARTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The heap slot of the null copy; the copies of title memory follow.
 const COPIES: u32 = 4;
 
@@ -481,7 +486,15 @@ fn dispatch(host: &Host, shader: &HostShader, scene: &Scene, batch: &[Case], nod
     // The nodes by title address, each page in the copy of its turn.
     let mut directory = vec![0u32; 2 * super::MEMORY_PAGES as usize];
     let mut copies = [vec![0x7fc0_beefu32; 64], vec![0x7fc0_beefu32; 64]];
-    if let Nodes::Memory(at) = nodes {
+    if let (Nodes::Memory(at), true) = (nodes, PARTS.get()) {
+        // Whole in the second part, from a page before it on; the directory's pages are empty, so nothing else finds a node.
+        let first = at / PAGE - 1;
+        copies[1] = vec![0x7fc0_dead; ((at - first * PAGE) / 4) as usize];
+        copies[1].extend(&scene.words);
+        copies[1].resize(copies[1].len().next_multiple_of(PAGE as usize / 4), 0x7fc0_dead);
+        let entry = 2 * (super::MEMORY_PARTS as usize + 1);
+        (directory[entry], directory[entry + 1]) = (first as u32, (4 * copies[1].len() as u64 / PAGE) as u32);
+    } else if let Nodes::Memory(at) = nodes {
         let end = at + 4 * scene.words.len() as u64;
         for page in at / PAGE..=(end - 1) / PAGE {
             let copy = &mut copies[(page & 1) as usize];
@@ -527,7 +540,7 @@ fn go(
         let heap: ID3D12DescriptorHeap = device
             .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: 16,
+                NumDescriptors: 2048,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })
@@ -567,6 +580,8 @@ fn go(
             list.CopyBufferRegion(&on_card, 0, from, 0, size);
             list.ResourceBarrier(&[transition(&on_card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
             device.CreateUnorderedAccessView(&on_card, None, Some(&raw(size / 4)), slot(COPIES + 1 + n as u32));
+            // (and as a part of memory of its own, which holds only where the directory says so)
+            device.CreateUnorderedAccessView(&on_card, None, Some(&raw(size / 4)), slot(COPIES + super::MEMORY_PART_VIEWS + n as u32));
             written.push(on_card);
         }
         list.SetDescriptorHeaps(&[Some(heap.clone())]);
@@ -635,7 +650,24 @@ fn go(
 /// Runs every batch on the default card and on WARP and compares with the reference.
 /// `pointers` is what node pointers count from, in bytes before the first node.
 fn run(wide: bool, descriptor: Descriptor, nodes: Nodes, pointers: u64, sort: bool) {
-    let (shader, place) = build(wide, descriptor);
+    let (usual, place) = build(wide, descriptor);
+    run_shader(&usual, place, nodes, pointers, sort);
+    if let BvhNodes::Memory { .. } = place {
+        // `LARP_NODE_READS=1`: the node read in one go.
+        lower::TEST_NODE_READS.set(true);
+        let (once, place) = build(wide, descriptor);
+        lower::TEST_NODE_READS.set(false);
+        assert_ne!(once.dxil, usual.dxil);
+        // By the directory, then by a view of the whole part of memory.
+        for parts in [false, true] {
+            PARTS.set(parts);
+            run_shader(&once, place, nodes, pointers, sort);
+        }
+        PARTS.set(false);
+    }
+}
+
+fn run_shader(shader: &HostShader, place: BvhNodes, nodes: Nodes, pointers: u64, sort: bool) {
     assert_eq!(matches!(place, BvhNodes::Resource), matches!(nodes, Nodes::Buffer));
     let (scene, batches) = scene();
     // The reference must see a bit of everything, or the comparison proves little.
@@ -661,7 +693,7 @@ fn run(wide: bool, descriptor: Descriptor, nodes: Nodes, pointers: u64, sort: bo
             }
         };
         for (b, batch) in batches.iter().enumerate() {
-            let out = dispatch(&host, &shader, &scene, batch, nodes, pointers);
+            let out = dispatch(&host, shader, &scene, batch, nodes, pointers);
             for (t, got) in out.iter().enumerate() {
                 // A thread past the batch has a record of zeros: it is masked out.
                 let case = batch.get(t).copied().flatten();

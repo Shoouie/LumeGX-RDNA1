@@ -58,6 +58,8 @@ pub const REVISIONS: &[(&str, u32)] = &[
     // Pixel programs' non-uniform heap indices read as one value for the wave
     // (`shader::ps_nonuniform_first_lane`, AMD RDNA 1 by default).
     ("nonuniform_first_lane", 1),
+    // Compute programs' loops over table offsets kept (`keep_resolve_offsets`, AMD RDNA 1 by default).
+    ("resolve_offsets", 2),
     // Walks of title memory as walks of an empty structure (`lower::empty_walks`, hosts without
     // ray queries by default).
     ("empty_walks", 1),
@@ -94,6 +96,7 @@ fn takes(name: &str) -> bool {
         "mesh_edge_flags" => super::mesh_edge_flags(),
         "mesh_index_list" => lower::mesh_index_list(),
         "nonuniform_first_lane" => super::shader::ps_nonuniform_first_lane(),
+        "resolve_offsets" => super::keep_resolve_offsets(),
         "empty_walks" => lower::empty_walks(),
         "lowered_walks" => lower::lowered_walks(),
         "trim_guards" => super::unseen_old::trim_guards(),

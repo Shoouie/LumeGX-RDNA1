@@ -1,5 +1,5 @@
 //! With every probe's own rays (`crate::swrtevery`) the title's lowest level of indirect light keeps its light over frames as the others do;
-//! `LARP_LIGHT_LOW_HISTORY=0`: not. Without those rays nothing is changed.
+//! `LARP_LIGHT_LOW_HISTORY=0` disables this. With the title's own builder and walks, opt in with `LARP_LIGHT_LOW_HISTORY=1`.
 //!
 //! Each of the title's four levels has 256 bytes of settings. The byte at 16 says whether it makes the picture (two, one a frame, two bytes a
 //! pixel) by which its last step judges whether what it has from before still holds. The lowest level alone has 0 there: its light is each
@@ -22,7 +22,13 @@ fn asked(rays: u32, value: Option<&str>) -> bool {
 }
 fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| asked(crate::swrtevery::wanted(), std::env::var("LARP_LIGHT_LOW_HISTORY").ok().as_deref()))
+    *ON.get_or_init(|| {
+        let setting = std::env::var("LARP_LIGHT_LOW_HISTORY").ok();
+        if larp_shader::emit::lowered_walks() {
+            return setting.as_deref().map(str::trim) == Some("1");
+        }
+        asked(crate::swrtevery::wanted(), setting.as_deref())
+    })
 }
 
 /// Sets the lowest level's byte in the four levels' settings, if they are as they should be: 0 for it and 1 for the others.
@@ -49,7 +55,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     match keep(unsafe { std::slice::from_raw_parts_mut((base + LEVELS) as *mut u8, LEVEL * 4) }) {
         Ok(()) => {
             BASE.store(base, Relaxed);
-            tracing::info!("indirect light at Low: it keeps its light over frames as the other levels do (LARP_LIGHT_LOW_HISTORY=0: not)");
+            tracing::info!("indirect light at Low: enabled the title's history allocation flag (LARP_LIGHT_LOW_HISTORY=0 disables it)");
         }
         Err(has) => tracing::warn!(?has, "indirect light at Low: the title's settings are not as expected; left as they are"),
     }

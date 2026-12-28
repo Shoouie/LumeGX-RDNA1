@@ -213,10 +213,26 @@ pub fn own_builder(prebuild: usize, build: usize, rehydrate: usize, copy: usize)
 /// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE`.
 const UPDATE: u32 = 0x20;
 
+/// The word of a build's description that has the address of its scratch memory.
+const SCRATCH: usize = 5;
+
+/// `LARP_TREE_ORDER` (on; 0: not): a new structure's scratch memory is reached by address and through root views as one.
+///
+/// The builder keeps the box of its parts' centres there. The programs that take the parts in widen it by
+/// address; the one that gives each part its place on a curve through that box reads it through a root view. The
+/// directory of title memory by address does not show memory that only the card has, so what was gathered was lost, the
+/// box was empty, every part had the same place, and the tree was cut by the parts' numbers: of a scene of
+/// 4,909 things a ray opened some 150 boxes above the meshes, where a tree by place has it open 15 to 20.
+fn centres_met() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_TREE_ORDER").is_ok_and(|v| v.trim() == "0"))
+}
+
 /// The descriptions of a call as the builder is given them, `W` eight-byte words each: the title's,
 /// with the addresses of the triangles its programs read by address stood in for
 /// (`crate::memory::stand_in`). Those are the programs of an update and of an unpacking; a new
-/// structure's get their buffers as root views. The builder copies the descriptions within the call.
+/// structure's get their buffers as root views. And a new structure's scratch memory ([`scratch`]).
+/// The builder copies the descriptions within the call.
 struct Given<const W: usize> {
     descs: Vec<[u64; W]>,
     /// What `descs` point to.
@@ -225,7 +241,8 @@ struct Given<const W: usize> {
 
 impl<const W: usize> Given<W> {
     /// `None`: nothing to stand in for, the title's own are passed on. `takes`: by a build's flags.
-    fn new(list: usize, count: u32, descs: *const u8, takes: impl Fn(u32) -> bool) -> Option<Given<W>> {
+    /// `scratch`: how many bytes of its scratch memory entry `i` of the call uses, where the programs reach it by address.
+    fn new(list: usize, count: u32, descs: *const u8, takes: impl Fn(u32) -> bool, scratch: &[u64]) -> Option<Given<W>> {
         let mut out: Vec<[u64; W]> = Vec::with_capacity(count.min(4096) as usize);
         for i in 0..u64::from(count) {
             let mut d = [0u64; W];
@@ -235,6 +252,20 @@ impl<const W: usize> Given<W> {
             out.push(d);
         }
         let mut geometries = Vec::new();
+        let mut changed = false;
+        for (d, &len) in out.iter_mut().zip(scratch).filter(|(_, len)| **len != 0) {
+            let at = d[SCRATCH];
+            match crate::list::with_recording(list as crate::object::This, |l, _| crate::memory::stand_in_with_views(l, at, len)) {
+                Some(Ok(stand)) => (d[SCRATCH], changed) = (stand, true),
+                other => {
+                    let why = other.map_or("no list", |r| r.err().unwrap_or_default());
+                    static SAID: AtomicUsize = AtomicUsize::new(0);
+                    if SAID.fetch_add(1, Ordering::Relaxed) < 40 {
+                        tracing::warn!(why, len, at = format_args!("{at:#x}"), "the title's ray structures: a new one is built in the order of its parts' numbers, not by their places");
+                    }
+                }
+            }
+        }
         for d in &mut out {
             // Destination; type and flags; count and layout; the geometries.
             let (bottom, flags, n, plain) = (d[1] as u32 == 1, (d[1] >> 32) as u32, d[2] as u32, d[2] >> 32 == 0);
@@ -255,7 +286,7 @@ impl<const W: usize> Given<W> {
                 geometries.push(all);
             }
         }
-        (!geometries.is_empty()).then_some(Given { descs: out, _geometries: geometries })
+        (changed || !geometries.is_empty()).then_some(Given { descs: out, _geometries: geometries })
     }
 }
 
@@ -309,9 +340,13 @@ pub extern "system" fn own_build(this: usize, list: usize, count: u32, descs: *c
     /// Bytes of one entry of the call's array.
     const ENTRY: u64 = 80;
     crate::trees::builds(count);
-    for entry in (0..u64::from(count.min(4096))).map(|i| descs as u64 + i * ENTRY) {
+    let mut scratch = vec![0; count.min(4096) as usize];
+    for (entry, scratch) in (0..).map(|i| descs as u64 + i * ENTRY).zip(&mut scratch) {
         let slots = crate::rt::post_asks(entry);
-        if slots.is_empty() {
+        // Type and flags; the scratch memory.
+        let new = read::<u32>(entry + 12).is_some_and(|flags| flags & UPDATE == 0);
+        let centres = new && centres_met() && read::<u64>(entry + 8 * SCRATCH as u64).is_some_and(|at| at != 0);
+        if slots.is_empty() && !centres {
             continue;
         }
         let mut info = [0u64; 3];
@@ -323,10 +358,13 @@ pub extern "system" fn own_build(this: usize, list: usize, count: u32, descs: *c
             sizes(this, (entry + 8) as *const u8, std::ptr::null(), info.as_mut_ptr().cast());
         }
         slots.into_iter().for_each(|slot| crate::trees::size_asked(list, slot, info[0]));
+        if centres {
+            *scratch = info[1];
+        }
     }
     // SAFETY: the DLL's function as the title's import was bound, called as the title calls it.
     let own: extern "system" fn(usize, usize, u32, *const u8) = unsafe { std::mem::transmute(OWN[0].load(Ordering::Acquire)) };
-    let given = Given::<10>::new(list, count, descs, |flags| flags & UPDATE != 0);
+    let given = Given::<10>::new(list, count, descs, |flags| flags & UPDATE != 0, &scratch);
     own(this, list, count, given.as_ref().map_or(descs, |g| g.descs.as_ptr().cast()));
 }
 
@@ -337,7 +375,7 @@ pub extern "system" fn own_rehydrate(this: usize, list: usize, count: u32, descs
         // SAFETY: as in `own_build`; the arrays hold `count` of what the title gave.
         let own: extern "system" fn(usize, usize, u32, *const u8, *const u64) -> i32 =
             unsafe { std::mem::transmute(OWN[1].load(Ordering::Acquire)) };
-        let given = Given::<6>::new(list, count, descs, |_| true);
+        let given = Given::<6>::new(list, count, descs, |_| true, &[]);
         own(this, list, count, given.as_ref().map_or(descs, |g| g.descs.as_ptr().cast()), cpu)
     })
 }

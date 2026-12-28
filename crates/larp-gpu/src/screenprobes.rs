@@ -124,6 +124,7 @@ pub(crate) mod mirrorroom;
 #[cfg(test)]
 mod largegrid;
 mod places;
+pub(crate) mod raycap;
 mod rays;
 #[cfg(test)]
 pub(crate) use rays::tests::walked_by_the_card;

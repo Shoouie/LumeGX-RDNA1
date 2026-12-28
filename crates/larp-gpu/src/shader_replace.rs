@@ -221,6 +221,10 @@ fn folder() -> Result<PathBuf, String> {
 
 /// The fog laid over the picture (`shaders/replace/577248728544d74b.compute.hlsl`).
 const FOG_APPLY: &str = "577248728544d74b";
+
+/// The one program of the fog and cloud march with a replacement (`CS_Gather_Classified_4`), which walks in the title's steps:
+/// left out where the translations of the march walk in longer ones (`LARP_FOG_STEPS`).
+const FOG_MARCH: &str = "7c1419b5888b6d38";
 /// Lights of our own that are used only where their switch is `1`: the switch, the programs, what they light.
 const ON_REQUEST: [(&str, &[&str], &str); 4] = [
     ("LARP_NIGHT_GROUND", &["7e39ed4b99383eeb"], "ground with glints while no sun shines"),
@@ -276,6 +280,10 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     if !crate::perf_flags::speed_on("LARP_FOG_APPLY") {
         tracing::info!("shader replacements: the fog is laid over the picture by the title's own program (LARP_FOG_APPLY=0)");
         paths.retain(|p| !left_out(p, FOG_APPLY));
+    }
+    if larp_shader::emit::fog_steps() != 0 {
+        tracing::info!(thousandths = larp_shader::emit::fog_steps(), "the fog and cloud march goes in longer steps the farther it is (LARP_FOG_STEPS)");
+        paths.retain(|p| !left_out(p, FOG_MARCH));
     }
     for (switch, programs, what) in ON_REQUEST {
         if std::env::var(switch).is_ok_and(|v| v.trim() == "1") {

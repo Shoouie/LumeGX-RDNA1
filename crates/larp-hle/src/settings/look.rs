@@ -1322,7 +1322,7 @@ fn view(s: &State) -> View {
                 .iter()
                 .enumerate()
                 .map(|(n, &p)| {
-                    let text = with_size(s, opt, p, pick_text(opt, p));
+                    let text = with_size(s, opt, p, pick_text(opt, p)).replace(" × ", "×");
                     // Which one is the default, where it has no line of its own.
                     let own_line = p.is_none() && default_choice(opt).is_none();
                     let text = if own_line || !is_default(opt, p) { text } else { format!("{text} · {}", t("menu.value.default")) };
@@ -1330,13 +1330,13 @@ fn view(s: &State) -> View {
                 })
                 .collect();
             // A slider shows its own; a list of them all would fill the page.
-            let options = if is_slider(opt) { Vec::new() } else { options };
+            let options = if is_slider(opt) || opt.env.is_some() { Vec::new() } else { options };
             let mut notes = Vec::new();
             if is_slider(opt) && !larp_gpu::dlssfg::makes_any_rate() {
                 let kind = opt_of(s, "frame_generator").map_or("", |o| menu::setting_label(o.def));
                 notes.push(larp_core::i18n::format("look.slider.needs_mvfg", &[&kind]));
             }
-            if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
+            if opt.env.is_none() && matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
                 let (w, h) = output_size(s);
                 notes.push(larp_core::i18n::format("look.res.output", &[&format!("{w} × {h}")]));
             }
@@ -1434,9 +1434,9 @@ fn value_of(opt: &super::Opt) -> Option<f64> {
     }
 }
 
-/// The output size chosen (at the next start), else the console's default.
+/// The output for this run. A pending resolution change leaves the back buffers as they are.
 fn output_size(s: &State) -> (u32, u32) {
-    match opt_of(s, "resolution").and_then(value_of) {
+    match opt_of(s, "resolution").and_then(|o| o.written().or(o.title)) {
         Some(v) => larp_game::settings::size_of(v),
         None if crate::console::current() == crate::console::Console::SeriesS => (1920, 1080),
         None => (3840, 2160),
@@ -1889,8 +1889,24 @@ impl Canvas {
         let mut lines = Vec::new();
         let mut line = String::new();
         let cjk = text.chars().any(|c| larp_core::i18n::char_width(c) > 1);
-        let pieces: Vec<String> =
-            if cjk { text.chars().map(String::from).collect() } else { text.split_whitespace().map(|w| format!("{w} ")).collect() };
+        let pieces: Vec<String> = if cjk {
+            // Keep names such as XeSS and percentages intact, and closing punctuation
+            // with the preceding character rather than alone on the next line.
+            let mut pieces = Vec::<String>::new();
+            let mut latin = false;
+            for ch in text.chars() {
+                let word = ch.is_ascii_alphanumeric() || ".%+-−".contains(ch);
+                if (word && latin || "，。、；：！？）」】 ".contains(ch)) && let Some(last) = pieces.last_mut() {
+                    last.push(ch);
+                } else {
+                    pieces.push(ch.to_string());
+                }
+                latin = word;
+            }
+            pieces
+        } else {
+            text.split_whitespace().map(|w| format!("{w} ")).collect()
+        };
         for p in pieces {
             let next = format!("{line}{p}");
             if !line.is_empty() && self.width(next.trim_end(), font) > room {
@@ -2475,10 +2491,18 @@ fn paint_with(
     if values > 0 {
         let strong = (BODY_FACE, body.1, 600);
         hy += 18.0;
-        c.text(geo.x(hx0), geo.y(hy), &v.words.options, strong, TEXT);
-        let room = geo.s(hx1 - hx0 - 26.0) - v.impact.draw_heads(&mut c, geo, hx1, geo.y(hy));
-        // One size for all the names: the one the longest of them asks for.
-        let size = v.options.iter().map(|(o, _)| c.fit_font(o, strong, room).1).min().unwrap_or(body.1);
+        let columns = v.impact.columns(&mut c, geo, body.1);
+        let room = geo.s(hx1 - hx0 - 26.0) - columns.draw_heads(&mut c, geo, hx1, geo.y(hy));
+        let heading = c.fit_font(&v.words.options, strong, room);
+        c.text(geo.x(hx0), geo.y(hy), &v.words.options, heading, TEXT);
+        // A long label can use the empty space on its own line. Never shrink every
+        // option just to fit one default tag alongside the widest pair of figures.
+        let labels = geo.s(hx1 - hx0 - 26.0);
+        let size = v.options.iter().enumerate().map(|(n, (o, current))| {
+            let font = (BODY_FACE, body.1, if *current { 600 } else { 400 });
+            let available = labels - v.impact.figure_width(&mut c, geo, n, columns);
+            c.fit_font(o, font, available).1
+        }).min().unwrap_or(body.1);
         hy += step;
         let gap = step.min(38.0);
         let half = gap / 2.0;
@@ -2490,7 +2514,7 @@ fn paint_with(
             v.impact.draw_value(&mut c, geo, n, geo.x(hx0 + 13.0), geo.y(hy));
             let (f, ink) = if *current { ((BODY_FACE, size, 600), TEXT) } else { ((BODY_FACE, size, 400), if v.choosing == Some(n) { TEXT } else { SUB }) };
             let from = hy - half;
-            v.impact.draw_figure(&mut c, geo, n, hx1, geo.y(hy));
+            v.impact.draw_figure(&mut c, geo, n, hx1, geo.y(hy), columns);
             c.text(geo.x(hx0 + 26.0), geo.y(hy), o, f, ink);
             hy += gap;
             if v.pressable {

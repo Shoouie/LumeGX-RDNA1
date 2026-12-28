@@ -16,8 +16,7 @@
 //! Changes put back came out at -0.3 %. It does not see the processor's time, and options that only cost near
 //! water or a mirror are left as not measured.
 //!
-//! The meter gives rounded estimates with their comparisons. Omit differences whose range
-//! crosses zero, and keep whole-frame timings distinct from GPU time. Missing options are unmeasured.
+//! The per-value estimates below use separate, direct comparisons from 1.0.16. Missing options are unmeasured.
 
 use std::cmp::Ordering;
 
@@ -66,12 +65,10 @@ pub struct Impact {
     /// What it mainly loads: `GPU`, `CPU`, `VRAM`.
     pub loads: &'static [&'static str],
     pub order: Order,
-    /// Localized comparison and its figures, independent of the overall weight and the PC's own readings.
-    pub estimate: Option<(&'static str, &'static [&'static str])>,
 }
 
 const fn i(key: &'static str, weight: Weight, loads: &'static [&'static str], order: Order) -> Impact {
-    Impact { key, weight, loads, order, estimate: Option::None }
+    Impact { key, weight, loads, order }
 }
 
 /// A graphics option there is no evidence for.
@@ -105,16 +102,15 @@ pub const IMPACTS: &[Impact] = &[
     i("upscaler_sharpening", Low, GPU, Above(1.0)),
     // CHANGELOG, "Crowd, traffic and draw distance in F10": on the RX 5700 XT the frame grows some 10 ms
     // per thousand draws "on the CPU and the card alike", so fewer things on screen is "the largest lever left".
-    // Logs of 1.0.16: 6 % of the card's time from 100 % to 50 % (3 to 9, 50 PCs), and as much of the frame's.
-    i("draw_scale", High, CPU_GPU, Rising).estimate("look.impact.step", &["100%", "50%", "−6"]),
-    // Their `about` ("to reduce AI, skinning, and draw CPU load in busy areas"; "simulation and draw CPU load") and
+    i("draw_scale", High, CPU_GPU, Rising),
+    // Their descriptions (AI, simulation, skinning and draw CPU load in busy areas) and
     // the same CHANGELOG entry. Medium: only where people or cars are, and docs/analise-rx5700xt-interiores.md,
     // "Densidade na copia do save", has no like for like measurement.
     i("crowd_density", Medium, CPU, Rising),
     i("traffic_density", Medium, CPU, Rising),
-    // Its `about`: a level down takes some three quarters off the nearest textures' memory; docs/faq.md 6;
+    // apps/larp/src/hooks.rs, stream_band: a level down drops one mip where possible. docs/faq.md 6;
     // docs/environment-variables.md, LARP_TEXTURE_AUTO (past the card's memory, frames take many times longer).
-    // Medium: in the logs of 1.0.16 the textures in use shrink by far less than that ([`LOGGED`]).
+    // A coarser mip reduces the streamed pool, but the heaps can retain the freed space.
     i("texture_detail", Medium, VRAM, Listed(&["2 levels down", "1 level down", "full"])),
     // Its `about` (a limit for the textures' memory). Not offered now.
     i("texture_memory", Unmeasured, VRAM, Unknown),
@@ -132,8 +128,8 @@ pub const IMPACTS: &[Impact] = &[
     // some 380 of 5650 draws and 0.7 ms off, so not high.
     i("lod_scale", Medium, CPU_GPU, Rising),
     // Its `about` and docs/environment-variables.md, LARP_FIELD_OF_VIEW: "A wider view draws more and costs frame
-    // rate". Logs of 1.0.16: 7 % of the card's time from 90 % to 130 % (0.1 to 14, 12 PCs).
-    i("field_of_view", Medium, CPU_GPU, Rising).estimate("look.impact.step", &["90%", "130%", "+7"]),
+    // rate". No reliable size for this effect.
+    i("field_of_view", Unmeasured, CPU_GPU, Rising),
     // docs/environment-variables.md, LARP_DRAW_SCALE: the grass distance and the small object cull size are parts of
     // it, for fewer draws. Each by itself was not measured.
     i("grass_lod", Unmeasured, CPU_GPU, Rising),
@@ -146,21 +142,16 @@ pub const IMPACTS: &[Impact] = &[
     i("motion_blur_limit", Unmeasured, &[], Unknown),
     i("motion_blur_scale", Unmeasured, &[], Unknown),
     // Players' logs: off takes some 8 % of the card's time off against FSR (20 PCs) and 14 % against DLSS (11 PCs).
-    // Logs of 1.0.16, FSR at native against off, the same number of pixels: 18 % (12 to 26, 11 PCs).
-    i("upscaler", Medium, GPU, Least("off")).estimate("look.impact.upscaler", &["18"]),
+    i("upscaler", Medium, GPU, Least("off")),
     // Players' logs: MVFG against HelixSR 1 % (-5.3 to 3.1, 10 PCs), some 40 MB more for MVFG than for FSR
-    // by the layer's own account. Logs of 1.0.16: the same time as FSR (-1.0 to 2.0, 85 PCs), and by the system's count,
-    // which has FSR's own memory too, 43 MB less (39 PCs). Too little either way for a figure.
+    // by the layer's own account, which excludes memory allocated by FSR itself.
     i("frame_generator", Low, GPU_VRAM, Unknown),
     // Players' logs, the ultra end against the low one: 7.7 % (1.1 to 16.1, 25 PCs) and 148 MB (65 to 217).
-    // Of 1.0.16: 9 % (3 to 20, 26 PCs) and 114 MB (43 to 193, 22 PCs).
-    i("global_illumination_quality", Medium, GPU_VRAM, Listed(QUALITY)).estimate("look.impact.gi", &["9", "115"]),
+    i("global_illumination_quality", Medium, GPU_VRAM, Listed(QUALITY)),
     // The same: 369 MB (141 to 693, 10 PCs); the card's time 7.2 % but not settled (-0.5 to 26.3, 18 PCs).
-    // Of 1.0.16: 605 MB (296 to 642, 7 PCs).
-    i("local_shadow_quality", Medium, GPU_VRAM, Listed(QUALITY)).estimate("look.impact.shadows", &["600"]),
+    i("local_shadow_quality", Medium, GPU_VRAM, Listed(QUALITY)),
     // The same: 156 MB (8 to 347, 20 PCs); the card's time 4.1 % but not settled (-0.3 to 13.9, 25 PCs).
-    // Of 1.0.16: 22 % (9 to 38, 21 PCs, the shadows' own draws counted); the memory not settled (-18 to 160, 18 PCs).
-    i("directional_shadow_quality", Medium, GPU_VRAM, Listed(QUALITY)).estimate("look.impact.quality_gpu", &["22"]),
+    i("directional_shadow_quality", Medium, GPU_VRAM, Listed(QUALITY)),
     // Players' logs, low by the rule above; which end is the faster one is within the noise.
     i("taa", Low, GPU, Unknown),
     i("motion_blur", Low, GPU, Unknown),
@@ -172,10 +163,7 @@ pub const IMPACTS: &[Impact] = &[
     i("shadow_soft_shadows", Low, GPU, Unknown),
     i("subsurface_scatter_quality", Low, GPU, Unknown),
     i("alpha_transmission", Low, GPU, Unknown),
-    // Logs of 1.0.16: 77 MB from low to ultra (32 to 296, 9 PCs).
-    i("deepsurface_quality", Low, GPU_VRAM, Listed(QUALITY)).estimate("look.impact.shadows", &["75"]),
-    // The same: 57 MB (30 to 84, 6 PCs). Its time only counts near a mirror and is not settled.
-    i("mirror_quality", Low, VRAM, Listed(QUALITY)).estimate("look.impact.shadows", &["55"]),
+    i("deepsurface_quality", Low, GPU, Unknown),
     i("tessellation", Low, GPU, Unknown),
     // No known reader in the title (also excluded from the modern menu by WITHOUT_READER).
     i("desired_fps", None, &[], Unknown),
@@ -184,78 +172,81 @@ pub const IMPACTS: &[Impact] = &[
     i("sharpen_intensity", None, &[], Unknown),
 ];
 
-/// What one value costs against another, from players' logs of PCs like this one.
-struct Logged {
-    key: &'static str,
-    /// The output these hold for (width, height); none: any.
-    output: Option<(u32, u32)>,
-    /// Only for the RX 5000, or only for other cards; none: any.
-    rx5000: Option<bool>,
-    /// Each value: the card's time and its memory in MB, against the first one.
-    values: &'static [(&'static str, Option<f32>, Option<i32>)],
-}
+/// 3,263 non-crash logs of 1.0.16, 747 PCs with menu changes. Fit all changes of one
+/// setting together with Huber loss, equal initial weight per PC, GPU log ratios or MB.
+/// At least five PCs touching each endpoint and 98% of 3,000 PC resamples connecting them.
+/// Ranges are the central 90% against Native, Off, FSR or Low. Counts are for the fit.
+/// Same cap, at least 4% slower than capped, under 12% idle, complete intervals from 4 s
+/// after the last change. Match actual sizes, upscaler and generation unless changing them.
+/// Exclude full cards, limit absolute log draw change to .22, subtract .32 times that
+/// signed change from log time. VRAM from steady menu readings, system for upscaling
+/// and generation, layer for lighting and shadows. Series S only except MVFG.
+type Values = &'static [(&'static str, Option<f32>, Option<i32>)];
 
-/// 2100 logs of 1.0.16 that ended without a crash, 674 PCs with a change in `F10`, read on 28 December 2026: the card's
-/// busy time per frame in the 20 s before and after the change, at like draw counts; the memory without what streams.
-/// Only where at least 5 PCs made the change, the whole range of 90 % of resamples of the PCs is on one side of
-/// nothing, and it is more than changes that were none came out at (2 % at 40 PCs, 5 % at 10).
-const LOGGED: &[Logged] = &[
-    // 93 PCs. Quality 18 to 22 %, balanced 21 to 25, performance 23 to 28, ultra performance 29 to 36 (11 PCs).
-    // The memory: 120 PCs of all cards, within 20 to 40 MB.
-    Logged {
-        key: "upscaler_mode",
-        output: Some((1920, 1080)),
-        rx5000: Some(true),
-        values: &[("native", Some(1.0), Some(0)), ("quality", Some(0.80), Some(-420)), ("balanced", Some(0.77), Some(-450)), ("performance", Some(0.75), Some(-470)), ("ultra performance", Some(0.68), Some(-520))],
-    },
-    // 13 PCs, RX 6000 and later and NVIDIA. 24 to 29 %, 24 to 31, 33 to 40, 40 to 46.
-    Logged {
-        key: "upscaler_mode",
-        output: Some((1920, 1080)),
-        rx5000: Some(false),
-        values: &[("native", Some(1.0), Some(0)), ("quality", Some(0.73), Some(-420)), ("balanced", Some(0.72), Some(-450)), ("performance", Some(0.63), Some(-470)), ("ultra performance", Some(0.56), Some(-520))],
-    },
-    // 23 PCs, the memory 31. 23 to 31 %, 29 to 39, 37 to 45; too few with ultra performance.
-    Logged {
-        key: "upscaler_mode",
-        output: Some((2560, 1440)),
-        rx5000: Option::None,
-        values: &[("native", Some(1.0), Some(0)), ("quality", Some(0.72), Some(-755)), ("balanced", Some(0.65), Some(-880)), ("performance", Some(0.58), Some(-965))],
-    },
-    // 138 PCs, FSR's and MVFG's together, which cost the same. The memory by the menu's own measurement, 63 PCs.
-    Logged {
-        key: "frame_generation",
-        output: Some((1920, 1080)),
-        rx5000: Option::None,
-        values: &[("off", Some(1.0), Some(0)), ("2x", Some(1.09), Some(180)), ("2.5x", Some(1.13), Option::None), ("3x", Some(1.14), Some(180)), ("4x", Some(1.19), Some(190)), ("auto 30", Some(1.09), Some(160)), ("auto 40", Some(1.09), Option::None), ("auto 60", Some(1.15), Some(190))],
-    },
-    // 21 PCs.
-    Logged {
-        key: "frame_generation",
-        output: Some((2560, 1440)),
-        rx5000: Option::None,
-        values: &[("off", Some(1.0), Some(0)), ("2x", Some(1.15), Option::None), ("3x", Some(1.23), Option::None), ("4x", Some(1.24), Option::None)],
-    },
-    // 32 PCs: 4 to 10 %. (DLSS through HelixSR is within 3 % of FSR; off draws another number of pixels.)
-    Logged { key: "upscaler", output: Option::None, rx5000: Some(true), values: &[("fsr", Some(1.0), Option::None), ("xess", Some(1.07), Option::None)] },
-    // The streamed textures in use: 33 PCs (53 to 108 MB), 15 PCs (91 to 165). The card's time stays within 3 %.
-    Logged { key: "texture_detail", output: Option::None, rx5000: Option::None, values: &[("full", Option::None, Some(0)), ("1 level down", Option::None, Some(-80)), ("2 levels down", Option::None, Some(-130))] },
+// 1080p RX 5000. 96 PCs, GPU savings 17–20, 20–24, 22–27, 28–34%.
+// 46 PCs, VRAM savings 437–515, 480–563, 514–603, 542–686 MB.
+const RX5000: Values = &[
+    ("native", Some(1.0), Some(0)),
+    ("quality", Some(0.812), Some(-470)),
+    ("balanced", Some(0.779), Some(-515)),
+    ("performance", Some(0.756), Some(-550)),
+    ("ultra performance", Some(0.692), Some(-615)),
+];
+// 1080p, 11 GeForce, four newer Radeon, one unidentified. 22–27, 23–30, 28–39, 41–47%.
+const OTHER: Values = &[
+    ("native", Some(1.0), Option::None),
+    ("quality", Some(0.754), Option::None),
+    ("balanced", Some(0.734), Option::None),
+    ("performance", Some(0.650), Option::None),
+    ("ultra performance", Some(0.569), Option::None),
+];
+// Radeon 1440p, 18 PCs, 19–30, 29–39, 34–43%. Only three PCs used Ultra Performance.
+const RADEON_1440: Values = &[
+    ("native", Some(1.0), Option::None),
+    ("quality", Some(0.740), Option::None),
+    ("balanced", Some(0.658), Option::None),
+    ("performance", Some(0.618), Option::None),
 ];
 
-/// What `value` of the option `key` costs against `base` on a PC with this output and card, by players' logs: the
-/// card's time in percent and its memory in MB. None where no PC like it has been measured.
-pub fn logged(key: &str, value: &str, base: &str, output: Option<(u32, u32)>, rx5000: bool) -> (Option<i32>, Option<i32>) {
-    let pixels = |(w, h): (u32, u32)| w as f32 * h as f32;
-    let like = |of: (u32, u32)| output.is_some_and(|o| (0.85..=1.15).contains(&(pixels(o) / pixels(of))));
-    let Some(table) = LOGGED.iter().find(|t| t.key == key && t.rx5000.is_none_or(|r| r == rx5000) && t.output.is_none_or(like)) else {
-        return (Option::None, Option::None);
-    };
-    let of = |text: &str| table.values.iter().find(|v| v.0 == text);
-    let (Some(a), Some(b)) = (of(value), of(base)) else { return (Option::None, Option::None) };
+/// Relative to the set value. The caller excludes unknown cards and NVIDIA at 1440p.
+pub fn logged(key: &str, value: &str, base: &str, output: (u32, u32), rx5000: bool) -> (Option<i32>, Option<i32>) {
+    let missing = (Option::None, Option::None);
     if value == base {
-        return (Option::None, Option::None);
+        return missing;
     }
-    (a.1.zip(b.1).map(|(a, b)| ((a / b - 1.0) * 100.0).round() as i32), a.2.zip(b.2).map(|(a, b)| a - b))
+    let table: Values = match (key, output, rx5000) {
+        ("upscaler_mode", (1920, 1080), true) => RX5000,
+        ("upscaler_mode", (1920, 1080), false) => {
+            // This particular difference crosses zero (−6.0 to +0.8%).
+            if matches!((base, value), ("quality", "balanced") | ("balanced", "quality")) {
+                return missing;
+            }
+            OTHER
+        }
+        ("upscaler_mode", (2560, 1440), _) => RADEON_1440,
+        // FSR 2x. 22 PCs, +9.6 to +16%. 30 PCs with confirmed FSR dispatch, +202 to +227 MB.
+        ("frame_generation", (1920, 1080), true) if base == "off" && value == "2x" => return (Some(13), Some(215)),
+        // MVFG, including fractional changes in the fit. RX 5000 time, 37 PCs,
+        // 3x +10–26%, 4x +13–29%, Auto 60 +6–21%. Memory across cards, 26 PCs,
+        // +86–149, +88–154, +98–164, +78–146 and +103–172 MB respectively.
+        ("mvfg", (1920, 1080), _) if base == "off" => return match value {
+            "2x" => (Option::None, Some(110)),
+            "3x" => (rx5000.then_some(15), Some(120)),
+            "4x" => (rx5000.then_some(19), Some(130)),
+            "auto 30" => (Option::None, Some(115)),
+            "auto 60" => (rx5000.then_some(13), Some(145)),
+            _ => missing,
+        },
+        // 7 PCs, +9.0 to +15.4%.
+        ("upscaler", (1920, 1080), true) => &[("fsr", Some(1.0), Option::None), ("xess", Some(1.129), Option::None)],
+        // 6 PCs, +193 to +213 MB. 20 PCs, +22 to +57 MB.
+        ("local_shadow_quality", (1920, 1080), true) => &[("low", Option::None, Some(0)), ("medium", Option::None, Some(205))],
+        ("global_illumination_quality", (1920, 1080), true) => &[("low", Option::None, Some(0)), ("medium", Option::None, Some(40))],
+        _ => return missing,
+    };
+    let find = |v: &str| table.iter().find(|row| row.0 == v);
+    let (Some(a), Some(b)) = (find(value), find(base)) else { return missing };
+    (a.1.zip(b.1).map(|(x, y)| ((x / y - 1.0) * 100.0).round() as i32), a.2.zip(b.2).map(|(x, y)| x - y))
 }
 
 /// Rows of the `F10` menu that are not in the settings file, by the menu's own names.
@@ -267,7 +258,7 @@ pub const START_IMPACTS: &[Impact] = &[
     i("stream_budget", Medium, VRAM, Rising),
     i("card_budget", Unmeasured, VRAM, Rising),
     // docs/environment-variables.md, LARP_FG_PRESENT_QUEUE: 32 MB more at 1080p, about 50 at 4K.
-    i("fg_present_queue", Low, VRAM, Rising).estimate("look.impact.queue", &["32", "50"]),
+    i("fg_present_queue", Low, VRAM, Rising),
     // CHANGELOG, "An open F10 menu costs almost nothing": 0.1 ms at 4K was measured for F10, not F9.
     i("perf_overlay", Low, GPU, Least("0")),
 ];
@@ -305,11 +296,6 @@ fn number(text: &str) -> Option<f64> {
 }
 
 impl Impact {
-    const fn estimate(mut self, message: &'static str, figures: &'static [&'static str]) -> Self {
-        self.estimate = Some((message, figures));
-        self
-    }
-
     /// How the choice `now` compares with `other`: greater is heavier. None where that is not known.
     pub fn compare(&self, now: &str, other: &str) -> Option<Ordering> {
         if now == other && self.order != Unknown {
@@ -373,30 +359,29 @@ mod tests {
         for (key, plain, traced) in [("lighting", Low, Medium), ("global_illumination_quality", Medium, Unmeasured), ("reflection_quality", Low, Unmeasured), ("upscaler", Medium, Medium)] {
             assert_eq!((of(key, false).unwrap().weight, of(key, true).unwrap().weight), (plain, traced), "{key}");
         }
-        assert!(of("global_illumination_quality", true).unwrap().estimate.is_none());
-        assert!(of("global_illumination_quality", false).unwrap().estimate.is_some());
         assert!(TRACED.iter().all(|x| IMPACTS.iter().any(|y| y.key == x.key)));
     }
 
     #[test]
     fn the_logged_costs_go_by_the_pc() {
-        let (full, wide) = (Some((1920, 1080)), Some((2560, 1440)));
+        let full = (1920, 1080);
         let mode = |value, base, output, rx5000| logged("upscaler_mode", value, base, output, rx5000);
-        assert_eq!(mode("quality", "native", full, true), (Some(-20), Some(-420)));
-        assert_eq!(mode("quality", "native", full, false), (Some(-27), Some(-420)));
-        assert_eq!(mode("quality", "native", wide, true), (Some(-28), Some(-755)));
-        assert_eq!(mode("native", "quality", full, true), (Some(25), Some(420)));
-        // Nothing for what was not measured: 4K, ultra performance at 1440p, the value itself, an own scale.
-        assert_eq!(mode("quality", "native", Some((3840, 2160)), true), (Option::None, Option::None));
-        assert_eq!(mode("ultra performance", "native", wide, true), (Option::None, Option::None));
-        assert_eq!(mode("native", "native", full, true), (Option::None, Option::None));
-        assert_eq!(mode("0.6", "native", full, true), (Option::None, Option::None));
-        assert_eq!(mode("quality", "native", Option::None, true), (Option::None, Option::None));
-        assert_eq!(logged("upscaler", "xess", "fsr", Option::None, false), (Option::None, Option::None));
-        for t in LOGGED {
-            let def = SETTINGS.iter().find(|s| s.key == t.key).unwrap();
-            assert!(t.values.iter().all(|v| def.choices.iter().any(|c| c.text == v.0)), "{}", t.key);
+        let missing = (Option::None, Option::None);
+        assert_eq!(mode("quality", "native", full, true), (Some(-19), Some(-470)));
+        assert_eq!(mode("native", "quality", full, true), (Some(23), Some(470)));
+        assert_eq!(mode("balanced", "quality", (2560, 1440), false), (Some(-11), Option::None));
+        assert_eq!(mode("quality", "native", full, false), (Some(-25), Option::None));
+        for output in [(3840, 2160), (2560, 1080), (2560, 900), (1664, 936), (1280, 720), (0, 0)] {
+            assert_eq!(mode("quality", "native", output, true), missing);
         }
+        for value in ["native", "0.6", "default"] {
+            assert_eq!(mode(value, "native", full, true), missing);
+        }
+        assert_eq!(mode("ultra performance", "performance", full, true), (Some(-8), Some(-65)));
+        assert_eq!(mode("balanced", "quality", full, false), missing);
+        assert_eq!(logged("mvfg", "2x", "off", full, true), (Option::None, Some(110)));
+        assert_eq!(logged("mvfg", "4x", "off", full, true), (Some(19), Some(130)));
+        assert_eq!(logged("frame_generation", "3x", "off", full, true), missing);
     }
 
     #[test]

@@ -1257,6 +1257,15 @@ static LAST_KIND: AtomicU32 = AtomicU32::new(OWN);
 pub(crate) fn last_upscale() -> (u64, u32, [u32; 4]) {
     (DISPATCHES.load(Relaxed), LAST_KIND.load(Relaxed), SIZES.each_ref().map(|s| s.load(Relaxed)))
 }
+
+/// Last dispatched render and output sizes, only while the same upscaler still answers.
+/// Reading the menu must not select an upscaler, start loading a runtime or request a reset.
+pub fn upscaled_picture() -> Option<(u32, [u32; 4])> {
+    let (count, kind, sizes) = last_upscale();
+    let taken = TAKEN.load(Relaxed);
+    (count != 0 && taken != NOT_TAKEN && kind != OWN && kind == upscaler_of(taken) && NOT_USED.get().is_none()).then_some((kind, sizes))
+}
+
 /// The jitter passed since the last report: x and y, least and most.
 static JITTER: Mutex<Option<[f32; 4]>> = Mutex::new(None);
 /// Diagnostics: the pre-exposure passed since the last report, least and

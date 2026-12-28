@@ -40,7 +40,7 @@ struct Meter {
 struct Cost {
     gpu: Option<String>,
     vram: Option<String>,
-    more: Ordering,
+    memory_order: Ordering,
 }
 
 /// What is known of the card's memory for the row picked (`crate::settings::vram`).
@@ -83,61 +83,144 @@ fn memory(s: &State, item: &Item) -> Memory {
         () => None,
     };
     if slider {
-        let totals = if measuring || dropped { Vec::new() } else { known.iter().map(|f| f.map(vram::text)).collect() };
+        let totals = known.iter().map(|f| f.map(memory_text)).collect();
         return Memory { line, totals, ..Memory::default() };
     }
-    let figures = known.iter().map(|f| f.map(|f| Cost { gpu: None, vram: Some(vram::text(f)), more: (f.0 + f.1).cmp(&0) })).collect();
+    let figures = known.into_iter().map(|f| f.map(memory_cost)).collect();
     Memory { line, figures, ..Memory::default() }
 }
 
-/// What stands beside a value: the card's time by players' logs, and its memory as this PC measured it (`own`), else
-/// by the logs too.
-fn beside(own: Option<Cost>, gpu: Option<i32>, mb: Option<i32>) -> Option<Cost> {
-    let own = own.or_else(|| mb.map(|v| Cost { gpu: None, vram: Some(vram::text((v, v))), more: v.cmp(&0) }));
-    let Some(gpu) = gpu else { return own };
-    Some(Cost { gpu: Some(format!("{gpu:+}%").replace('-', "−")), vram: own.and_then(|o| o.vram), more: gpu.cmp(&0) })
+fn memory_text(range: (i32, i32)) -> String {
+    let text = vram::text(range);
+    if larp_core::i18n::language() == "fr" { text.replace(" MB", " Mo") } else { text }
 }
 
-/// `memory` with what players' logs of PCs like this one say: the card's time, and its memory where this PC has not
-/// measured that itself.
+fn memory_cost((lo, hi): (i32, i32)) -> Cost {
+    // Neither a range spanning zero nor a difference rounded to zero has a direction.
+    let memory_order = if lo >= 3 { Ordering::Greater } else if hi <= -3 { Ordering::Less } else { Ordering::Equal };
+    Cost { gpu: None, vram: Some(memory_text((lo, hi))), memory_order }
+}
+
+fn percent(gpu: i32) -> String {
+    let sign = if gpu < 0 { "−" } else { "+" };
+    let n = gpu.unsigned_abs();
+    match larp_core::i18n::language() {
+        "tr" => format!("{sign}%{n}"),
+        "de" | "fr" | "es" => format!("{sign}{n} %"),
+        _ => format!("{sign}{n}%"),
+    }
+}
+
+fn beside(own: Option<Cost>, gpu: Option<i32>, mb: Option<i32>) -> Option<Cost> {
+    let own = own.or_else(|| mb.map(|v| memory_cost((v, v))));
+    let Some(gpu) = gpu else { return own };
+    Some(Cost { gpu: Some(percent(gpu)), ..own.unwrap_or(Cost { gpu: None, vram: None, memory_order: Ordering::Equal }) })
+}
+
+/// Estimate only a configuration that can use the measured option. A resolution awaiting a
+/// restart is irrelevant, as is a generator that was requested but cannot deliver this rate.
 fn costs(s: &State, item: &Item) -> Memory {
-    let mut m = memory(s, item);
+    let m = memory(s, item);
     let &Item::Opt(o) = item else { return m };
     let opt = &s.opts[o];
-    if opt.env.is_some() {
+    let Some(rx5000) = larp_gpu::card_is_rx5000() else { return m };
+    if opt.env.is_some() || (output_size(s) == (2560, 1440) && larp_gpu::card_vendor() != Some(0x1002)) {
         return m;
     }
-    let output = Some(output_size(s));
-    let against = |to: &str, from: &str| impact::logged(opt.def.key, to, from, output, larp_gpu::card_is_rx5000());
-    let now = vram::name(opt, opt.wanted);
+    let key = opt.def.key;
+    if !matches!(key, "upscaler_mode" | "upscaler" | "frame_generation" | "local_shadow_quality" | "global_illumination_quality") {
+        return m;
+    }
+    let mut default_fsr = false;
+    let lighting = matches!(key, "local_shadow_quality" | "global_illumination_quality");
+    if lighting && (s.manager.is_none() || matches!(opt.when(s.live), When::Start(_))) {
+        return m;
+    }
+    if !lighting {
+        use larp_gpu::{dlss, dlssfg};
+        let Some((kind, [rw, rh, w, h])) = dlss::upscaled_picture() else { return m };
+        if !upscaler_on(s) || (w, h) != output_size(s) {
+            return m;
+        }
+        if key == "upscaler_mode" {
+            let scale = value_of(opt).unwrap_or(0.5);
+            if (rw, rh) != (grid_side(w, scale), grid_side(h, scale)) {
+                return m;
+            }
+        }
+        if key == "upscaler" {
+            if !larp_gpu::fsr::ready() || !larp_gpu::xess::loaded() || value_of(opt).is_some_and(|v| v != f64::from(kind)) {
+                return m;
+            }
+            default_fsr = kind == dlss::FSR;
+        }
+        if key == "frame_generation" && !dlssfg::estimates_available() {
+            return m;
+        }
+    }
+    let series_s = crate::console::current() == crate::console::Console::SeriesS;
+    with_logs(s, opt, m, rx5000, series_s, default_fsr)
+}
+
+/// Compare with the value set, including a pending change. Moving the highlight does not
+/// change that baseline. The slider has no list, so it always compares its preview with Off.
+fn with_logs(s: &State, opt: &super::super::Opt, mut m: Memory, rx5000: bool, series_s: bool, default_fsr: bool) -> Memory {
+    let output = output_size(s);
+    let against = |to: &str, from: &str| {
+        let mvfg = is_slider(opt) && larp_gpu::dlssfg::makes_any_rate();
+        let key = if mvfg { "mvfg" } else { opt.def.key };
+        let (gpu, mb) = impact::logged(key, to, from, output, rx5000);
+        (gpu, mb.filter(|_| series_s || mvfg))
+    };
+    let picks = picks(opt);
     if is_slider(opt) {
-        // Its value now, against off; the measured line below has this PC's own memory.
-        let at = s.menu.look.choosing.map_or(Some(opt.wanted), |n| picks(opt).get(n).copied());
-        let to = at.and_then(|p| vram::name(opt, p));
-        let from = picks(opt).first().and_then(|&p| vram::name(opt, p));
-        if let (Some(to), Some(from)) = (to, from) {
-            let (gpu, mb) = against(&to, &from);
-            m.logged = beside(None, gpu, mb).map(|cost| {
-                let parts: Vec<String> = [("GPU", cost.gpu), ("VRAM", cost.vram)].into_iter().filter_map(|(of, v)| Some(format!("{of} {}", v?))).collect();
-                larp_core::i18n::format("look.impact.logged_off", &[&parts.join(", ")])
-            });
+        let at = s.menu.look.choosing.unwrap_or_else(|| picked_of(opt, &picks));
+        if let Some(to) = picks.get(at).and_then(|&p| vram::name(opt, p)) {
+            let (gpu, mb) = against(&to, "off");
+            let local = m.totals.get(at).is_some_and(Option::is_some);
+            let mut parts = Vec::new();
+            if let Some(gpu) = gpu {
+                parts.push(format!("{} {}", t("look.impact.gpu"), percent(gpu)));
+            }
+            if let Some(mb) = mb.filter(|_| !local) {
+                parts.push(format!("VRAM {}", memory_text((mb, mb))));
+            }
+            if !parts.is_empty() {
+                let text = parts.join(", ");
+                m.logged = Some(larp_core::i18n::format("look.impact.logged_off", &[&text]));
+            }
         }
         return m;
     }
+    let now = vram::name(opt, opt.wanted).or_else(|| default_fsr.then(|| "fsr".to_owned()));
     let Some(now) = now else { return m };
-    let own = std::mem::take(&mut m.figures);
     let mut any = false;
-    m.figures = picks(opt)
-        .iter()
-        .enumerate()
-        .map(|(n, &p)| {
-            let own = own.get(n).cloned().flatten();
-            let (gpu, mb) = vram::name(opt, p).map_or((None, None), |to| against(&to, &now));
-            any |= gpu.is_some() || (mb.is_some() && own.is_none());
-            beside(own, gpu, mb)
-        })
-        .collect();
-    m.logged = any.then(|| t("look.impact.logged").to_owned());
+    let mut local = Vec::new();
+    m.figures.resize(picks.len(), None);
+    for (n, (&p, slot)) in picks.iter().zip(&mut m.figures).enumerate() {
+        let Some(to) = vram::name(opt, p) else { continue };
+        let (gpu, mb) = against(&to, &now);
+        any |= gpu.is_some() || (mb.is_some() && slot.is_none());
+        if slot.is_some() {
+            local.push(n);
+        }
+        *slot = beside(slot.take(), gpu, mb);
+    }
+    if any {
+        // A mark distinguishes the local readings even when the same column mixes sources.
+        let mixed = !local.is_empty();
+        if mixed {
+            for n in local {
+                if let Some(text) = m.figures[n].as_mut().and_then(|c| c.vram.as_mut()) {
+                    text.push('*');
+                }
+            }
+            if m.line == Some("look.vram.known") {
+                m.line = None;
+            }
+        }
+        m.logged = Some(t(if mixed { "look.impact.mixed" } else { "look.impact.logged" }).to_owned());
+    }
     m
 }
 
@@ -284,15 +367,7 @@ impl Impacts {
             c.text(at, mid, text, font, rgb);
             arrow(c, geo, at - geo.s(16.0), mid, than);
         }
-        // The estimate compares fixed endpoints. Only the next line follows the player's choices.
         let mut high = 78.0;
-        if let Some((key, figures)) = m.impact.estimate {
-            let args: Vec<&dyn std::fmt::Display> = figures.iter().map(|n| n as &dyn std::fmt::Display).collect();
-            let text = larp_core::i18n::format(key, &args);
-            let font = font_for(c, geo, &text, 21.0, geo.s(x1 - x0));
-            c.text(geo.x(x0), geo.y(y + high), &text, font, SUB);
-            high += (27.0 * geo.text).max(28.0);
-        }
         if let Some(text) = &m.memory.logged {
             let font = (BODY_FACE, geo.px(21.0), 400);
             for l in c.wrap(text, font, geo.s(x1 - x0)) {
@@ -314,28 +389,77 @@ impl Impacts {
 
     /// The widths of the two columns beside the help's list of values, the card's time and its memory (0: none), with
     /// their font.
-    fn columns(&self, c: &mut Canvas, geo: Geo) -> (f32, f32, Font) {
-        let Some(m) = &self.picked else { return (0.0, 0.0, (BODY_FACE, geo.px(21.0), 600)) };
-        let mut font = (BODY_FACE, geo.px(21.0), 600);
+    pub(super) fn columns(&self, c: &mut Canvas, geo: Geo, body: u32) -> Columns {
+        let Some(m) = &self.picked else { return Columns { gpu: 0.0, vram: 0.0, font: (BODY_FACE, geo.px(21.0), 600) } };
+        let mut font = (BODY_FACE, geo.px_head(21.0).min(body), 600);
         loop {
             let mut widest = |of: fn(&Cost) -> Option<&String>, head: &str| {
                 let w = m.memory.figures.iter().flatten().filter_map(of).map(|t| c.width(t, font)).fold(0.0, f32::max);
                 if w > 0.0 { w.max(c.width(head, font)) + geo.s(20.0) } else { 0.0 }
             };
-            let (gpu, vram) = (widest(|f| f.gpu.as_ref(), "GPU"), widest(|f| f.vram.as_ref(), "VRAM"));
+            let (gpu, vram) = (widest(|f| f.gpu.as_ref(), t("look.impact.gpu")), widest(|f| f.vram.as_ref(), "VRAM"));
             // At most half the line: the name of the value has the rest.
             if gpu + vram <= geo.s(330.0) || font.1 <= 8 {
-                return (gpu, vram, font);
+                return Columns { gpu, vram, font };
             }
             font.1 -= 1;
         }
     }
 
+    /// Reserve only the space occupied on this line, including the gap after the label.
+    pub(super) fn figure_width(&self, c: &mut Canvas, geo: Geo, value: usize, columns: Columns) -> f32 {
+        let Some(cost) = self.picked.as_ref().and_then(|m| m.memory.figures.get(value)?.as_ref()) else { return 0.0 };
+        if let Some(text) = &cost.gpu {
+            columns.vram + c.width(text, columns.font) + geo.s(28.0)
+        } else {
+            columns.vram + geo.s(8.0)
+        }
+    }
+
+    /// In those columns, what a value takes more or less than the value the option has.
+    pub(super) fn draw_figure(&self, c: &mut Canvas, geo: Geo, value: usize, x1: f32, mid: f32, columns: Columns) {
+        let Some(cost) = self.picked.as_ref().and_then(|m| m.memory.figures.get(value)?.as_ref()) else { return };
+        let Columns { vram, font, .. } = columns;
+        let right = geo.x(x1) - geo.s(8.0);
+        if let Some(text) = &cost.gpu {
+            let rgb = if text.starts_with('−') { LIGHTER } else { HEAVIER };
+            c.text_right(right - vram, mid, text, font, rgb);
+        }
+        if let Some(text) = &cost.vram {
+            let rgb = match cost.memory_order {
+                Ordering::Less => LIGHTER,
+                Ordering::Greater => HEAVIER,
+                Ordering::Equal => SUB,
+            };
+            c.text_right(right, mid, text, font, rgb);
+        }
+    }
+
+    /// Beside a value in the help's list, whether it is lighter or heavier than the default.
+    pub(super) fn draw_value(&self, c: &mut Canvas, geo: Geo, value: usize, x: f32, mid: f32) {
+        // Figures are against the set value. A default arrow can point the opposite way.
+        if let Some(m) = &self.picked
+            && m.memory.figures.iter().all(Option::is_none)
+            && let Some(than) = m.values.get(value).copied().flatten()
+        {
+            arrow(c, geo, x, mid, than);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Columns {
+    gpu: f32,
+    vram: f32,
+    font: Font,
+}
+
+impl Columns {
     /// The columns' heads at the right of the list's own, which ends at `x1`. How much room the columns take.
     pub(super) fn draw_heads(&self, c: &mut Canvas, geo: Geo, x1: f32, mid: f32) -> f32 {
-        let (gpu, vram, font) = self.columns(c, geo);
+        let Self { gpu, vram, font } = *self;
         let right = geo.x(x1) - geo.s(8.0);
-        for (text, width, x) in [("GPU", gpu, right - vram), ("VRAM", vram, right)] {
+        for (text, width, x) in [(t("look.impact.gpu"), gpu, right - vram), ("VRAM", vram, right)] {
             if width > 0.0 {
                 let w = c.width(text, font);
                 c.text(x - w, mid, text, font, SUB);
@@ -343,55 +467,12 @@ impl Impacts {
         }
         if gpu + vram > 0.0 { gpu + vram + geo.s(8.0) } else { 0.0 }
     }
-
-    /// In those columns, what a value takes more or less than the value the option has.
-    pub(super) fn draw_figure(&self, c: &mut Canvas, geo: Geo, value: usize, x1: f32, mid: f32) {
-        let Some(cost) = self.picked.as_ref().and_then(|m| m.memory.figures.get(value)?.as_ref()) else { return };
-        let (_, vram, font) = self.columns(c, geo);
-        let right = geo.x(x1) - geo.s(8.0);
-        let rgb = match cost.more {
-            Ordering::Less => LIGHTER,
-            Ordering::Greater => HEAVIER,
-            Ordering::Equal => SUB,
-        };
-        for (text, x) in [(&cost.gpu, right - vram), (&cost.vram, right)] {
-            if let Some(text) = text {
-                let w = c.width(text, font);
-                c.text(x - w, mid, text, font, rgb);
-            }
-        }
-    }
-
-    /// Beside a value in the help's list, whether it is lighter or heavier than the default.
-    pub(super) fn draw_value(&self, c: &mut Canvas, geo: Geo, value: usize, x: f32, mid: f32) {
-        if let Some(than) = self.picked.as_ref().and_then(|m| m.values.get(value).copied().flatten()) {
-            arrow(c, geo, x, mid, than);
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::tests::{RATES, layout_faults};
     use super::*;
-
-    #[test]
-    fn estimates_have_translations_and_use_every_figure() {
-        let _one = RATES.lock().unwrap_or_else(|e| e.into_inner());
-        for lang in ["en", "de", "es", "fr", "pl", "pt-BR", "tr", "zh-CN", "zh-TW"] {
-            larp_core::i18n::initialize(Some(lang));
-            for x in impact::IMPACTS.iter().chain(impact::START_IMPACTS) {
-                if let Some((key, figures)) = x.estimate {
-                    let template = t(key);
-                    assert_eq!(template.matches('{').count(), figures.len(), "{lang} {key}");
-                    for i in 0..figures.len() {
-                        assert!(template.contains(&format!("{{{i}}}")), "{lang} {key}");
-                    }
-                }
-            }
-        }
-        larp_core::i18n::initialize(Some("en"));
-    }
 
     /// The state with the option `key` at `choice` (none: its default) and its row picked.
     fn picked(key: &str, choice: Option<&str>, text: &str) -> State {
@@ -467,11 +548,7 @@ mod tests {
                                 continue;
                             }
                             s.menu.look.choosing = choosing;
-                            let mut v = view(&s);
-                            // The test host defaults to tracing rays. Exercise the logged estimates too.
-                            if let Some(plain) = impact::of(key, false) {
-                                v.impact.picked.as_mut().unwrap().impact = *plain;
-                            }
+                            let v = sample_view(&s, key);
                             for (w, h) in [(1024, 768), (1280, 720), (1920, 1080), (3440, 1440)] {
                                 // (The buttons at the foot are not the meter's.)
                                 let foot = |f: &String| v.words.buttons.iter().any(|(word, _)| f.contains(word.as_str()));
@@ -520,28 +597,106 @@ mod tests {
     fn on(mut s: State, size: &str) -> State {
         let o = s.opts.iter().position(|o| o.def.key == "resolution").unwrap();
         s.opts[o].wanted = s.opts[o].def.choices.iter().position(|c| c.text == size);
+        s.opts[o].running = s.opts[o].wanted;
         s
     }
 
-    /// Beside each value what players' logs say of PCs with this output; this PC's own memory comes first.
+    // No D3D12 device in these tests. Exercise the same comparisons as a Series S run on
+    // RX 5000 with FSR available, retaining local readings and the actual menu selection.
+    fn sample_view(s: &State, key: &str) -> View {
+        let mut v = view(s);
+        if let Some(opt) = opt_of(s, key)
+            && opt.env.is_none()
+            && let Some(m) = v.impact.picked.as_mut()
+        {
+            m.memory = with_logs(s, opt, std::mem::take(&mut m.memory), true, true, key == "upscaler");
+            if let Some(plain) = impact::of(key, false) {
+                m.impact = *plain;
+            }
+        }
+        v
+    }
+
     #[test]
-    fn the_values_have_what_players_logs_say() {
+    fn estimates_follow_the_set_value_and_the_running_output() {
         let _one = RATES.lock().unwrap_or_else(|e| e.into_inner());
         larp_core::i18n::initialize(Some("en"));
-        let figures = |s: &State| -> Vec<Option<String>> { view(s).impact.picked.unwrap().memory.figures.into_iter().map(|f| f.map(|f| format!("{} {}", f.gpu.unwrap_or_default(), f.vram.unwrap_or_default()))).collect() };
-        let mut s = on(picked("upscaler_mode", Some("quality"), "small"), "2560x1440");
-        s.live = true;
-        let has = |s: &State, text: &str| figures(s).iter().flatten().any(|f| f == text);
-        assert!(has(&s, "+39% +755 MB"), "{:?}", figures(&s));
-        assert!(has(&s, "−19% −210 MB"), "{:?}", figures(&s));
-        let s = on(s, "3840x2160");
-        assert!(figures(&s).iter().all(Option::is_none), "{:?}", figures(&s));
-        let own = || Some(Cost { gpu: None, vram: Some("−700 MB".to_owned()), more: Ordering::Less });
-        assert_eq!(beside(own(), Some(-28), Some(-755)), own().map(|o| Cost { gpu: Some("−28%".to_owned()), ..o }));
-        assert_eq!(beside(own(), None, Some(-755)), own());
-        assert_eq!(beside(None, None, None), None);
-        let s = on(picked("frame_generation", Some("2x"), "small"), "1920x1080");
-        assert_eq!(view(&s).impact.picked.unwrap().memory.logged.as_deref(), Some("Against off: GPU +9%, VRAM +180 MB (players' logs)"));
+        let key = "upscaler_mode";
+        let mut s = on(picked(key, Some("quality"), "small"), "1920x1080");
+        let opt = s.opts.iter_mut().find(|o| o.def.key == "resolution").unwrap();
+        opt.wanted = opt.def.choices.iter().position(|c| c.text == "3840x2160");
+        assert_eq!(output_size(&s), (1920, 1080));
+        s.menu.look.choosing = Some(2);
+        let m = sample_view(&s, key).impact.picked.unwrap().memory;
+        let native = m.figures[0].as_ref().unwrap();
+        assert_eq!(native.gpu.as_deref(), Some("+23%"));
+        assert_eq!(native.vram.as_deref(), Some("+470 MB"));
+        assert!(m.figures[1].is_none());
+        assert_eq!(m.figures[2].as_ref().unwrap().gpu.as_deref(), Some("−4%"));
+        let mut s = on(s, "3840x2160");
+        assert!(sample_view(&s, key).impact.picked.unwrap().memory.figures.iter().all(Option::is_none));
+        s.opts.iter_mut().find(|o| o.def.key == key).unwrap().env = Some(("0.6".into(), 0.6));
+        s.menu.look.choosing = None;
+        let v = view(&s);
+        assert!(!v.pressable && v.options.is_empty());
+        assert!(v.impact.picked.unwrap().memory.logged.is_none());
+    }
+
+    #[test]
+    fn local_memory_wins_and_has_its_own_colour_and_source() {
+        let _one = RATES.lock().unwrap_or_else(|e| e.into_inner());
+        larp_core::i18n::initialize(Some("en"));
+        let s = on(picked("upscaler_mode", Some("quality"), "small"), "1920x1080");
+        let opt = opt_of(&s, "upscaler_mode").unwrap();
+        let own = Memory { figures: vec![Some(memory_cost((-65, -65)))], line: Some("look.vram.known"), ..Memory::default() };
+        let m = with_logs(&s, opt, own, true, true, false);
+        let native = m.figures[0].as_ref().unwrap();
+        assert_eq!(native.gpu.as_deref(), Some("+23%"));
+        assert_eq!(native.vram.as_deref(), Some("−65 MB*"));
+        assert_eq!(native.memory_order, Ordering::Less);
+        assert_eq!(m.figures[2].as_ref().unwrap().vram.as_deref(), Some("−45 MB"));
+        assert_eq!(m.logged.as_deref(), Some(t("look.impact.mixed")));
+        assert!(m.line.is_none());
+        assert_eq!(memory_cost((-30, 55)).memory_order, Ordering::Equal);
+        let m = with_logs(&s, opt, Memory::default(), true, false, false);
+        assert!(m.figures.iter().flatten().all(|f| f.vram.is_none()));
+    }
+
+    #[test]
+    fn slider_preview_uses_off_and_never_shows_two_memory_numbers() {
+        let _one = RATES.lock().unwrap_or_else(|e| e.into_inner());
+        larp_core::i18n::initialize(Some("en"));
+        let mut s = on(picked("frame_generation", None, "small"), "1920x1080");
+        let opt = opt_of(&s, "frame_generation").unwrap();
+        let at = picks(opt).iter().position(|&p| vram::name(opt, p).as_deref() == Some("2x")).unwrap();
+        assert!(with_logs(&s, opt, Memory::default(), true, true, false).logged.is_none());
+        s.menu.look.choosing = Some(at);
+        let opt = opt_of(&s, "frame_generation").unwrap();
+        let line = with_logs(&s, opt, Memory::default(), true, true, false).logged.unwrap();
+        assert!(line.contains("+13%") && line.contains("+215 MB"));
+        let mut own = Memory { totals: vec![None; at + 1], ..Memory::default() };
+        own.totals[at] = Some("+165 MB".into());
+        let m = with_logs(&s, opt, own, true, true, false);
+        assert_eq!(m.totals[at].as_deref(), Some("+165 MB"));
+        assert!(!m.logged.unwrap().contains("MB"));
+    }
+
+    #[test]
+    fn title_values_and_localised_figures() {
+        let _one = RATES.lock().unwrap_or_else(|e| e.into_inner());
+        larp_core::i18n::initialize(Some("en"));
+        let key = "local_shadow_quality";
+        let mut s = on(picked(key, None, "small"), "1920x1080");
+        let opt = s.opts.iter_mut().find(|o| o.def.key == key).unwrap();
+        opt.title = Some(opt.def.choices.iter().find(|c| c.text == "low").unwrap().value);
+        let m = sample_view(&s, key).impact.picked.unwrap().memory;
+        assert_eq!(m.figures[2].as_ref().unwrap().vram.as_deref(), Some("+205 MB"));
+        for (lang, expected) in [("de", "−7 %"), ("fr", "−7 %"), ("es", "−7 %"), ("tr", "−%7"), ("zh-CN", "−7%")] {
+            larp_core::i18n::initialize(Some(lang));
+            assert_eq!(percent(-7), expected);
+            assert_eq!(t("look.impact.logged_off").matches("{0}").count(), 1);
+        }
+        larp_core::i18n::initialize(Some("en"));
     }
 
     /// Pictures of rows with a meter, as .ppm files in the folder `LARP_MENU_METERS`.
@@ -550,32 +705,36 @@ mod tests {
     fn meter_pictures() {
         let Some(dir) = std::env::var_os("LARP_MENU_METERS") else { return };
         let _one = RATES.lock().unwrap_or_else(|e| e.into_inner());
-        for (n, (key, choice, lang, text, choosing)) in [
-            ("draw_scale", Some("60%"), "en", "small", None),
-            ("upscaler_mode", Some("native"), "en", "small", None),
-            ("upscaler_mode", Some("native"), "de", "xlarge", None),
-            ("frame_generation", Some("2x"), "en", "small", None),
-            ("global_illumination_quality", None, "en", "small", None),
-            ("upscaler_sharpening", Some("1.5"), "en", "small", None),
-            ("texture_detail", Some("1 level down"), "de", "xlarge", None),
-            ("field_of_view", None, "zh-CN", "medium", None),
-            ("reflection_quality", None, "en", "small", None),
-            ("local_shadow_quality", Some("medium"), "en", "small", None),
-            ("local_shadow_quality", Some("medium"), "de", "xlarge", Some(0)),
-            ("upscaler_sharpening", Some("1.5"), "pl", "xlarge", None),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for lang in ["en", "de", "pl", "zh-CN"] {
             larp_core::i18n::initialize(Some(lang));
-            let mut s = if key == "local_shadow_quality" { measured(text) } else { picked(key, choice, text) };
-            s = on(s, "1920x1080");
-            s.live = true;
-            s.menu.look.choosing = choosing;
-            let (w, h, px) = paint(&view(&s), 1920, 1080).unwrap();
-            let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
-            px.iter().for_each(|p| ppm.extend_from_slice(&p[..3]));
-            std::fs::write(std::path::Path::new(&dir).join(format!("{n}-{key}-{lang}.ppm")), ppm).unwrap();
+            for text in ["small", "xlarge"] {
+                for (key, choice, size) in [
+                    ("upscaler_mode", "quality", "1920x1080"),
+                    ("upscaler_mode", "quality", "2560x1440"),
+                    ("upscaler_mode", "quality", "3840x2160"),
+                    ("upscaler_mode", "native", "1920x1080"),
+                    ("frame_generation", "2x", "1920x1080"),
+                    ("texture_detail", "1 level down", "1920x1080"),
+                    ("upscaler", "xess", "1920x1080"),
+                    ("global_illumination_quality", "medium", "1920x1080"),
+                    ("local_shadow_quality", "medium", "1920x1080"),
+                    ("directional_shadow_quality", "low", "1920x1080"),
+                    ("particle_quality", "low", "1920x1080"),
+                ] {
+                    let mut s = on(picked(key, Some(choice), text), size);
+                    s.live = true;
+                    s.manager = larp_game::hooks::hooks(larp_game::KNOWN_BUILDS[0].blake3).unwrap().settings.as_ref();
+                    s.menu.values.as_mut().unwrap().insert("console".into(), "series-s".into());
+                    for opt in &mut s.opts {
+                        opt.running = opt.wanted;
+                    }
+                    let (w, h, px) = paint(&sample_view(&s, key), 1920, 1080).unwrap();
+                    let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+                    px.iter().for_each(|p| ppm.extend_from_slice(&p[..3]));
+                    let file = format!("{key}-{choice}-{size}-{lang}-{text}.ppm").replace(' ', "-");
+                    std::fs::write(std::path::Path::new(&dir).join(file), ppm).unwrap();
+                }
+            }
         }
         larp_core::i18n::initialize(Some("en"));
     }

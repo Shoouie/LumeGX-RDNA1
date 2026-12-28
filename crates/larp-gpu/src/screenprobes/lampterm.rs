@@ -36,6 +36,12 @@ fn covers((w, h): (u32, u32), width: u32, height: u32) -> bool {
     w >= width / 8 && h >= height / 8
 }
 
+/// The program that binds the list, for the tests that stand for it.
+#[cfg(test)]
+pub(super) const fn tests_list() -> &'static str {
+    LIST
+}
+
 /// Whether the views of a dispatch of `hash` are wanted.
 pub(super) fn watched(hash: &str) -> bool {
     lamp_term() && hash.starts_with(LIST)

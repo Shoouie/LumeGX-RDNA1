@@ -12,6 +12,9 @@
 // - this frame's sums for each, 80 bytes, the last word the frame its sky was last asked in;
 // - the picks: their number, the probes that could have been picked, the frames a turn takes, those picked whatever the turn;
 //   then the probes.
+// reach tree in cache_pick, cache_list, cache_add, cache_settle, cache_sky, cache_read: tree_bytes
+// reach sky in cache_pick, cache_list, cache_add, cache_settle, cache_sky, cache_read: SKY_END
+// reach words in cache_pick, cache_add, cache_sky, cache_read: probes * 512
 static const uint CACHE_SLOTS = 32768;
 static const uint CACHE_SLOT = 48;
 static const uint CACHE_SUM = 80;
@@ -91,6 +94,14 @@ bool cache_lit(uint state, uint2 clock) {
 #ifdef TITLE_LIGHT
 // `LARP_SWRT_SWITCH=0`: a switch is what the picture says (`kept_means`), after which a piece takes in its next light by half.
 #define switch_by_pieces ((fill & (1u << 22)) == 0)
+#endif
+#ifdef AFTER_CUT
+// `LARP_SWRT_SEEN_AGAIN=1` (`crate::screenprobes::aftercut`), in a program of its own: the frame the last camera cut was told in, for some
+// seconds after it (else 0). At its first look since then, and at no other, a piece whose light is clearly another takes it whole. By
+// quarters, a turn of up to 16 frames apart, a wall a cut brings back had an earlier view's light for some seconds. A room's piece keeps
+// the frame of its last look at byte 36, which is the sky's (`cache_sky`) without the title's light alone.
+#define cut_frame g4_unused1
+static const float CUT_CLEAR = 0.5;         // stops
 #endif
 // Whether a room's piece may be read. With the title's light what it had before a light was switched still stands until it is lit
 // again, which is then soon: the title's own light forgets nothing there, and a picture that changes because the camera turns must not
@@ -753,6 +764,13 @@ void cache_settle(uint3 id : SV_DispatchThreadID)
             [unroll] for (uint g = 0; g < 6; g++) whole += float2(dot(float3(tree.Load3(at + g * 12)) * unit, LUMA), dot(un_e5(tree.Load(slot + g * 4)), LUMA)) / 6;
             float least = max(dot(cache_mean(), LUMA), 0) * 0.01 + 1e-9, by = log2((plain + least) / (had + least)), of_all = log2((whole.x + least) / (whole.y + least));
             uint was;
+#ifdef AFTER_CUT
+            // (Both must say it, and the same way: a look is 64 rays or a few times that, and one bright ray more is no other light.)
+            uint looked = tree.Load(slot + 36);
+            whole_now = often != 0 && looked < cut_frame && (min(by, of_all) > CUT_CLEAR || max(by, of_all) < -CUT_CLEAR);
+            if (whole_now) share = 1;
+            tree.Store(slot + 36, value);
+#endif
             [branch] if (switch_by_pieces && often >= 4) {
                 tree.InterlockedAdd(SWITCH_SEEN, 1 + (min(by, of_all) > SWITCH_CLEAR ? 0x10000 : 0), was);
                 if (max(by, of_all) < -SWITCH_CLEAR) tree.InterlockedAdd(SWITCH_DARKER, 1, was);

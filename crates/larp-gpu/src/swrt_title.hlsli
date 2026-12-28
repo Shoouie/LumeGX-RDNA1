@@ -6,6 +6,11 @@
 //
 // `hits`, in the place of the probes' means, which nothing reads meanwhile: twelve words a ray, by the probe's place in the list;
 // then the list of the title's program, two words a probe; then the counts.
+// reach means in title_walk, title_take: TITLE_COUNTS + 32 * 4
+// reach tree in title_walk, title_take: tree_bytes
+// reach sky in title_walk, title_take: SKY_END
+// reach words in title_walk, title_take: probes * 512
+// reach flags in title_take: probes * 2
 #define hits means
 static const uint TITLE_PROBES = 2048;
 static const uint TITLE_RAY = 48;

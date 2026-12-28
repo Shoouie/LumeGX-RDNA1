@@ -75,7 +75,7 @@ fn passes(device: &ID3D12Device, pass: &Pass) -> Option<&'static Passes> {
 }
 
 /// The bytes of the title's frame constants the shader reads.
-const CONSTANTS_READ: u64 = 0x734;
+pub(super) const CONSTANTS_READ: u64 = 0x734;
 
 /// Its programs and memory with the others, before a room asks for them.
 pub(super) fn warm(device: &ID3D12Device, pass: &Pass) {

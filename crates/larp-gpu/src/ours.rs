@@ -168,7 +168,12 @@ pub(crate) fn code(
 ) -> windows::core::Result<Vec<u8>> {
     // SAFETY: the callers' names are static strings.
     let (entry, target) = unsafe { (entry.to_string().unwrap_or_default(), target.to_string().unwrap_or_default()) };
-    code_in(folder().as_deref(), compiler(), source, &entry, &target, compile)
+    let made = code_in(folder().as_deref(), compiler(), source, &entry, &target, compile);
+    #[cfg(any(test, feature = "diagnostics"))]
+    if let Ok(code) = &made {
+        crate::rootbounds::compiled(source, &entry, &target, code);
+    }
+    made
 }
 
 /// Each of `entries` of `source` for `target`, side by side ([`many`]).

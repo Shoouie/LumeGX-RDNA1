@@ -7,11 +7,11 @@ cbuffer K : register(b0) {
 // 32 bytes an ask: slot, how, six words more. How 0: the mean of the whole picture. 1: a table of tints, 16 columns a byte each in
 // four words, then the row. 2: the mean of (texel * colour) ^ exponent, a colour and three exponents.
 // 3: the light that comes through by the picture's alpha, two constants. 4: the mean of the texels whose alpha is a constant at least.
-ByteAddressBuffer asks : register(t0);
+ByteAddressBuffer asks : register(t0); // reach: live * 32
 // What each slot shows, a byte for each up to the null slot (`descriptor/host/pictures.rs`): 1 a flat picture, 4 a line.
-ByteAddressBuffer kinds : register(t1);
+ByteAddressBuffer kinds : register(t1); // reach: (null_slot + 4) & ~3u
 // 16 bytes an ask: the mean, linear; its fourth -1 where there is no picture (yet).
-RWByteAddressBuffer means : register(u0);
+RWByteAddressBuffer means : register(u0); // reach: live * 16
 Texture2D<float4> flat_pictures[] : register(t0, space1);
 Texture1D<float4> lines[] : register(t0, space2);
 SamplerState clamped : register(s0);

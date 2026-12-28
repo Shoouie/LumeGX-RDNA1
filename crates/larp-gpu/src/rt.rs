@@ -3951,6 +3951,33 @@ const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
+/// Records pass `which` of ours with `constants` and its buffers at `at`, those it reads first, for `crate::rootbounds`' tests.
+#[cfg(test)]
+pub(crate) fn record_for_test(device: &ID3D12Device, list: &ID3D12GraphicsCommandList, which: &str, constants: &[u32], at: &[u64]) {
+    let (source, shape) = match which {
+        "decode" => (DECODE, DECODE_ROOT),
+        "positions" => (POSITIONS, POSITIONS_ROOT),
+        "floats" => (FLOATS, FLOATS_ROOT),
+        "instances" => (INSTANCES, INSTANCES_ROOT),
+        "triangles" => (TRIANGLES, TRIANGLES_ROOT),
+        _ => (COPY, COPY_ROOT),
+    };
+    assert_eq!((constants.len(), at.len()), (shape.constants as usize, (shape.srvs + shape.uavs) as usize));
+    let pass = pass(device, which, source, &shape).expect("the pass");
+    // SAFETY: an open list that is never run.
+    unsafe {
+        list.SetComputeRootSignature(&pass.root);
+        list.SetPipelineState(&pass.pso);
+        list.SetComputeRoot32BitConstants(0, shape.constants, constants.as_ptr().cast(), 0);
+        for (k, at) in (1..).zip(at) {
+            if k <= shape.srvs { list.SetComputeRootShaderResourceView(k, *at) } else { list.SetComputeRootUnorderedAccessView(k, *at) }
+        }
+        list.Dispatch(1, 1, 1);
+    }
+    // (The recorded list names them.)
+    std::mem::forget(pass);
+}
+
 /// One of our passes, `source` compiled for a root signature of `shape`.
 fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
     let mut code: Option<ID3DBlob> = None;
@@ -3988,6 +4015,8 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
     // SAFETY: the blob's own bytes; the root signature outlives the call.
     let pso = unsafe {
         let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        #[cfg(any(test, feature = "diagnostics"))]
+        crate::rootbounds::compiled(source, "main", "cs_5_1", bytes);
         device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
@@ -4021,11 +4050,15 @@ fn decoded_indices(triangles: u32) -> u64 {
 /// stride bit 15). Nothing is read past `end` bytes of t0, the end of the source's bytes in the host copy
 /// (`crate::bvh::packed_indices`): a root view has no bounds of its own, and what lies there is 0.
 const DECODE: &str = r"
-cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint end; };
-ByteAddressBuffer ib : register(t0);
-RWByteAddressBuffer outb : register(u0);
+cbuffer C : register(b0) { uint triangles; uint swap; uint bias; uint end; uint vertices; uint kind; };
+ByteAddressBuffer ib : register(t0); // reach: end
+RWByteAddressBuffer outb : register(u0); // reach: (triangles + 1) / 2 * 12
+RWByteAddressBuffer pasts : register(u1); // reach: kind + 4
 uint word(uint a) {
-    return a < end && end - a >= 4u ? ib.Load(a) : 0u;
+    // (A choice, `?:`, would read whatever it says.)
+    uint w = 0u;
+    [branch] if (a < end && end - a >= 4u) w = ib.Load(a);
+    return w;
 }
 uint u16at(uint o) {
     uint a = bias + o;
@@ -4113,12 +4146,12 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// (u2), [`NONE`] for an instance that names no bottom level or one with no host structure.
 const INSTANCES: &str = r"
 cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
-ByteAddressBuffer src : register(t0);
-ByteAddressBuffer table : register(t1);
-RWByteAddressBuffer outb : register(u0);
-RWByteAddressBuffer misses : register(u1);
-ByteAddressBuffer copies : register(t2);
-RWByteAddressBuffer arrayb : register(u2);
+ByteAddressBuffer src : register(t0); // reach: count == 0 ? 0 : bias + count * 64
+ByteAddressBuffer table : register(t1); // reach: entries * 16
+RWByteAddressBuffer outb : register(u0); // reach: count * 64
+RWByteAddressBuffer misses : register(u1); // reach: 4
+ByteAddressBuffer copies : register(t2); // reach: entries * 4
+RWByteAddressBuffer arrayb : register(u2); // reach: count * 4
 bool before(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -4179,10 +4212,11 @@ cbuffer C : register(b0) {
     uint index_size; uint ibias; uint transform; uint tbias;
     uint threads; uint unused0; uint unused1; uint unused2;
 };
-ByteAddressBuffer vb : register(t0);
-ByteAddressBuffer ib : register(t1);
-ByteAddressBuffer tf : register(t2);
-RWByteAddressBuffer outb : register(u0);
+ByteAddressBuffer vb : register(t0); // reach: triangles * vertices == 0 ? 0 : vbias + stride * (vertices - 1) + (format == 6 ? 12 : format == 10 || format == 11 || format == 13 ? 6 : 4)
+ByteAddressBuffer ib : register(t1); // reach: index_size == 0 ? 0 : ibias + index_size * triangles * 3
+ByteAddressBuffer tf : register(t2); // reach: transform == 0 ? 0 : tbias + 48
+RWByteAddressBuffer outb : register(u0); // reach: 4 * (geometries + 2) + 36 * (first + triangles)
+RWByteAddressBuffer pasts : register(u1); // reach: kind + 4
 uint byte_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 3u) * 8u)) & 0xFFu; }
 uint half_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu; }
 float unorm16(uint h) { return float(h) / 65535.0; }
@@ -4247,7 +4281,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// `dest` of u0, the threads stepping by `threads`.
 const COPY: &str = r"
 cbuffer C : register(b0) { uint source; uint dest; uint quads; uint threads; };
-RWByteAddressBuffer pool : register(u0);
+RWByteAddressBuffer pool : register(u0); // reach: max(source, dest) + 16 * quads
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     for (uint q = id.x; q < quads; q += threads) {

@@ -60,6 +60,8 @@ mod commitmem;
 mod shortmem;
 #[cfg(test)]
 mod rootreads;
+#[cfg(any(test, feature = "diagnostics"))]
+mod rootbounds;
 #[cfg(test)]
 mod softdevice;
 #[cfg(test)]

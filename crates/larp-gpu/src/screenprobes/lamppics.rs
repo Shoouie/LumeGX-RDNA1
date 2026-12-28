@@ -320,6 +320,8 @@ mod tests {
 
     /// The light of lamp `x` on a surface before it, by the level's own function.
     const ASKED: &str = "
+        // reach words in lamp_asked: lamps_held * 12
+        // reach sky in lamp_asked: SKY_END + (defined(LAMP_PICTURES) ? lamps_held * 32 : 0)
         [numthreads(1, 1, 1)]
         void lamp_asked(uint3 id : SV_DispatchThreadID) {
             words.Store3(id.x * 12, asuint(lamp_light(id.x, float3(0, 0, -2), float3(0, 0, 1), true)));

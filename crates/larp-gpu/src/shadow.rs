@@ -2074,6 +2074,16 @@ impl Shadow {
         shadow
     }
 
+    /// The title's buffer of `len` bytes at `start` has this copy from now on, `base` bytes into `buffer`: owned by the card, and
+    /// nothing is ever copied to or from it.
+    #[cfg(test)]
+    pub(crate) fn known_for_test(buffer: &ID3D12Resource, base: u64, start: u64, len: u64) {
+        let mut shadow = Shadow::placed_for_test(buffer, start, len);
+        shadow.gpu += base;
+        (shadow.base, shadow.fed) = (base, true);
+        buffers_mut().insert((start, 0), Entry { end: start + len, shadow: Some(Arc::new(shadow)), taken: false, upload: false, object: None });
+    }
+
     /// As [`Self::for_test`], a copy the card owns, with its place on the card.
     #[cfg(test)]
     pub(crate) fn placed_for_test(buffer: &ID3D12Resource, start: u64, len: u64) -> Shadow {

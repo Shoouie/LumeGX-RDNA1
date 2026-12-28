@@ -87,12 +87,12 @@ cbuffer Record : register(b0) {
     // had the counter before it did not have.
     uint pair;
 };
-StructuredBuffer<uint> src_args : register(t0);
-StructuredBuffer<uint> count_buf : register(t1);
-RWStructuredBuffer<uint> dst_args : register(u0);
+StructuredBuffer<uint> src_args : register(t0); // reach: by its records
+StructuredBuffer<uint> count_buf : register(t1); // reach: (has_count & 1) != 0 ? count_offset + 4 : 0
+RWStructuredBuffer<uint> dst_args : register(u0); // reach: by its records
 // The list's work so far (vertex instances, threads): past the budget,
 // records run empty.
-RWStructuredBuffer<uint> budget : register(u1);
+RWStructuredBuffer<uint> budget : register(u1); // reach: 72
 static const uint BUDGET = 1u << 27;
 // The vertices or indices an instance from which a draw record runs empty.
 static const uint MOST_DRAW = 1u << 23;
@@ -105,7 +105,7 @@ static const uint BATCH_WORDS = 12;
 // then what its first and its second batch asked for, in ROOM bytes. The
 // high byte of each is the tag of the pair that wrote it; with another
 // pair's the word counts as 0, so that nothing has to set it back.
-RWStructuredBuffer<uint> alloc : register(u2);
+RWStructuredBuffer<uint> alloc : register(u2); // reach: by its records
 static const uint PLACES = 16;
 static const uint COUNTERS = 2064;
 static const uint TAG = 0xff000000u;
@@ -674,6 +674,8 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
     unsafe {
         let bytes =
             std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+        #[cfg(any(test, feature = "diagnostics"))]
+        crate::rootbounds::compiled(source, "main", "cs_5_1", bytes);
         let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             CS: D3D12_SHADER_BYTECODE {
@@ -1077,12 +1079,107 @@ pub(crate) fn bound_alone(
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
     of: u32,
-) -> Option<(ID3D12Resource, u64)> {
+) -> Result<(ID3D12Resource, u64), Unbounded> {
+    let place = bound_as(list, src, count, spec, BY_ITSELF, [of, 0, 0, 0, 0, 0, 0, 0, 0])?;
     windows_ran(of);
-    let bytes = validate_layout(spec, src.1, count.map(|c| c.1)).filter(|&b| b > 0)?;
-    let (c, budget) = (clamp()?, list.budget()?);
-    let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, BY_ITSELF, [of, 0, 0, 0, 0, 0, 0, 0, 0]).then_some((dst, at))
+    Ok(place)
+}
+
+/// Why records that were to be bounded are not. Such a draw or dispatch is left out ([`not_bounded`]): as the title made it,
+/// it may be just the one the bound is there for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unbounded {
+    /// A layout or an address the clamp does not take.
+    Layout,
+    /// No clamp: it could not be compiled or made.
+    Clamp,
+    /// No memory for the list's budget.
+    Budget,
+    /// No memory for the bounded records.
+    Place,
+}
+
+impl Unbounded {
+    fn says(self) -> &'static str {
+        match self {
+            Self::Layout => "the clamp does not take its layout",
+            Self::Clamp => "the clamp could not be made",
+            Self::Budget => "no memory for the list's budget",
+            Self::Place => "no memory for the bounded record",
+        }
+    }
+}
+
+/// The steps of a bound, each as it is asked for: `bytes` of the records, the clamp, the list's budget, the place, the clamp
+/// recorded. The first that fails ends it.
+fn bound_steps<C, B, P>(
+    bytes: Option<u64>,
+    clamp: impl FnOnce() -> Option<C>,
+    budget: impl FnOnce() -> Option<B>,
+    place: impl FnOnce(u64) -> Option<P>,
+    record: impl FnOnce(C, B, &P) -> bool,
+) -> Result<P, Unbounded> {
+    let bytes = bytes.filter(|&b| b > 0).ok_or(Unbounded::Layout)?;
+    let clamp = clamp().ok_or(Unbounded::Clamp)?;
+    let budget = budget().ok_or(Unbounded::Budget)?;
+    let place = place(bytes).ok_or(Unbounded::Place)?;
+    if record(clamp, budget, &place) { Ok(place) } else { Err(Unbounded::Layout) }
+}
+
+fn bound_as(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    how: u32,
+    words: [u32; 9],
+) -> Result<(ID3D12Resource, u64), Unbounded> {
+    bound_steps(
+        validate_layout(spec, src.1, count.map(|c| c.1)),
+        clamp,
+        || list.budget(),
+        |bytes| list.indirect_slot(bytes),
+        |c, budget, (dst, at)| clamp_into_at(list, c, (dst, *at), budget, src, count, spec, how, words),
+    )
+}
+
+/// How an indirect execution runs.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Run<P> {
+    /// By the title's own records: no bound was asked for, or there is no record.
+    AsMade,
+    /// By the bounded ones, there.
+    Bounded(P),
+    /// Not at all: a bound was asked for and could not be made.
+    LeftOut(Unbounded),
+}
+
+/// [`Run`] of `records` records, `asked` to be bounded or not, by `bound`.
+pub(crate) fn run_of<P>(asked: bool, records: u32, bound: impl FnOnce() -> Result<P, Unbounded>) -> Run<P> {
+    if !asked || records == 0 {
+        return Run::AsMade;
+    }
+    bound().map_or_else(Run::LeftOut, Run::Bounded)
+}
+
+/// A draw or dispatch of `program` was left out for `why`: counted, and said the 1st, 10th, 100th, ... time.
+#[cold]
+pub(crate) fn not_bounded(why: Unbounded, program: &str) {
+    static LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let left = LEFT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if said_at(left) {
+        tracing::warn!(
+            program,
+            left,
+            "indirect execution: not bounded ({}), so left out; run as it was made it could lose the card (after a lost card \
+             this only follows from it)",
+            why.says()
+        );
+    }
+}
+
+fn said_at(n: u64) -> bool {
+    n > 0 && 10u64.pow(n.ilog10()) == n
 }
 
 /// A list's last run left out `records` draws of [`ALONE`], `first` the first one's words, `of` which
@@ -1119,11 +1216,8 @@ pub(crate) fn bound(
     src: (&ID3D12Resource, u64),
     count: Option<(&ID3D12Resource, u64)>,
     spec: (u32, u32, u32),
-) -> Option<(ID3D12Resource, u64)> {
-    let bytes = validate_layout(spec, src.1, count.map(|c| c.1)).filter(|&b| b > 0)?;
-    let (c, budget) = (clamp()?, list.budget()?);
-    let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, count, spec, 0, [0; 9]).then_some((dst, at))
+) -> Result<(ID3D12Resource, u64), Unbounded> {
+    bound_as(list, src, count, spec, 0, [0; 9])
 }
 
 /// Bytes the clamp writes for one part of a mesh record run as records
@@ -2360,6 +2454,7 @@ mod tests {
     fn clamped_on(device: &ID3D12Device, (kind, stride): (u32, u32), words: &[u32], how: u32, parts: u32) -> (Vec<u32>, Vec<u32>) {
         use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
         use windows::core::Interface;
+        crate::rootbounds::watch(device);
         let bytes = words.len() * 4;
         let out = bytes * parts.max(1) as usize;
         let buffer = |kind: D3D12_HEAP_TYPE, flags, state| -> ID3D12Resource {
@@ -2411,6 +2506,7 @@ mod tests {
             (constants[4], constants[8]) = (how, parts);
             l.SetComputeRoot32BitConstants(0, CONSTANTS as u32, constants.as_ptr().cast(), 0);
             l.Dispatch(records.div_ceil(64), 1, 1);
+            assert_eq!(crate::rootbounds::faults(Some(&l)), []);
             for from in [&dst, &budget] {
                 l.ResourceBarrier(&[crate::host::transition(from, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             }
@@ -2608,6 +2704,44 @@ mod tests {
             assert_eq!([false, true].map(|learned| bounded(rdna1, learned)), [None, Some(1)], "{card}");
         }
         assert!(of_ids(None).is_none(), "a card that tells no ids");
+    }
+
+    /// Whatever a bound fails at, the records do not run as the title made them; the steps behind it are not asked for.
+    #[test]
+    fn what_was_to_be_bounded_and_is_not_is_left_out() {
+        let run = |fails: usize, layout: Option<u64>| {
+            let asked = std::cell::Cell::new(0);
+            let step = |n: usize| {
+                asked.set(n);
+                fails != n
+            };
+            let run = run_of(true, 1, || {
+                bound_steps(layout, || step(1).then_some(()), || step(2).then_some(()), |bytes| step(3).then_some(bytes), |(), (), _| step(4))
+            });
+            (run, asked.get())
+        };
+        let bytes = validate_layout((1, 20, 1), 64, None);
+        assert_eq!(run(0, bytes), (Run::Bounded(20), 4), "a bound that is made is as before");
+        assert_eq!(run(1, bytes), (Run::LeftOut(Unbounded::Clamp), 1));
+        assert_eq!(run(2, bytes), (Run::LeftOut(Unbounded::Budget), 2));
+        assert_eq!(run(3, bytes), (Run::LeftOut(Unbounded::Place), 3));
+        assert_eq!(run(4, bytes), (Run::LeftOut(Unbounded::Layout), 4));
+        for layout in [validate_layout((1, 20, 1), 66, None), validate_layout((1, 16, 1), 64, None), validate_layout((1, 20, 1), 64, Some(2)), Some(0)] {
+            assert_eq!(run(0, layout), (Run::LeftOut(Unbounded::Layout), 0), "{layout:?}");
+        }
+    }
+
+    /// Without a bound asked for, and without a record, all is as the title made it: nothing is asked of the clamp.
+    #[test]
+    fn what_is_not_to_be_bounded_runs_as_made() {
+        for (asked, records) in [(false, 1), (false, 0), (true, 0)] {
+            assert_eq!(run_of::<()>(asked, records, || unreachable!()), Run::AsMade);
+        }
+    }
+
+    #[test]
+    fn those_left_out_are_said_ever_more_seldom() {
+        assert_eq!((0..=1_000).filter(|&n| said_at(n)).collect::<Vec<_>>(), [1, 10, 100, 1_000]);
     }
 
     #[test]

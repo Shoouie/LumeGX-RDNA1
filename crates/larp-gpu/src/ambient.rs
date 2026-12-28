@@ -759,7 +759,7 @@ const GRID: &str = r"
 /// cells ([`SPREAD`]) between the four nearest. Put in front of the shaders
 /// that read it, behind [`GRID`]; they bind the level buffer as `level`.
 const LOCAL: &str = r"
-RWByteAddressBuffer level : register(u1);
+RWByteAddressBuffer level : register(u1); // reach: 256 + 64 * 36 * 32
 uint spread_at(int2 c)
 {
     c = clamp(c, int2(0, 0), int2(CELLS_WIDE - 1, CELLS_HIGH - 1));
@@ -785,7 +785,7 @@ float3 light_around(float2 uv)
 const CELLS: &str = r"
 RWTexture2D<float4> scene : register(u0);
 Texture2D<float4> albedo : register(t0);
-RWByteAddressBuffer level : register(u1);
+RWByteAddressBuffer level : register(u1); // reach: 256 + 64 * 36 * 32
 cbuffer C : register(b0) { float most_times; uint width; uint height; };
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -832,7 +832,7 @@ void main(uint3 id : SV_DispatchThreadID)
 /// their distance and their weight ([`CELLS`]); where none has any weight (all
 /// sky), the whole screen's mean.
 const SPREAD: &str = r"
-RWByteAddressBuffer level : register(u1);
+RWByteAddressBuffer level : register(u1); // reach: 256 + 64 * 36 * 32
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
 {
@@ -872,7 +872,7 @@ const AVERAGE: &str = r"
 #define ADAPT 0.06
 RWTexture2D<float4> scene : register(u0);
 Texture2D<float4> albedo : register(t0);
-RWByteAddressBuffer level : register(u1);
+RWByteAddressBuffer level : register(u1); // reach: 256 + 64 * 36 * 32
 cbuffer C : register(b0) { float most_times; uint width; uint height; };
 // The light, and the texels counted.
 groupshared float2 sums[256];
@@ -914,7 +914,7 @@ void main(uint3 t : SV_GroupThreadID)
 /// between two waits.
 const MEAN: &str = r"
 #define ADAPT 0.06
-RWByteAddressBuffer level : register(u1);
+RWByteAddressBuffer level : register(u1); // reach: 256 + 64 * 36 * 32
 groupshared float2 sums[256];
 [numthreads(256, 1, 1)]
 void main(uint i : SV_GroupIndex)
@@ -968,7 +968,7 @@ bool water_outdoors(uint water, float2 uv)
 /// `isfinite` for false.
 const CLEAR: &str = r"
 RWTexture2D<float4> target : register(u0);
-ByteAddressBuffer exits : register(t0);
+ByteAddressBuffer exits : register(t0); // reach: by its view
 cbuffer C : register(b0) { float scale; uint width; uint height; uint flags; uint exits_size; uint water; };
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID)
@@ -1010,7 +1010,7 @@ cbuffer C : register(b0) {
     float factor; uint width; uint height; uint depth;
     uint flags; uint exits_size; uint water;
 };
-ByteAddressBuffer exits : register(t0);
+ByteAddressBuffer exits : register(t0); // reach: by its view
 #if defined(VOLUME)
 RWTexture3D<float4> target : register(u0);
 #define AT(id) id
@@ -1101,7 +1101,7 @@ pub(crate) fn mean_by_cells() -> bool {
 }
 
 /// The programs' texts, in the order [`Pass::new`] takes them; `by_cells`: with the mean from the cells ([`MEAN`]).
-fn texts(by_cells: bool) -> [String; 6] {
+pub(crate) fn texts(by_cells: bool) -> [String; 6] {
     let means = if by_cells { "#define MEANS 1\n" } else { "" };
     [
         if by_cells { format!("{GRID}{MEAN}") } else { AVERAGE.to_owned() },
@@ -1121,6 +1121,9 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
 
 impl Pass {
     fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
+        Pass::made(device, mean_by_cells())
+    }
+    fn made(device: &ID3D12Device, by_cells: bool) -> windows::core::Result<Pass> {
         use windows::core::s;
         if !usable(device) {
             return Err(windows::core::Error::new(
@@ -1363,6 +1366,7 @@ mod tests {
             let mut device: Option<ID3D12Device> = None;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).expect("a device");
             let device = device.expect("a device");
+            crate::rootbounds::watch(&device);
             let pass = Pass::new(&device).expect("the passes");
             let made = |heap, desc: D3D12_RESOURCE_DESC, state| {
                 let mut r: Option<ID3D12Resource> = None;
@@ -1451,6 +1455,8 @@ mod tests {
                     to(&rooms, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
                     to(&pass.level, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST),
                 ]);
+                assert!(crate::rootbounds::sees(&l));
+                assert_eq!(crate::rootbounds::faults(Some(&l)), []);
                 l.Close().expect("closed");
                 queue.ExecuteCommandLists(&[Some(l.cast().expect("a list"))]);
                 runs += 1;
@@ -1478,6 +1484,136 @@ mod tests {
                 assert_eq!(run(hold, 2), [1.0, 1.0, 4.0, 4.0], "by the marks, hold {hold}");
             }
         }
+    }
+
+    /// All programs, with the mean in a pass of its own and by the cells, as the game's frame records them ([`super::record_means`]), then
+    /// the holds of a picture and of a volume and the scale: over pictures of several sizes, held to what they say of their buffer.
+    fn every_program(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
+        use super::*;
+        let looked = || crate::rootbounds::checks().get("light_around/main").copied().unwrap_or(0);
+        for by_cells in [false, true] {
+            let pass = Pass::made(device, by_cells).expect("the passes");
+            for (w, h) in [(1280u32, 720u32), (1129, 635), (3840, 2160), (64, 36), (17, 9)] {
+                // SAFETY: plain creations on a live device; all lives until the queue is done.
+                unsafe {
+                    let made = |heap, desc: D3D12_RESOURCE_DESC, state| {
+                        let mut r: Option<ID3D12Resource> = None;
+                        device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut r).expect("made");
+                        r.expect("made")
+                    };
+                    let picture = |format, (w, h, d): (u32, u32, u32), dimension| {
+                        let desc = D3D12_RESOURCE_DESC {
+                            Dimension: dimension, Width: u64::from(w), Height: h, DepthOrArraySize: d as u16, MipLevels: 1, Format: format,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default()
+                        };
+                        made(D3D12_HEAP_TYPE_DEFAULT, desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+                    };
+                    let flat = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                    let (scene, albedo) = (picture(DXGI_FORMAT_R16G16B16A16_FLOAT, (w, h, 1), flat), picture(DXGI_FORMAT_R8G8B8A8_UNORM, (w, h, 1), flat));
+                    let deep = (w.min(160), h.min(90), 16);
+                    let volume = picture(DXGI_FORMAT_R16G16B16A16_FLOAT, deep, D3D12_RESOURCE_DIMENSION_TEXTURE3D);
+                    let back = made(
+                        D3D12_HEAP_TYPE_READBACK,
+                        D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: LEVEL_BYTES, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() },
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    );
+                    let unseen: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, ..Default::default() }).expect("a heap");
+                    let cpu = |k: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (k * pass.step) as usize };
+                    let gpu = |k: u32| D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(k * pass.step) };
+                    // Three tables: the means', the volume's hold's, and that of the picture's hold and the scale.
+                    for (table, first, target) in [(0, Some(&albedo), &scene), (SLOT_VIEWS, None, &volume), (2 * SLOT_VIEWS, None, &scene)] {
+                        match first {
+                            Some(albedo) => device.CreateShaderResourceView(albedo, None, cpu(table)),
+                            None => device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&exits_read(None)), cpu(table)),
+                        }
+                        device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&words_read()), cpu(table + 1));
+                        device.CreateUnorderedAccessView(target, None::<&ID3D12Resource>, None, cpu(table + 2));
+                        device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&words_read()), cpu(table + 3));
+                    }
+                    device.CreateUnorderedAccessView(&albedo, None::<&ID3D12Resource>, None, cpu(3 * SLOT_VIEWS));
+                    let own = unseen.GetCPUDescriptorHandleForHeapStart();
+                    let (queue, alloc): (ID3D12CommandQueue, ID3D12CommandAllocator) =
+                        (device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).expect("a queue"), device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).expect("an allocator"));
+                    let l: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).expect("a list");
+                    let before = looked();
+                    l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+                    for (at, r, v) in [(2, &scene, [1.0f32; 4]), (3 * SLOT_VIEWS, &albedo, [0.5; 4]), (SLOT_VIEWS + 2, &volume, [4.0; 4])] {
+                        device.CreateUnorderedAccessView(r, None::<&ID3D12Resource>, None, own);
+                        l.ClearUnorderedAccessViewFloat(gpu(at), own, r, &v, &[]);
+                    }
+                    l.ResourceBarrier(&[crate::host::transition(&albedo, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+                    l.SetComputeRootSignature(&pass.root);
+                    l.SetComputeRootDescriptorTable(1, gpu(0));
+                    let list7 = l.cast().expect("a list of today");
+                    for _ in 0..3 {
+                        record_means(&l, &list7, &pass, w, h, |_| {});
+                    }
+                    let hold = |k: usize, (w, h, d): (u32, u32, u32)| [DEFAULT_HOLDS[k].to_bits(), w, h, d, 1 | 2, 0, 0];
+                    for (pso, table, constants, (w, h, d)) in [
+                        (&pass.hold_volume, SLOT_VIEWS, hold(0, deep), deep),
+                        (&pass.hold_image, 2 * SLOT_VIEWS, hold(1, (w, h, 1)), (w, h, 1)),
+                        (&pass.clear, 2 * SLOT_VIEWS, [DEFAULT_MISS_SCALE.to_bits(), w, h, 1, 0, 0, 0], (w, h, 1)),
+                    ] {
+                        l.SetComputeRootDescriptorTable(1, gpu(table));
+                        l.SetPipelineState(pso);
+                        l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+                        l.Dispatch(w.div_ceil(BLOCK), h.div_ceil(BLOCK), d);
+                    }
+                    assert!(crate::rootbounds::sees(&l));
+                    assert_eq!(crate::rootbounds::faults(Some(&l)), [], "{w} x {h}, by the cells: {by_cells}");
+                    assert_eq!(looked() - before, 3 * 3 + 3, "each was looked at");
+                    l.ResourceBarrier(&[crate::host::transition(&pass.level, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    l.CopyBufferRegion(&back, 0, &pass.level, 0, LEVEL_BYTES);
+                    l.Close().expect("closed");
+                    queue.ExecuteCommandLists(&[Some(l.cast().expect("a list"))]);
+                    let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
+                    queue.Signal(&fence, 1).expect("signalled");
+                    fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).expect("done");
+                    device.GetDeviceRemovedReason().expect("the device stays");
+                    let mut p = std::ptr::null_mut();
+                    back.Map(0, None, Some(&mut p)).expect("mapped");
+                    let words = std::slice::from_raw_parts(p.cast::<f32>(), LEVEL_BYTES as usize / 4);
+                    // (All lit alike: so is the mean, and the light around the first and the last place.)
+                    let ends = [SPREAD_AT, SPREAD_AT + (CELLS_WIDE * CELLS_HIGH - 1) * CELL_BYTES].map(|at| words[at as usize / 4]);
+                    assert!([words[2], ends[0], ends[1]].iter().all(|v| (v - 1.0).abs() < 0.01), "{w} x {h}, by the cells: {by_cells}: {} {ends:?}", words[2]);
+                    back.Unmap(0, None);
+                }
+            }
+        }
+    }
+
+    /// The same where the buffer's memory ends with it: in a process of its own, as a program that goes past it ends that.
+    #[test]
+    #[ignore = "a process of its own, which every_program_stays_in_its_buffer starts"]
+    fn every_program_over_closed_memory() {
+        if std::env::var_os("LARP_ORDER_RUN").is_some() {
+            crate::rootbounds::guard::begin();
+            let host = crate::host::host().expect("the software device");
+            every_program(&host.device);
+        }
+    }
+    #[test]
+    fn every_program_stays_in_its_buffer() {
+        let _one = crate::softdevice::one();
+        let mut run = std::process::Command::new(std::env::current_exe().expect("this program"));
+        run.args(["every_program_over_closed_memory", "--ignored", "--nocapture"]).envs([("LARP_ORDER_RUN", "1"), ("LARP_WARP", "1")]);
+        let out = run.output().expect("it runs");
+        let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
+    }
+
+    /// The rays' words are taken only as the title makes them: a word a texel, of the reflections' size. The shader's mark is ours.
+    #[test]
+    fn the_rays_words_fit_their_reflections() {
+        use super::*;
+        let of = |format, width| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: width, Height: 360, DepthOrArraySize: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Format: format, ..Default::default()
+        };
+        let target = of(DXGI_FORMAT_R11G11B10_FLOAT, 640);
+        assert!(words_fit(&of(DXGI_FORMAT_R32_UINT, 640), &target) && words_fit(&of(DXGI_FORMAT_R32_TYPELESS, 640), &target));
+        assert!(!words_fit(&of(DXGI_FORMAT_R32_FLOAT, 640), &target) && !words_fit(&of(DXGI_FORMAT_R32_UINT, 1280), &target));
+        assert!(HOLD.contains(&format!("rays[id.xy] & {NO_RAY:#x}u")));
     }
 
     /// The passes' programs compile for the profile they are made with (a

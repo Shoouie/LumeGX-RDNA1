@@ -13,6 +13,7 @@
 // In `sky`, past the light kept by place (`screenprobes_kept.hlsli`, whose bytes these are): the head (the grid's origin in the world, the share the trace takes; whether cells are
 // held, the most a cell counts for), then a level a point of the grid (16 bytes), the groups of cells (32), the cells (36:
 // tag, weight, colour; then this frame's sums in fixed point and their count).
+// reach sky in street_find, street_cells, street_levels: SKY_END
 static const uint SL_HEAD = LAMP_AT + 96 + 13664256;
 static const uint SL_LEVELS = SL_HEAD + 32;
 static const uint SL_GROUPS = SL_LEVELS + 1024 * 16;

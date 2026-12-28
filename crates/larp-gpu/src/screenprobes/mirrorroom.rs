@@ -25,7 +25,7 @@ const LAST: &str = "5ed77e9e8f084dea";
 /// `CS_Primary_SpatialFilter`: the step before it, which writes the light by way it is made from (twice a frame).
 const FILTER: &str = "27eda70a9b51b1b7";
 
-const SOURCE: &str = include_str!("../mirrorlight.hlsl");
+pub(super) const SOURCE: &str = include_str!("../mirrorlight.hlsl");
 /// Frames the room stands without a mirror (the shader's), and between two looks at the mirror's picture.
 const FRESH: u64 = 30;
 const LOOK_EVERY: u64 = 8;

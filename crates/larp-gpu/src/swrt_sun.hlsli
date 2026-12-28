@@ -10,13 +10,14 @@
 // title's counts is the list's, `probes`: the words the list has room for, `width`: 0 a list of plain numbers (cells rays have
 // asked for that have no light of their own yet), 1 that of all cells in use, two words each: the level in the upper bits, then its tile;
 // `value`: the frame.
-ByteAddressBuffer sun_list : register(t0, space3);
-ByteAddressBuffer sun_grid : register(t1, space3);      // the frame's constants, as `fill_grid`
-ByteAddressBuffer sun_many : register(t2, space3);      // the title's counts, a word each
-ByteAddressBuffer sun_way : register(t3, space3);       // the constants with the way of the sun's light, at 272
-RWByteAddressBuffer sun_own : register(u0, space3);     // ours: `SUN_*`
+ByteAddressBuffer sun_list : register(t0, space3); // reach: max(probes, 1) * (width != 0 ? 8 : 4)
+ByteAddressBuffer sun_grid : register(t1, space3);      // the frame's constants, as `fill_grid`; reach: 0x734
+ByteAddressBuffer sun_many : register(t2, space3);      // the title's counts, a word each; reach: count * 4 + 4
+ByteAddressBuffer sun_way : register(t3, space3);       // the constants with the way of the sun's light, at 272; reach: 284
+RWByteAddressBuffer sun_own : register(u0, space3);     // ours: `SUN_*`; reach: SUN_KEPT + SUN_LEVELS * SUN_LEVEL * 8
 RWBuffer<uint> sun_byte : register(u5, space3);         // a byte a cell: 0 stopped, 128 lit, 255 not known
 
+// reach tree in sun_begin, sun_pick, sun_walk, sun_write: tree_bytes
 static const uint SUN_ASKED = 1024;     // rays a frame, half of them at most for new cells, half for the others
 static const uint SUN_NEW = 0, SUN_AGAIN = 4;           // in the head: how many ask in this frame
 static const uint SUN_LACK = 8;         // and how many new ones had no answer, for the tree is not whole as far as they look

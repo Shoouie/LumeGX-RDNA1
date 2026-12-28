@@ -4,6 +4,27 @@
 //! no error to anybody else, and gives another cell's number for a cell.
 use super::*;
 
+/// The title's irradiance cache and world probes have five levels of 32,768 cells, 32,768 and 4,096 entries; at its global illumination
+/// quality "low" three levels, 24,576 and 3,072 entries. The tiles lie the same way in either, 128 beside each other, and the frame's
+/// constants say how many levels there are, which our programs go by. So the smaller is what a table has at least.
+pub(super) const CELLS_A_LEVEL: u64 = 32768;
+pub(super) const LEVELS_LEAST: u64 = 3;
+pub(super) const CACHE_LEAST: u64 = 24576;
+pub(super) const WORLD_LEAST: u64 = 3072;
+/// The slot of the constants (`unused5`) with how many entries the title's buffers have that a pass takes by number: a root view has no end
+/// of its own, and what the title's list or an older frame of ours names past it is left out.
+pub(super) const C_ENTRIES: u32 = 22;
+/// As many as fit each of `buffers` (their bytes, and an entry's), and no more than our programs know.
+pub(super) fn entries(buffers: &[(u64, u64)], most: u64) -> u32 {
+    buffers.iter().map(|b| b.0 / b.1).min().unwrap_or(0).min(most) as u32
+}
+/// Whether a picture of tiles `side` texels wide with their border lies as our programs take it: 128 tiles beside each other. (At global
+/// illumination quality "ultra" the world probes' are 34 wide: ours would write over others.)
+pub(super) fn laid_out(picture: &ID3D12Resource, side: u64) -> bool {
+    // SAFETY: a plain query of a live resource.
+    unsafe { picture.GetDesc() }.Width == 128 * side
+}
+
 /// As what the title's program names a place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {

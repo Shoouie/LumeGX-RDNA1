@@ -173,6 +173,9 @@ pub(crate) fn gathered(list: &HostList, state: &mut State, views: &Views, args: 
     let of = |k: usize| MISSING.or_say(places::words_at(list, views, &PLACES[k]), &PLACES[k], PASS, SO);
     let (Some(items), Some(grid), Some(told), Some(records), Some(marks), Some(counts)) = (of(0), of(1), of(2), of(3), of(4), of(5)) else { return };
     let Some(far) = MISSING.or_say(places::picture_at(views, &PLACES[6]), &PLACES[6], PASS, SO) else { return };
+    if !places::laid_out(&far.texture, 10) {
+        return missing("distances, tiles of ten");
+    }
     let Ok(list7) = list.list().cast::<ID3D12GraphicsCommandList7>() else { return };
     let l = &list.list();
     let (cpu, table) = pass.table_for(list, device);
@@ -239,6 +242,7 @@ pub(super) fn told(list: &HostList, state: &mut State, views: &Views, own: &ID3D
     // SAFETY: an open list; live buffers and pipelines, which the list keeps.
     unsafe {
         t.bind(l, None, &[(ROOT_WRITTEN + 2, own.GetGPUVirtualAddress()), (ROOT_WRITTEN + 4, rooms.gpu()), (ROOT_WRITTEN + 5, nearest.gpu())]);
+        l.SetComputeRoot32BitConstant(ROOT_CONSTANTS, places::entries(&[(rooms.len, 4), (nearest.len, 4)], 32768), places::C_ENTRIES);
         l.SetPipelineState(&t.vote);
         l.Dispatch(PROBES as u32 / 64, 1, 1);
     }
@@ -262,6 +266,7 @@ pub(crate) fn summed(list: &HostList, state: &mut State, views: &Views) {
     // SAFETY: an open list; live buffers and pipelines, which the list keeps.
     unsafe {
         t.bind(l, None, &[(ROOT_WRITTEN, kept.gpu()), (ROOT_WRITTEN + 2, t.own.GetGPUVirtualAddress())]);
+        l.SetComputeRoot32BitConstant(ROOT_CONSTANTS, places::entries(&[(kept.len, 56)], 32768), places::C_ENTRIES);
         l.SetPipelineState(&t.sum);
         l.Dispatch(PROBES as u32 / 64, 1, 1);
     }
@@ -611,6 +616,12 @@ pub(super) mod tests {
             }
             card.run();
         };
+        // (Of a title whose buffers were shorter than its list says nothing is written, and nothing told.)
+        run(&t.walk, &records, 8);
+        run(&t.vote, &records, 16);
+        assert!(card.read(&records, 0, 4 * 384).chunks_exact(4).all(|w| w == [7, 0, 0, 0]), "no record past the end");
+        assert_eq!((words(&counts, 4), words(&rooms, 4), words(&nearest, 4)), (vec![0; 4], vec![0; 4], vec![u32::MAX; 4]));
+        entries.set(4);
         run(&t.walk, &records, 8);
         // (Told twice, counted once.)
         run(&t.vote, &records, 16);

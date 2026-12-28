@@ -15,18 +15,27 @@ cbuffer Told : register(b0)
     uint kept_there;        // the light by place is kept in this run; for `ask`: a mirror has just come into view; when a picture is looked at: its depth and view are bound
     uint side;              // whose picture is looked at: 0 the mirror's, 1 the camera's; for `fill`: 1 behind the filter, 0 behind the last step
 };
-ByteAddressBuffer listed : register(t0);        // the title's probes: cell, tile; for `turned` its table, a word a cell; when a picture is looked at, its view
-ByteAddressBuffer grid : register(t1);          // the title's frame constants; for the mirror's picture, where it is drawn from
-ByteAddressBuffer args : register(t2);          // that list's arguments: eight groups a probe (behind the last step one); for the mirror's picture, its view's ways
-ByteAddressBuffer thing_records : register(t3);
-ByteAddressBuffer object_records : register(t4);
-ByteAddressBuffer openings : register(t5);      // `crate::portals::Portal::record`
-ByteAddressBuffer exposure : register(t6);
-RWByteAddressBuffer own : register(u0);
-RWByteAddressBuffer counts : register(u1);      // behind the title's last step: what a probe gives a surface of each way (`write_even`)
-RWByteAddressBuffer nearest : register(u2);
-RWByteAddressBuffer sky : register(u3);         // what our light keeps (`screenprobes_kept.hlsli`)
-RWByteAddressBuffer grid_seen : register(u7);   // the occupancy grid (`screenprobes_sky.hlsli`)
+// How far each goes in a buffer (`crate::rootbounds`):
+// reach listed in vote: kept_there != 0 ? 52 : 0
+// reach listed in pick: MOST * 8
+// reach listed in turned: FINEST * 4
+// reach listed in fill: SHADED * 8
+// reach grid in vote: kept_there != 0 ? (side == 0 ? 0xcc : 956) : 0
+// reach args in vote: kept_there != 0 && side == 0 ? 0x2d4 : 0
+// reach counts in number: TILES * 4
+// reach counts in fill: side == 1 ? 0 : TILES * 56
+ByteAddressBuffer listed : register(t0);        // the title's probes: cell, tile; for `turned` its table, a word a cell; when a picture is looked at, its view; reach: 0
+ByteAddressBuffer grid : register(t1);          // the title's frame constants; for the mirror's picture, where it is drawn from; reach: 0x56c
+ByteAddressBuffer args : register(t2);          // that list's arguments: eight groups a probe (behind the last step one); for the mirror's picture, its view's ways; reach: 4
+ByteAddressBuffer thing_records : register(t3); // reach: things * thing_stride
+ByteAddressBuffer object_records : register(t4); // reach: objects * object_stride
+ByteAddressBuffer openings : register(t5);      // `crate::portals::Portal::record`; reach: portal_count * 64
+ByteAddressBuffer exposure : register(t6); // reach: side == 0 ? 16 : 0
+RWByteAddressBuffer own : register(u0); // reach: TURNED_AT + FINEST / TURNS * 8
+RWByteAddressBuffer counts : register(u1);      // behind the title's last step: what a probe gives a surface of each way (`write_even`); reach: 0
+RWByteAddressBuffer nearest : register(u2); // reach: TILES * 4
+RWByteAddressBuffer sky : register(u3);         // what our light keeps (`screenprobes_kept.hlsli`); reach: kept_there != 0 ? AIR_AT + 2 * 16384 * 32 : 0
+RWByteAddressBuffer grid_seen : register(u7);   // the occupancy grid (`screenprobes_sky.hlsli`); reach: SEEN_CELLS * 4 + 16
 Texture2D<float4> ids : register(t7);           // which thing a pixel shows, in its last two bytes
 Texture2D<uint2> classes : register(t8);        // the stencil, its value second
 Texture2D<float> depth : register(t9);

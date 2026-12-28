@@ -45,6 +45,10 @@ static const uint LAMP_AT = 256 + 64 * 64 * 16;
 static const uint OPEN_AT = LAMP_AT + 48;
 static const uint OPEN_SUMS = LAMP_AT + 64;
 static const float OPEN_UNIT = 1024;
+// Where what is kept from frame to frame ends (`SKY_BYTES` in `screenprobes.rs`); behind it, where they are asked for, lies what the
+// lamps' pictures let through.
+static const uint SKY_END = 14578320;
+// reach sky in lamp_level: SKY_END + (defined(LAMP_PICTURES) ? 384 * 32 : 0)
 static const uint LAMP_SAMPLES = 1024;
 // The title's diffuse lobe (1/pi)(1 - 0.3378 a) e2 (1 - F) at its mean: a = 0.25, e2 = 1, F = 0.05.
 static const float DIFFUSE = 0.2766;
@@ -313,7 +317,8 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
 #endif
         float3 n = unpack_normal(w.z);
         float3 pos = position(r, pixel, z, size);
-        float3 e = lamp_term_on() ? lamps_at(pos, n, inside, pixel) : 0;
+        float3 e = 0;
+        [branch] if (lamp_term_on()) e = lamps_at(pos, n, inside, pixel);
         float a = (hygiene & HY_LAMP_ALBEDO) != 0 ? dot(saturate(albedo[pixel].rgb), LUMA) : 0;
         if (inside) { si += float4(e, 1); rho.x += a; }
         else { so += float4(e, 1); rho.y += a; }

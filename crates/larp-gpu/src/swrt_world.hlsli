@@ -5,28 +5,36 @@
 // light from there: from the probes about its start, by its direction, as the title's program for rays that meet nothing does.
 //
 // A root signature of its own: the tree at u7 as in the rays' pass, the title's buffers in space 2.
-ByteAddressBuffer world_list : register(t0, space2);    // the title's list: a cell (level in bits 29 to 31) and its tile
-ByteAddressBuffer world_grid : register(t1, space2);    // the frame's constants: the probes' grid, the camera's place at 944
-ByteAddressBuffer world_args : register(t2, space2);    // the title's dispatch: eight groups a probe
-ByteAddressBuffer world_cells : register(t3, space2);   // the word of each cell: its tile, its room, whether it lies in something
-RWByteAddressBuffer world_records : register(u0, space2);
-RWByteAddressBuffer world_counts : register(u1, space2);
-RWByteAddressBuffer world_own : register(u2, space2);   // ours: `WORLD_*`, its head as `swrt_fill.hlsli` has it
-RWByteAddressBuffer world_told : register(u3, space2);
-RWByteAddressBuffer world_hits : register(u4, space2);  // our rooms' rays (`hits` of `swrt_title.hlsli`)
+ByteAddressBuffer world_list : register(t0, space2);    // the title's list: a cell (level in bits 29 to 31) and its tile; reach: max(WORLD_MOST, world_listed) * 8
+ByteAddressBuffer world_grid : register(t1, space2);    // the frame's constants: the probes' grid, the camera's place at 944; reach: 0x734
+ByteAddressBuffer world_args : register(t2, space2);    // the title's dispatch: eight groups a probe; reach: 4
+ByteAddressBuffer world_cells : register(t3, space2);   // the word of each cell: its tile, its room, whether it lies in something; reach: max(title_entries, 1) * 4
+RWByteAddressBuffer world_records : register(u0, space2); // reach: title_entries * 1536
+RWByteAddressBuffer world_counts : register(u1, space2); // reach: title_entries * 4
+RWByteAddressBuffer world_own : register(u2, space2);   // ours: `WORLD_*`, its head as `swrt_fill.hlsli` has it; reach: WORLD_HELD + (world_holds ? WORLD_HELD_SLOTS * WORLD_HELD_BYTES : 0)
+RWByteAddressBuffer world_told : register(u3, space2); // reach: 0x58
+RWByteAddressBuffer world_hits : register(u4, space2);  // our rooms' rays (`hits` of `swrt_title.hlsli`); reach: TITLE_COUNTS
 RWBuffer<uint> world_marks : register(u5, space2);      // a byte a cell: frames it is asked for yet (the title has two, in turns)
 RWBuffer<uint> world_marks_too : register(u6, space2);
 RWTexture2D<float> world_far : register(u7, space2);    // the distances, tiles of eighteen with their border
 Texture2D<float> world_depth : register(t4, space2);    // the same to read
 Texture2D<uint> world_light : register(t5, space2);     // the light behind the title's filter, tiles as those
 
+// reach tree in world_walk, world_settle, world_end: tree_bytes
+// (The camera's rows, and a word a place of the volume.)
+// reach world_list in world_smoke: 0x34
+// reach world_records in world_smoke: SMOKE_MOST * 4
+// reach world_hits in world_clear, world_walk, world_settle: world_marks_open ? 4096 * 32 : 0
+// reach world_hits in world_mirror: 4096 * 32
+// reach world_list in world_mirror: 0x34
+// reach world_args in world_mirror: 12
+// reach world_records in world_mirror: MIRROR_SPREAD + MIRROR_WIDE * MIRROR_HIGH * 16
 static const uint WORLD_MOST = 128;                     // probes a frame
 static const uint WORLD_TALLY = 12480;                  // four words a probe: hits (backs of walls in the high half), those in rooms, no answer, ~ the nearest
 static const uint WORLD_RAYS = WORLD_TALLY + WORLD_MOST * 16;       // three words a ray: surface, room, how far
 static const uint WORLD_TAGS = WORLD_RAYS + WORLD_MOST * 256 * 12;  // which cells hold light of ours: name, frame
 static const uint WORLD_SETS = 4096;                    // of four each
 static const uint WORLD_MARK = 8;
-static const uint WORLD_CELLS = 5 * 32768;            // of all levels: the room there is in the title's table (`CELLS` in `world.rs`)
 #ifdef STREET_RAYS
 // Cells outdoors have ours too (`LARP_SWRT_STREET`): their count in the head.
 static const uint WORLD_OUTDOORS = 44;
@@ -119,6 +127,7 @@ void world_walk(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     uint nth = gid.x / 4, ray = (gid.x & 3) * 64 + gi, level;
     bool on = nth < min(world_args.Load(0) / 8, WORLD_MOST);
     uint2 item = world_list.Load2((on ? nth : 0) * 8);
+    on = on && (item.y & 0xfff) < title_entries;
     item = on ? item : 0;
     uint root = tree.Load(0);
     float3 at = world_place(item.x >> 29, world_cell(item.x, level)), way = world_way(at, uint2(ray & 15, ray >> 4)), face;
@@ -153,6 +162,10 @@ void world_settle(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     if (nth >= probes_now) return;
     uint2 item = world_list.Load2(nth * 8);
     uint tile = item.y & 0xfff, level;
+    if (tile >= title_entries) {
+        if (ray == 0) world_own.Store3(FILL_ROWS + nth * 12, 0);
+        return;
+    }
     uint4 tally = world_own.Load4(WORLD_TALLY + nth * 16);
     uint nearest = ~tally.w, backs = tally.x >> 16;
     tally.x &= 0xffff;
@@ -250,7 +263,7 @@ float3 world_spot(float3 p, uint level, uint2 n) {
 uint world_word(int3 c, uint level, uint2 n) {
     // (Both sides of a choice are worked out, and the table is read without a check of its bounds: outside, its first word.)
     bool off = any(c < 0) || any(c >= int3(n.xx, n.y));
-    uint at = off ? 0 : uint(c.z + int(n.y) * (c.y + int(n.x) * (c.x + int(n.x * level)))), w = world_cells.Load(min(at, WORLD_CELLS - 1) * 4);
+    uint at = off ? 0 : uint(c.z + int(n.y) * (c.y + int(n.x) * (c.x + int(n.x * level)))), w = world_cells.Load(min(at, max(title_entries, 1u) - 1) * 4);
     return off ? ~0u : w;
 }
 

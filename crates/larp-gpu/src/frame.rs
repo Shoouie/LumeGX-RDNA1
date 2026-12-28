@@ -279,6 +279,12 @@ pub(crate) extern "system" fn schedule(
     S_OK
 }
 
+/// A frame begins in a test, which waits for none.
+#[cfg(test)]
+pub(crate) fn pass_for_test() {
+    FRAME.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Frames begun so far (frame waits that ended).
 pub fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)

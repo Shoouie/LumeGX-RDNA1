@@ -163,6 +163,11 @@ pub(crate) fn why_not() -> Option<&'static str> {
 
 /// Whether a card can run their programs: shader model 6.6 and waves of 32 lanes.
 fn walks(caps: &crate::caps::Caps) -> bool {
+    // (The tests' software device: its programs are those for waves of 4, `crate::rootbounds::guard`.)
+    #[cfg(test)]
+    if crate::rootbounds::guard::on() {
+        return true;
+    }
     caps.shader_model >= 0x66 && caps.wave_lanes.is_some_and(|(least, most)| (least..=most).contains(&32))
 }
 
@@ -3091,7 +3096,8 @@ pub(crate) fn catch_due() -> Option<u32> {
     }
     let mut at = lock(&AT);
     let (began, nth) = at.get_or_insert_with(|| (Instant::now(), 0));
-    if began.elapsed() < Duration::from_secs(15) || *nth > catch_frames() {
+    // (A test does not wait.)
+    if began.elapsed() < Duration::from_secs(if cfg!(test) { 0 } else { 15 }) || *nth > catch_frames() {
         return None;
     }
     *nth += 1;

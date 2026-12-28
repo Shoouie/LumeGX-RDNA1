@@ -4178,7 +4178,7 @@ fn view_bias<'a>(
 /// where the host binds it (the 16 bytes at or below its address, [`view_bias`]) to the end of
 /// the host copy `find` gives for it, or of the block of `blocks` it lies in, rounded up to 16.
 /// 0 where it is bound to zeros (`State::root_srv`), which one not on 16 bytes is unless the
-/// program is `biased`.
+/// program is `biased`, and one in a block that got no memory for its copy ([`State::upload_placed`]).
 fn view_end<'a>(
     roots: &[Root],
     blocks: &[UploadBlock],
@@ -4193,7 +4193,7 @@ fn view_end<'a>(
         return 0;
     }
     if let Some(b) = blocks.iter().find(|b| b.start <= address && address - b.start < b.len) {
-        return end_word(address & 15, b.len - (address - b.start), biased);
+        return if b.copy.is_some() { end_word(address & 15, b.len - (address - b.start), biased) } else { 0 };
     }
     find(address).map_or(0, |s| {
         // SAFETY: a live buffer.
@@ -4217,6 +4217,22 @@ fn a_root_view_ends_with_its_copy() {
         assert_eq!(end_word(early, left, true), end, "{early} {left}");
         assert_eq!(end_word(early, left, false), if early == 0 { end } else { 0 }, "{early} {left}");
     }
+}
+
+/// A block of 128 KiB that got no memory: its root view is bound to the 64 KiB of zeros, so nothing may be read past
+/// them, wherever in the block it begins.
+#[test]
+fn a_root_view_in_a_block_with_no_copy_has_no_end() {
+    let start = 1u64 << 40;
+    let blocks = [UploadBlock { start, len: 128 << 10, copy: None }];
+    for into in [0, 4, 16, 65_536, (128 << 10) - 4] {
+        for biased in [true, false] {
+            let end = view_end(&[Root::View(start + into, 0)], &blocks, 0, biased, |_| unreachable!("it lies in the block"));
+            assert_eq!(end, 0, "{into} {biased}");
+        }
+    }
+    // Behind the block it is title memory's again, here with no copy either.
+    assert_eq!(view_end(&[Root::View(start + (128 << 10), 0)], &blocks, 0, true, |_| None), 0);
 }
 
 /// Brings a root shader resource view at `address` in `shadow` up to date
@@ -4646,6 +4662,17 @@ impl State {
             UPLOAD_VIEWS[1].fetch_add(block.len - into, Ordering::Relaxed);
         }
         Some((buffer.clone(), offset + into, gpu + into, block.len - into))
+    }
+
+    /// The block that root view `slot` begins in has its copy from here on, if there is memory for it: before the end of
+    /// the view is told ([`view_end`]), as it is bound to zeros without one. (What is bound afterwards takes that copy.)
+    fn upload_placed(&mut self, list: &HostList, compute: bool, slot: u8) {
+        let Some(&Root::View(address, _)) = self.roots_ref(compute).get(usize::from(slot)) else { return };
+        if self.upload_blocks.iter().any(|b| b.copy.is_none() && b.start <= address && address - b.start < b.len)
+            && self.upload_view(list, address).is_none()
+        {
+            once!("root view: no memory for a block the list handed out, it reads zeros");
+        }
     }
 
     /// Binds the root constant buffer view at `param`: `view`, the title's
@@ -5766,6 +5793,7 @@ impl State {
                                 view_bias(roots, &self.upload_blocks, slot, |a| self.memo.named(a, 1, Asker::ViewBias));
                         }
                         UserWord::End { index, slot, biased } => {
+                            self.upload_placed(list, compute, slot);
                             let roots = if compute { &self.compute } else { &self.graphics };
                             values[index as usize] =
                                 view_end(roots, &self.upload_blocks, slot, biased, |a| self.memo.named(a, 1, Asker::ViewBias));
@@ -8509,6 +8537,9 @@ impl State {
             once!("mesh records: indirect mesh dispatches dropped (no clamp or a layout it does not take)");
             return false;
         };
+        // (The clamp bound its own compute pipeline and root.)
+        self.host_pipeline = Bound::default();
+        self.host_roots[1] = 0;
         laps.lap(crate::census::STEP_R_CLAMP);
         let written = crate::indirect::record_parts(per_part);
         let (Some(dispatch), Some(draw)) = (
@@ -8518,9 +8549,6 @@ impl State {
         ) else {
             return false;
         };
-        // (The clamp bound its own compute pipeline and root.)
-        self.host_pipeline = Bound::default();
-        self.host_roots[1] = 0;
         if !self.bind_mesh_records(list, p, r, &mut laps) {
             return false;
         }
@@ -11006,9 +11034,13 @@ impl State {
         let program = based.and(p.stages.first()).map(|stage| stage.shader.hash.as_str());
         let pieces = program.map_or(1, |hash| crate::indirect::parts_of(hash, crate::dlss::rendered));
         let exempt = program.filter(|_| pieces == 1).and_then(crate::indirect::bounded);
-        let parts = based
-            .filter(|_| pieces > 1)
-            .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        let split = based.filter(|_| pieces > 1);
+        let parts = split.zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        // (As one dispatch it may ask for more groups than the host runs.)
+        if split.is_some() && parts.is_none() {
+            why("no host signature for its parts");
+            return false;
+        }
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -11037,16 +11069,26 @@ impl State {
             {
                 crate::indirect::keep_record(list, which, (&args.buffer, offset), if kind == DISPATCH { 3 } else { 4 });
             }
-            let all = (alone.is_some() || parts.is_none() && kind != MESH && crate::indirect::clamp_all())
-                .then(|| {
-                    let count = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
-                    let (src, spec) = ((&args.buffer, offset), (kind, stride, max));
-                    match alone {
-                        Some(of) => crate::indirect::bound_alone(list, src, count, spec, of),
-                        None => crate::indirect::bound(list, src, count, spec),
-                    }
-                })
-                .flatten();
+            let asked = alone.is_some() || parts.is_none() && kind != MESH && crate::indirect::clamp_all();
+            let run = crate::indirect::run_of(asked, max, || {
+                let count = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+                let (src, spec) = ((&args.buffer, offset), (kind, stride, max));
+                match alone {
+                    Some(of) => crate::indirect::bound_alone(list, src, count, spec, of),
+                    None => crate::indirect::bound(list, src, count, spec),
+                }
+            });
+            let all = match run {
+                crate::indirect::Run::AsMade => None,
+                crate::indirect::Run::Bounded(place) => Some(place),
+                // (No draw and no dispatch of its own was recorded. Marks and the zeroing of the list's budget may be in the
+                // list already; `HostList::card_budget_out` takes the budget back as the list closes.)
+                crate::indirect::Run::LeftOut(reason) => {
+                    crate::indirect::not_bounded(reason, p.stages.first().map_or("-", |stage| stage.shader.hash.as_str()));
+                    why("to be bounded, and could not be");
+                    return false;
+                }
+            };
             let unclamped = parts.is_none() && all.is_none();
             let bounded = if parts.is_some() {
                 crate::indirect::bound_split(list, (&args.buffer, offset), pieces)
@@ -11538,6 +11580,8 @@ mod direct;
 mod flat;
 mod shade;
 pub(crate) use shade::OwnView;
+#[cfg(test)]
+pub(crate) use shade::{set_shade_stand_in, shade_stand_in};
 #[cfg(test)]
 mod again_tests;
 #[cfg(test)]

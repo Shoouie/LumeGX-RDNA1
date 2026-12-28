@@ -35,6 +35,9 @@ pub(super) fn code(k: usize, street: bool) -> &'static [u8] {
     if k == rayweight::OF && rayweight::on() {
         return rayweight::CODE[usize::from(street)];
     }
+    if k == aftercut::OF && aftercut::on() {
+        return aftercut::CODE[usize::from(street)];
+    }
     STREET.iter().find(|s| street && s.0 == k).map_or(CODE[k], |s| s.1)
 }
 
@@ -221,6 +224,15 @@ unsafe impl Sync for Shade {}
 const THE_TITLES: &str = "the title's program over our hits";
 static SHADE_MADE: OnceLock<Option<Shade>> = OnceLock::new();
 
+/// The title's program is taken as made and run, for a test without the title.
+#[cfg(test)]
+pub(super) fn stand_in(device: &ID3D12Device, pass: &Pass) {
+    let code = crate::host::compile("[numthreads(1, 1, 1)] void none() {}", windows::core::s!("none"), windows::core::s!("cs_5_1")).expect("it compiles");
+    let made = crate::pipeline::ours_compute(device, &pass.root, &pass.root_bytes, &code).expect("a pipeline");
+    SHADE_MADE.get_or_init(|| Some(Shade(made)));
+    crate::draw::set_shade_stand_in();
+}
+
 /// The host has made the title's pipeline of `shader`, with `root` (`root_bytes` as serialized): ours is made of the same, once. It is
 /// translated at every start, a tenth of a second; what the driver makes of it, some seconds, is kept with the other pipelines' blobs.
 /// Its name there is of the translated code and the root signature, so another program, switch or translator has another; and a
@@ -249,6 +261,8 @@ fn own_pipeline(device: &ID3D12Device, shader: &crate::pipeline::Shader, root: &
     // It is bound as the title's is, but for the views of ours ([`Passes::views`]).
     let ours = OWN_VIEWS.map(|e| (1, e));
     larp_shader::emit::binds_within(&own, title, &ours).map_err(|e| format!("it binds more than the title's does: {e}"))?;
+    #[cfg(any(test, feature = "diagnostics"))]
+    crate::rootbounds::titles(&own.dxil);
     crate::pipeline::ours_compute(device, root, root_bytes, &own.dxil).map_err(|e| e.to_string())
 }
 
@@ -305,7 +319,13 @@ pub(super) fn ready(device: &ID3D12Device, pass: &Pass, state: &State) -> Option
     if !crate::swrttitle::on() {
         return None;
     }
-    state.shade_pipeline()?;
+    #[cfg(test)]
+    let stands = crate::draw::shade_stand_in();
+    #[cfg(not(test))]
+    let stands = false;
+    if !stands {
+        state.shade_pipeline()?;
+    }
     if !BOUND.lock().unwrap_or_else(|e| e.into_inner()).try_it(crate::frame::current()) {
         return None;
     }
@@ -376,6 +396,8 @@ pub(super) fn due(last: &Mutex<Option<std::time::Instant>>, seconds: u64) -> boo
 
 impl<'a> Frame<'a> {
     pub(super) fn new((passes, shade): (&'static Passes, &'static Shade), state: &'a mut State, again: &'a dyn Fn(), (means, globals, turn): (u64, u64, Option<u32>), slot: D3D12_CPU_DESCRIPTOR_HANDLE, (probes, constants, cube): (u64, u64, Option<&'a Arc<crate::resource::HostTexture>>)) -> Frame<'a> {
+        // (Its readers read [`cloth::CONSTANTS_READ`] bytes, and a root view has no length: fewer are none.)
+        let globals = if constants < super::cloth::CONSTANTS_READ { 0 } else { globals };
         Frame { state, passes, shade, again, means, globals, turn, slot, probes, constants, cube }
     }
 }
@@ -491,10 +513,11 @@ impl Drop for Counted {
         tracing::info!(
             "title light: {} frames lit without the title since the last line; a frame of the last {of}: {} probes ({} at most in one frame since the start, room for {PROBES}), {rays} rays; {} of them end at the title's length on its world probes; {met} met a surface, {lit} of them lit, {dark} dark ({} on things without a room, {} of them given the probe's); {} left the tree, {} without an answer (the tree is not whole there): both dark. \
              Pieces of surfaces: {} of 32768 places taken in rooms, {} in the street's table; {:.2} probes a frame found no place for theirs in rooms (they take the light of those about them), {:.2} in the street. \
-             Card times (LARP_CARD_TIMES=1) are under layer: title light, walk / shade / taken",
-            OTHERWISE.swap(0, Relaxed), each(4), now[24], each(19), each(5), each(7), each(2), each(3), each(27), each(28),
+             {}. Card times (LARP_CARD_TIMES=1) are under layer: title light, walk / shade / taken",
+            OTHERWISE.swap(0, Relaxed), each(4), now[24], once(19), once(5), once(7), once(2), once(3), once(27), once(28),
             // (Few are many here: with a decimal.)
             f64::from(now[25].wrapping_sub(before[25])) / of as f64, f64::from(now[26].wrapping_sub(before[26])) / of as f64,
+            aftercut::said(),
         );
         // (Six bits, round and round.)
         let switches = now[31].wrapping_sub(before[31]) & 63;

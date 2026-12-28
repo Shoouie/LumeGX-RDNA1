@@ -40,6 +40,18 @@ pub(crate) enum OwnView {
     Uav(ID3D12Resource, D3D12_UNORDERED_ACCESS_VIEW_DESC),
 }
 
+/// Whether the title's program is taken as run where ours would be, with nothing dispatched: a test without the title.
+#[cfg(test)]
+static STAND_IN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+pub(crate) fn shade_stand_in() -> bool {
+    STAND_IN.load(std::sync::atomic::Ordering::Relaxed)
+}
+#[cfg(test)]
+pub(crate) fn set_shade_stand_in() {
+    STAND_IN.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 impl State {
     /// The title has just dispatched its cache's light.
     pub(super) fn shade_noted(&mut self) {
@@ -62,6 +74,11 @@ impl State {
         views: &[(u32, OwnView)],
         (signature, args): (&ID3D12CommandSignature, &ID3D12Resource),
     ) -> bool {
+        #[cfg(test)]
+        if shade_stand_in() {
+            self.after_foreign(list);
+            return true;
+        }
         let Some(noted) = self.shade.noted.take() else { return false };
         let Some(p) = crate::pipeline::host_pipeline(noted.pipeline as This) else { return false };
         self.after_foreign(list);

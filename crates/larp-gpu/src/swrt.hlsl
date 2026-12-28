@@ -10,7 +10,13 @@
 #include "screenprobes.hlsl"
 #include "screenprobes_kept.hlsli"
 
-RWByteAddressBuffer tree : register(u7);
+// How far the programs of all these files go in the buffers they share (`crate::rootbounds`): `words` are the probes' rays for most.
+// reach words in swrt_room, swrt_even: probes * 512
+// reach words in swrt_view: (width / 4) * (height / 4) * 8
+// reach words in swrt_rays: count * 32
+// reach sky in swrt_room, swrt_even: SKY_END
+// reach sky in swrt_room_pictures, swrt_room_pictures_small, catch_rays_pictures, catch_air_pictures: SKY_END + 384 * 32
+RWByteAddressBuffer tree : register(u7); // reach: tree_bytes
 // The tree's first bytes (`crate::swrt::tree::Header`): the root's word (0: no tree), triangles, instances, how far about the
 // camera nothing is missing in metres, then the camera the tree's places are about, and a ray's reach in metres.
 #define tree_bytes (unused3 & ~31u)

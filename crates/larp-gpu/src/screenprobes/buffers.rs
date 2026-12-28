@@ -267,7 +267,7 @@ mod tests {
             let (at, bytes) = unsafe { (made.GetGPUVirtualAddress(), made.GetDesc().Width) };
             let name = format!("our light ({:?}): {what}", crate::lighting::now());
             assert_eq!(crate::bufferbook::name_of(made), name);
-            let said = crate::bufferbook::near_waiting(at + 0x1000);
+            let said = crate::bufferbook::near_waiting(at + bytes.next_multiple_of(if bytes > 0x8000 { 0x40000 } else { 0x1000 }));
             assert!(said.contains(&format!("nearest alive buffer below: \"{name}\" {at:#x}+{bytes:#x}")), "{said}");
         }
     }

@@ -14,6 +14,13 @@
 //
 // The buffers here have no end the card knows of, and both sides of a `?:` or an `&&` are worked out whatever the first part says, a
 // load among them: so every place in one is held within it where it is made, not by a question about it.
+// reach words in cloth_pick, cloth_groups, cloth_walk, cloth_take, cloth_mix: CLOTH_HALVES + 2 * CLOTH_HALF
+// reach means in cloth_groups: 24
+// reach means in cloth_walk, cloth_take: CLOTH_GROUPS * (64 * TITLE_RAY + 8)
+// reach means in cloth_mix: probes * 4
+// reach tree in cloth_pick, cloth_walk: tree_bytes
+// reach sky in cloth_mix, cloth_pick, cloth_take, cloth_walk: SKY_END
+// reach globals in cloth_take: 0x72c
 #define cloth words
 static const uint CLOTH_MOST = 2048;
 static const uint CLOTH_RAYS = 8;

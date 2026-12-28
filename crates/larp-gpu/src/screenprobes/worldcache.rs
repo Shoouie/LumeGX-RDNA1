@@ -701,6 +701,16 @@ pub(super) mod tests {
         value: std::cell::Cell<u64>,
     }
 
+    /// What a test's passes may have gone past (`crate::rootbounds`): the test fails by it.
+    impl Drop for Card {
+        fn drop(&mut self) {
+            let faults = crate::rootbounds::faults(Some(&self.list));
+            if !std::thread::panicking() {
+                assert!(faults.is_empty(), "past what is bound: {faults:#?}");
+            }
+        }
+    }
+
     /// The bench gives its device back with all it made, and has one that no other bench shares.
     #[test]
     #[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored the_bench_gives"]
@@ -802,6 +812,7 @@ pub(super) mod tests {
             Card::with(device, D3D12_COMMAND_QUEUE_FLAG_NONE)
         }
         fn with(device: ID3D12Device, flags: D3D12_COMMAND_QUEUE_FLAGS) -> Card {
+            crate::rootbounds::watch(&device);
             // SAFETY: plain creations.
             unsafe {
                 let pass = Pass::new(&device).expect("the pass");
@@ -949,6 +960,7 @@ pub(super) mod tests {
         /// Runs the list; whether it ended within `most` (if not, nothing of the card's may be used any more).
         pub(in crate::screenprobes) fn run_within(&self, most: std::time::Duration) -> bool {
             let started = std::time::Instant::now();
+            assert!(crate::rootbounds::sees(&self.list), "what this list was given was not looked at: that nothing goes past an end is not known");
             // SAFETY: our list, queue and fence; waited for.
             unsafe {
                 self.list.Close().expect("closed");

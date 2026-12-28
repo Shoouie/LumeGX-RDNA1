@@ -328,7 +328,8 @@ pub(super) fn end(list: &HostList, device: &ID3D12Device, pass: &Pass, list7: &I
         views_of(device, pass, cpu, [marks.first(), marks.get(1)], None, Some((&far.texture, &light.texture)));
         let at = |r: &ID3D12Resource| r.GetGPUVirtualAddress();
         let views = [(ROOT_TREE, at(tree)), (ROOT_READ + 1, globals), (ROOT_READ + 3, cells.gpu()), (ROOT_WRITTEN + 2, at(&t.own)), (ROOT_WRITTEN + 4, at(hits))];
-        t.bind(l, (&pass.heap_of(table), table), &views, (now as u32, crate::swrt::told_of(bytes) & !31));
+        // (The table's own end, not that of this frame's grid: it may be of a frame before, when the grid had fewer levels.)
+        t.bind(l, (&pass.heap_of(table), table), &views, (now as u32, crate::swrt::told_of(bytes) & !31, 0, places::entries(&[(cells.len, 4)], CELLS)));
         l.SetPipelineState(&t.end);
         l.ExecuteIndirect(&pass.trace.dispatch, 1, &pass.trace.args, 0, None, 0);
     }
@@ -565,6 +566,9 @@ mod tests {
             let m = (v / 2f32.powi(e - 9)) as u32;
             m | m << 9 | m << 18 | ((e + 15) as u32) << 27
         };
+        // (What the title's buffers have: of probes, and for the last step of cells.)
+        let entries = std::cell::Cell::new([0u32, 256]);
+        let listed = std::cell::Cell::new(0u32);
         let lights = [4.0f32, 1000.0, 0.25, 64.0];
         let picture: Vec<u32> = (0..18 * 72).map(|k| e5(lights[k % 72 / 18])).collect();
         let light = card.texture(72, 18, DXGI_FORMAT_R32_UINT, 4, &bytes(&picture), false);
@@ -596,6 +600,12 @@ mod tests {
             }
             card.run();
         };
+        // Of a title whose buffers were shorter than its list says nothing is written, and nothing told.
+        let short = own(());
+        run(&short, None, &[(&t.clear, 2), (&t.walk, 32), (&t.settle, 32)]);
+        assert!(card.read(&records, 0, 4 * 1536).chunks_exact(4).all(|w| w == [7, 0, 0, 0]), "no record past the end");
+        assert_eq!((words(&counts, 4), words(&short, 48 + 12)[48..].iter().all(|&w| w == 0)), (vec![0; 4], true));
+        entries.set([4, 256]);
         run(&ours, None, &[(&t.clear, 2), (&t.walk, 32), (&t.settle, 32)]);
 
         let far_now = halves(&card, &far, 72, 18);
@@ -710,6 +720,12 @@ mod tests {
             run(own, Some(&h), &[(&t.end, 1)]);
             words(&h, 64 * 12)
         };
+        // A table of a frame before with no room for the level the grid has now (its 8 x 8 x 4 cells): it is not read, every ray stays.
+        entries.set([4, 255]);
+        assert_eq!(look(&ours), hits[..64 * 12]);
+        entries.set([4, 256]);
+        let counted = |o: &ID3D12Resource| words(o, 8)[5];
+        assert_eq!(counted(&ours), 0);
         let ends = look(&ours);
         let mut ended = 0;
         for (i, m) in met.iter().enumerate() {

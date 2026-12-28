@@ -123,6 +123,10 @@ mod largegrid;
 mod places;
 mod rays;
 mod rayweight;
+#[cfg(test)]
+mod rootrun;
+#[cfg(test)]
+pub(crate) use rootrun::{a_device_of_its_own, compile_all};
 mod score;
 mod simple;
 /// The stops the simple light takes off the title's exposure in a room by day (`crate::exposure`).
@@ -400,7 +404,10 @@ struct Words {
 
 impl Words {
     fn gpu(&self) -> u64 {
-        self.shadow.gpu(self.address)
+        let at = self.shadow.gpu(self.address);
+        #[cfg(any(test, feature = "diagnostics"))]
+        let at = crate::rootbounds::told(at, self.len);
+        at
     }
 }
 
@@ -1376,6 +1383,15 @@ fn buffer_for(device: &ID3D12Device, what: &str, bytes: u64) -> windows::core::R
     Ok(made)
 }
 
+/// The bytes of the buffer bound for the root views a pass leaves out. No pass is to read one, and `crate::rootreads` holds the
+/// programs to it; but a root view has no end, and what such a read met behind 256 bytes was, on some days, nobody's memory, which
+/// costs the card. So it is as long as the furthest a program of ours reckons a place without what it was made for: the vehicles'
+/// shade a tile a row of the tallest picture there can be ([`histfill`]), and the title's 384 lamps of 512 bytes.
+const SPARE_BYTES: u64 = {
+    let (rows, lamps) = (80 + 8 * (D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION as u64 + 1), 384 * 512);
+    (if rows > lamps { rows } else { lamps }).next_multiple_of(65536)
+};
+
 impl Pass {
     #[cfg(test)]
     fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
@@ -1478,7 +1494,7 @@ impl Pass {
             let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             let cpu = views.GetCPUDescriptorHandleForHeapStart().ptr;
             let gpu = views.GetGPUDescriptorHandleForHeapStart().ptr;
-            let spare = buffer_for(device, "spare for views a pass leaves out", 256)?;
+            let spare = buffer_for(device, "spare for views a pass leaves out", SPARE_BYTES)?;
             let sky_mean = buffers::keeps(device)?;
             let whole = !buffers::by_need();
             let exits = if miss_exits() && whole { Some(buffers::counted(device, buffers::EXIT, EXITS_BYTES)?) } else { None };
@@ -1731,6 +1747,9 @@ fn traced_pass(
     // A camera cut since the last trace: the colour kept is of the view before it (and lit by its probes).
     let gap = trace_gap();
     let cut = begun || ((cut_reset() || simple::on()) && CUT.swap(false, Relaxed)) || (robust() && gap > GAP_CUT);
+    if cut {
+        aftercut::cut(if begun { aftercut::By::Light } else if robust() && gap > GAP_CUT { aftercut::By::Gap } else { aftercut::By::Picture });
+    }
     // The trace's camera, and whether it only reads the kept state (away from the main view).
     let eye = if crate::swrt::on() || robust() || sky::occ_wanted() || simple::on() { t.globals.as_ref().and_then(eye_of) } else { None };
     static MAIN: Mutex<MainEye> = Mutex::new(MainEye { at: None, away: 0 });

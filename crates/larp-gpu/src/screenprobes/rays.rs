@@ -319,6 +319,7 @@ fn keep(list: &HostList, device: &ID3D12Device, pass: &Pass, rays: &Rays, list7:
         of_figure(5, FIGURE_ARGS[0]);
         wait(list7, SHADED, SHADED);
         l.SetPipelineState(title.map_or(&rays.cache[3], |t| &t.settle));
+        l.SetComputeRoot32BitConstant(P_G4, aftercut::frame(), aftercut::G4_CUT);
         // (The street's table lies behind the rooms' for this pass.)
         l.Dispatch(if title.is_some() && crate::swrtstreet::on() { 2 * PIECES } else { PIECES }, 1, 1);
         if let Some(f) = figure {
@@ -1774,15 +1775,29 @@ mod tests {
     #[test]
     fn a_lamp_goes_off_and_a_turn_is_none() {
         let _one = crate::softdevice::one();
-        a_lamp_goes_off(super::super::worldcache::tests::Card::software(), 500);
+        a_lamp_goes_off(super::super::worldcache::tests::Card::software(), 500, false);
     }
     /// The same on the card.
     #[test]
     #[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored the_card_sees_a_lamp_go_off"]
     fn the_card_sees_a_lamp_go_off() {
-        a_lamp_goes_off(super::super::worldcache::tests::Card::new(), 1500);
+        a_lamp_goes_off(super::super::worldcache::tests::Card::new(), 1500, false);
     }
-    fn a_lamp_goes_off(card: super::super::worldcache::tests::Card, still: usize) {
+    /// After a camera cut (`aftercut`), with probes that stand on another pixel of their tile in every frame, as the title's do: a wall
+    /// that comes back with another light on a part of it is right within some frames; and a far wall in a black room with one small far
+    /// lamp, in view for ten seconds, is as even as without the switch.
+    #[test]
+    fn after_a_cut_a_wall_has_its_light_of_now() {
+        let _one = crate::softdevice::one();
+        a_lamp_goes_off(super::super::worldcache::tests::Card::software(), 0, true);
+    }
+    /// The same on the card.
+    #[test]
+    #[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored the_card_after_a_cut"]
+    fn the_card_after_a_cut() {
+        a_lamp_goes_off(super::super::worldcache::tests::Card::new(), 0, true);
+    }
+    fn a_lamp_goes_off(card: super::super::worldcache::tests::Card, still: usize, after_a_cut: bool) {
         static TITLE: [&[u8]; 5] = [
             include_bytes!(concat!(env!("OUT_DIR"), "/cache_pick_title.dxil")),
             include_bytes!(concat!(env!("OUT_DIR"), "/cache_list.dxil")),
@@ -1794,6 +1809,8 @@ mod tests {
             eprintln!("built without a dxc; skipped");
             return;
         }
+        // (Tiles of a pixel, or of sixteen with the probe on another of them in each frame.)
+        const TILE: u32 = 16;
         const BYTES: usize = 6 << 20;
         const SWITCH_AT: u64 = BYTES as u64 - 262_144 - 4;
         const PROBES: u32 = 48 * 32;
@@ -1804,6 +1821,8 @@ mod tests {
         at(&mut camera, 8, &[0.1, 0.0]);
         at(&mut camera, 16, &[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0]);
         at(&mut camera, 68, &[48.0, 32.0]);
+        let mut camera_of_tiles = camera.clone();
+        at(&mut camera_of_tiles, 68, &[48.0 * TILE as f32, 32.0 * TILE as f32]);
         // Two walls, forty metres apart: the camera looks at one or the other.
         let eyes = [100.1f32, 140.1].map(|x| {
             let mut globals = vec![0u32; 256];
@@ -1814,6 +1833,10 @@ mod tests {
         let stencil = card.texture(48, 32, DXGI_FORMAT_R32G32_UINT, 8, &bytes(&(0..PROBES).flat_map(|_| [0, 8]).collect::<Vec<u32>>()), false);
         // SAFETY: a slot of the pass's heap; a live texture.
         unsafe { card.device.CreateShaderResourceView(&stencil, Some(&srv(DXGI_FORMAT_R32G32_UINT, 0)), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + card.pass.step as usize }) };
+        let tiles_stencil = card.texture(48 * TILE, 32 * TILE, DXGI_FORMAT_R32G32_UINT, 8, &bytes(&[0, 8].repeat((PROBES * TILE * TILE) as usize)), false);
+        let (cpu_of_tiles, table_of_tiles) = card.pass.table(&card.device);
+        // SAFETY: as above.
+        unsafe { card.device.CreateShaderResourceView(&tiles_stencil, Some(&srv(DXGI_FORMAT_R32G32_UINT, 0)), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_of_tiles + card.pass.step as usize }) };
         let e5 = |v: f32| -> u32 { (v * 32.0) as u32 * (1 | 1 << 9 | 1 << 18) | 19 << 27 };
         let light = |w: u32| (w & 511) as f32 * 2f32.powi((w >> 27) as i32 - 24);
         // What the rays bring from a wall of such light: a probe's as a whole half to one and a half times it, by the frame too.
@@ -1842,19 +1865,31 @@ mod tests {
             from: u32,
             times: u32,
             due: u32,
+            // How far the probes' light lies from its mean (the root of the mean square), over that mean.
+            spread: f32,
         }
-        let run = |frames: &[Frame], fill: u32, rays: &[ID3D12Resource]| -> Vec<Has> {
+        // Probes that move, so far off; whether the program is that of `aftercut`; and the frames a cut's sign is up in, for either program.
+        struct Cuts<'a> {
+            away: f32,
+            program: bool,
+            told: &'a [usize],
+        }
+        let cutting = crate::pipeline::ours_compute(&card.device, &card.pass.root, &card.pass.root_bytes, aftercut::CODE[0]).expect("the program");
+        let run_cut = |frames: &[Frame], fill: u32, rays: &[ID3D12Resource], cuts: Option<&Cuts>| -> Vec<Has> {
+            let (cpu, table) = if cuts.is_some() { (cpu_of_tiles, table_of_tiles) } else { (cpu, table) };
+            let side = if cuts.is_some() { TILE } else { 1 };
             let lights = [1.0f32, 4.0];
             let on = lights.map(brings);
             let off = lights.map(|l| brings(l * 0.25));
             let (tree, sky, target) = (card.buffer(&vec![0u8; BYTES]), card.buffer(&vec![0u8; SKY_BYTES as usize]), card.buffer(&vec![0u8; PROBES as usize * 512]));
             let fixed = [
-                (P_CAMERA, card.buffer(&bytes(&camera))),
+                (P_CAMERA, card.buffer(&bytes(if cuts.is_some() { &camera_of_tiles } else { &camera }))),
                 (P_RECORDS, card.buffer(&bytes(&records(if rays.is_empty() { 2.5 } else { 12.0 })))),
                 (P_SKY, sky.clone()),
                 (worldcache::P_TARGET, tree.clone()),
                 (P_WORDS, target.clone()),
             ];
+            let (mut signs, start) = (aftercut::Cuts::NONE, std::time::Instant::now());
             frames
                 .iter()
                 .enumerate()
@@ -1871,20 +1906,42 @@ mod tests {
                         card.list.CopyBufferRegion(&sky, 2048 + 52, &clock, 0, 4);
                     }
                     card.run();
+                    // (Read by the card until the list has run.)
+                    let stand = cuts.map(|c| {
+                        let at = |p: u32| {
+                            let mut h = (p << 12 ^ frame as u32).wrapping_mul(0x9e37_79b1);
+                            h = (h ^ h >> 15).wrapping_mul(0x85eb_ca77);
+                            [p % 48 * TILE + (h >> 8) % TILE, p / 48 * TILE + (h >> 20) % TILE]
+                        };
+                        card.input(&bytes(&(0..PROBES).flat_map(|p| [at(p)[0] | at(p)[1] << 13, c.away.to_bits(), 128 | 128 << 8 | 255 << 16]).collect::<Vec<u32>>()))
+                    });
                     // SAFETY: as above.
                     unsafe {
                         let at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + (rayweight::SLOT * card.pass.step) as usize };
                         card.device.CreateShaderResourceView(exposure.as_ref(), Some(&srv(rayweight::FORMAT, 0)), at);
                         let mut views: Vec<(u32, u64)> = fixed.iter().map(|b| (b.0, b.1.GetGPUVirtualAddress())).collect();
+                        if let Some(stand) = &stand {
+                            views.retain(|v| v.0 != P_RECORDS);
+                            views.push((P_RECORDS, stand.GetGPUVirtualAddress()));
+                        }
                         views.push((P_GLOBALS, eyes[wall].GetGPUVirtualAddress()));
                         views.push((P_K_NOW, scale.GetGPUVirtualAddress()));
                         bind(&card.list, &card.pass, table, &views);
                         let mut c = [0u32; CONSTANTS as usize];
-                        (c[0], c[C_LAMPS as usize], c[2], c[3], c[4], c[7], c[12], c[18]) = (frame as u32, 320, 48, 32, PROBES, 1, 8, 1);
+                        (c[0], c[C_LAMPS as usize], c[2], c[3], c[4], c[7], c[12], c[18]) = (frame as u32, 320, 48 * side, 32 * side, PROBES, 1, 8, 1);
                         c[C_BYTES as usize] = BYTES as u32;
+                        // (Fifty frames a second.)
+                        let now = start + std::time::Duration::from_millis(20 * frame as u64);
+                        if cuts.is_some_and(|c| c.told.contains(&frame)) {
+                            signs.told(frame as u32, now, aftercut::By::Picture);
+                            c[24] = HY_RESET;
+                        }
+                        let told = signs.counts(now);
                         card.list.SetComputeRoot32BitConstants(P_CONSTANTS, CONSTANTS, c.as_ptr().cast(), 0);
                         card.list.SetComputeRoot32BitConstant(P_G4, fill, G4_FILL);
+                        card.list.SetComputeRoot32BitConstant(P_G4, told, aftercut::G4_CUT);
                         for (pso, groups) in made.iter().zip([PROBES.div_ceil(64), PROBES.div_ceil(64), 2048, PIECES, PROBES]) {
+                            let pso = if cuts.is_some_and(|c| c.program) && std::ptr::eq(pso, &made[3]) { &cutting } else { pso };
                             card.list.SetPipelineState(if eye.is_some() && std::ptr::eq(pso, &made[2]) { &weighed } else { pso });
                             card.list.Dispatch(groups, 1, 1);
                             card.uav_barrier();
@@ -1895,17 +1952,90 @@ mod tests {
                     let goal = lights[wall] * if lit { 1.0 } else { 0.25 } / k;
                     let mut over: Vec<f32> = has.chunks_exact(512).map(|p| p.chunks_exact(8).map(|b| light(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))).sum::<f32>() / 64.0 / goal).collect();
                     over.sort_by(f32::total_cmp);
+                    let mean = over.iter().sum::<f32>() / over.len() as f32;
+                    let spread = (over.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / over.len() as f32).sqrt() / mean.max(1e-6);
                     let mid = over[over.len() / 2];
                     let ends = [over[over.len() / 20], over[over.len() * 19 / 20]];
                     let worst = if (ends[1] - 1.0).abs() > (ends[0] - 1.0).abs() { ends[1] } else { ends[0] };
                     let word = |at: u64| u32::from_le_bytes(card.read(&tree, at, 4).try_into().expect("a word"));
-                    Has { mid, worst, from: word(SWITCH_AT) & 0xf_ffff, times: word(SWITCH_AT - 4) >> 26, due: word(SWITCH_AT - 60 + 40) }
+                    Has { mid, worst, from: word(SWITCH_AT) & 0xf_ffff, times: word(SWITCH_AT - 4) >> 26, due: word(SWITCH_AT - 60 + 40), spread }
                 })
                 .collect()
         };
+        let run = |frames: &[Frame], fill: u32, rays: &[ID3D12Resource]| run_cut(frames, fill, rays, None);
         let near = |v: f32, by: f32| (v - 1.0).abs() < by;
         // (Fifty frames a second in thirtieths.)
         let clock = |f: usize| 1000.0 + f as f32 * 0.6;
+        if after_a_cut {
+            // A cut to the other wall and one back, each told a frame late. A fifth of the first wall has another light then than when it was
+            // last seen: too little for a switch.
+            let there_and_back: Vec<Frame> = (0..260).map(|f| (usize::from((60..160).contains(&f)), true, clock(f), None)).collect();
+            for (then, name) in [(4.0f32, "darker"), (0.25, "brighter")] {
+                let parts = |part: f32, level: f32| -> Vec<ID3D12Resource> {
+                    (0..7u32)
+                        .map(|k| card.input(&bytes(&(0..PROBES).flat_map(|p| [e5(level * if p % 48 < 10 { part } else { 1.0 } * (0.8 + 0.4 * ((p * 37 + k * 101) % 64) as f32 / 63.0)), 1f32.to_bits()].repeat(64)).collect::<Vec<u32>>())))
+                        .collect()
+                };
+                let looks = [parts(then, 1.0), parts(1.0, 4.0), parts(1.0, 1.0)];
+                let rays: Vec<ID3D12Resource> = (0..260).map(|f| looks[if f < 60 { 0 } else if f < 160 { 1 } else { 2 }][f % 7].clone()).collect();
+                for away in [4.0f32, 10.0] {
+                    let of = |program: bool, told: &[usize]| run_cut(&there_and_back, 0, &rays, Some(&Cuts { away, program, told }));
+                    let (steps, once) = (of(false, &[61, 161]), of(true, &[61, 161]));
+                    let line = |has: &[Has]| [0, 1, 2, 4, 8, 12, 20, 30, 50, 80].map(|k| format!("{k}: {:.2}", has[160 + k].worst)).join("  ");
+                    let right = |has: &[Has]| (160..260).find(|&f| has[f..].iter().all(|h| near(h.mid, 0.15) && near(h.worst, 0.25))).map_or(100, |f| f - 160);
+                    println!("a fifth of a wall {away} m off comes back {name}, that part over what it should be\n  in steps: {}\n  after a cut: {}\n  right after {} frames in steps, {} with it", line(&steps), line(&once), right(&steps), right(&once));
+                    assert!(right(&once) * 2 <= right(&steps));
+                    // A cut nobody tells of is as before.
+                    let (missed, before) = (of(true, &[]), of(false, &[]));
+// (Which probe has its turn hangs on the order of the card's threads: over all frames.)
+                    let apart = missed.iter().zip(&before).map(|(a, b)| (a.worst - b.worst).abs()).sum::<f32>() / before.len() as f32;
+                    println!("  with it and no word of the cut: {apart:.3} from the light in steps, a frame");
+                    assert!(apart < 0.05, "without a word of a cut nothing changes");
+                }
+            }
+            // One small far lamp in a black room, seen from far off for ten seconds and more: a hundredth of the ways end on it. Each frame has
+            // rays of its own. A cut is told of in the second second, though there was none: in one frame, or in ten on end.
+            let mut seed = 0x9e37_79b9u32;
+            let looks: Vec<ID3D12Resource> = (0..61)
+                .map(|_| {
+                    let mut one = || {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 17;
+                        seed ^= seed << 5;
+                        if (seed >> 8) as f32 / 16_777_216.0 < 0.01 { fine(10.0) } else { 0 }
+                    };
+                    card.input(&bytes(&(0..PROBES * 64).flat_map(|_| [one(), 1f32.to_bits()]).collect::<Vec<u32>>()))
+                })
+                .collect();
+            let stand: Vec<Frame> = (0..660).map(|f| (0, true, clock(f), None)).collect();
+            for away in [4.0f32, 12.0] {
+                let of = |program: bool, told: &[usize]| run_cut(&stand, 0, &looks, Some(&Cuts { away, program, told }));
+                let calm = [false, true].map(|program| of(program, &[]));
+                let spread = |has: &[Has], of: std::ops::Range<usize>| has[of.clone()].iter().map(|h| h.spread).sum::<f32>() / of.len() as f32;
+                let rows = [60..110, 110..160, 160..260, 260..310, 310..660];
+                let said = |has: &[Has]| rows.clone().map(|r| format!("{:.1} %", 100.0 * spread(has, r))).join(", ");
+                println!("one small far lamp, a black room, a wall {away} m off: spread in the first second after a cut that was none, the next, the two after, the fifth, and the seven from there on");
+                let held: Vec<usize> = (60..70).collect();
+                let mut firsts = Vec::new();
+                for (name, told) in [("in one frame", &[60][..]), ("in ten frames on end", &held)] {
+                    let (without, with) = (of(false, told), of(true, told));
+                    println!("  told {name}\n    without: {}\n    with it: {}", said(&without), said(&with));
+                    for r in &rows[..3] {
+                        let (a, b) = (spread(&without, r.clone()), spread(&with, r.clone()));
+                        assert!(b <= 1.5 * a, "told {name}, frames {r:?}: {b} against {a}");
+                    }
+                    firsts.push(spread(&with, 60..110));
+                    let (a, b) = (spread(&without, 260..660), spread(&with, 260..660));
+                    assert!((b / a - 1.0).abs() < 0.05, "told {name}, after its four seconds it is as even: {a}, {b}");
+                }
+                // (Were each frame of it a cut, four metres off it would be a fifth more.)
+                assert!(firsts[1] <= 1.1 * firsts[0], "a sign that stays up is one cut: {firsts:?}");
+                let [a, b] = calm.each_ref().map(|h| spread(h, 160..660));
+                println!("  ten seconds without any cut: {:.1} % without, {:.1} % with it", 100.0 * a, 100.0 * b);
+                assert!((b / a - 1.0).abs() < 0.02, "standing still it is as even: {a}, {b}");
+            }
+            return;
+        }
         // A turn, at once and slowly: from the bright wall to the dark one and back, over and over.
         let turn: Vec<Frame> = (0..240).map(|f| (if f < 120 { f / 60 } else { f / 12 % 2 }, true, clock(f), None)).collect();
         for (f, h) in run(&turn, 0, &[]).iter().enumerate() {

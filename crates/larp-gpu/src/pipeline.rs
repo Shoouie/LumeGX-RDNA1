@@ -1200,6 +1200,8 @@ pub(crate) fn ours_compute(
     code: &[u8],
 ) -> windows::core::Result<windows::Win32::Graphics::Direct3D12::ID3D12PipelineState> {
     use windows::Win32::Graphics::Direct3D12::*;
+    #[cfg(any(test, feature = "diagnostics"))]
+    let _ours = crate::rootbounds::ours();
     let name = blobs::name("ours compute", root_bytes, &[code], "");
     blobs::pipeline(&name, "compute", |cached| {
         // SAFETY: the description points at live code, our root signature

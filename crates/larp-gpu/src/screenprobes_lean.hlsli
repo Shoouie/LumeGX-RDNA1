@@ -9,6 +9,11 @@
 // (Tried: the rays left put in a list and marched 64 a group. The march then takes 0.39 of the steps and not 0.48, but the
 // pass that lists them and the second set-up cost more than that on a card.)
 // In the words of `sky` that nothing else reads: a word a row, then the table.
+// reach words in exits_near: ((width + 1) / 2) * ((height + 1) / 2) * 4
+// reach sky in view_rows, rows_table, exits_near, cache_fill_mean: SKY_END
+// reach words in cache_fill_mean: (wc_store_bits & WC_READ) != 0 ? WC_HEAD + 272 : 0
+// reach lamp_colours in cache_fill_mean: (wc_store_bits & WC_READ) != 0 ? 0x740 : 0
+// reach means in cache_fill_mean: probes * 4
 static const uint ROWS_AT = 16384;
 static const uint ROWS_TABLE_AT = ROWS_AT + 128;
 

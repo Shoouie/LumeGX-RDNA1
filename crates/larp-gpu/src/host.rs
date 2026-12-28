@@ -2964,7 +2964,13 @@ fn say_features(caps: &crate::caps::Caps, native_half: bool, rdna2: bool) {
 /// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
 /// default adapter if `IDXGIFactory6` enumeration yields none.
 pub(crate) unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
-    unsafe { pick_host_device() }.map(|(device, _)| device)
+    let device = unsafe { pick_host_device() }.map(|(device, _)| device);
+    // (Before a root signature of ours is made.)
+    #[cfg(any(test, feature = "diagnostics"))]
+    if let Ok(device) = &device {
+        crate::rootbounds::watch_host(device);
+    }
+    device
 }
 
 /// The card a run uses (`larp adapter`).
@@ -5200,9 +5206,9 @@ cbuffer Span : register(b0) {
     uint out_at;
     uint compare;
 };
-StructuredBuffer<uint> now : register(t0);
-RWStructuredBuffer<uint> hashes : register(u0);
-RWStructuredBuffer<uint> differs : register(u1);
+StructuredBuffer<uint> now : register(t0); // reach: (size + 15) / 16 * 16
+RWStructuredBuffer<uint> hashes : register(u0); // reach: (first + pieces) * 16
+RWStructuredBuffer<uint> differs : register(u1); // reach: compare != 0 ? out_at + pieces * 4 : 0
 groupshared uint4 part[64];
 [numthreads(64, 1, 1)]
 void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
@@ -5359,10 +5365,10 @@ cbuffer Span : register(b0) {
     uint slots;    // slots of `fetched`
     uint groups;   // groups dispatched
 };
-StructuredBuffer<uint> now : register(t0);
-RWStructuredBuffer<uint> differs : register(u0);
-RWStructuredBuffer<uint> table : register(u1);
-RWStructuredBuffer<uint> fetched : register(u2);
+StructuredBuffer<uint> now : register(t0); // reach: (size + 15) / 16 * 16
+RWStructuredBuffer<uint> differs : register(u0); // reach: out_at + pieces * 4
+RWStructuredBuffer<uint> table : register(u1); // reach: 4 + out_at + pieces * 4
+RWStructuredBuffer<uint> fetched : register(u2); // reach: slots * SLOT
 groupshared uint ticket;
 [numthreads(64, 1, 1)]
 void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
@@ -10046,6 +10052,8 @@ impl Host {
         // SAFETY: the blob's own bytes.
         unsafe {
             let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+            #[cfg(any(test, feature = "diagnostics"))]
+            crate::rootbounds::compiled(source, "main", "cs_5_1", bytes);
             let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 CS: D3D12_SHADER_BYTECODE {
@@ -10110,6 +10118,8 @@ impl Host {
             // SAFETY: the blob's own bytes.
             unsafe {
                 let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+                #[cfg(any(test, feature = "diagnostics"))]
+                crate::rootbounds::compiled(CARD_FETCH, "main", "cs_5_1", bytes);
                 let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&root),
                     CS: D3D12_SHADER_BYTECODE {
@@ -11384,6 +11394,20 @@ impl Host {
         unsafe {
             self.queues[queue].GetClockCalibration(&mut card, &mut ours).ok()?;
             Some((card, self.queues[queue].GetTimestampFrequency().ok()?))
+        }
+    }
+
+    /// Waits until the card has run all that was sent to the first queue.
+    #[cfg(test)]
+    pub(crate) fn finish_for_test(&self) {
+        // SAFETY: a fence of our own on a live queue.
+        unsafe {
+            let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence");
+            self.queues[crate::queues::GRAPHICS].Signal(&fence, 1).expect("signalled");
+            while fence.GetCompletedValue() < 1 {
+                self.device.GetDeviceRemovedReason().expect("the device stays");
+                std::thread::yield_now();
+            }
         }
     }
 

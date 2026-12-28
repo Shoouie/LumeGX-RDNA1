@@ -82,6 +82,9 @@ bool in_an_opening(uint k, float3 s) {
 
 // A group a probe slot, a thread a texel. By full day outside each four threads look one way, somewhere else within it each
 // frame; otherwise the light of the air about the surface.
+// reach means in simple_probes: probes * 4
+// reach flags in simple_probes: probes * 2
+// reach sky in simple_probes: SKY_END
 [numthreads(8, 8, 1)]
 void simple_probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_GroupIndex)
 {

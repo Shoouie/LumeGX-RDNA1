@@ -78,13 +78,21 @@ float3 sun_held(float3 c, float most) {
     float l = dot(c, float3(0.2126, 0.7152, 0.0722));
     return l > most ? c * (most / l) : c;
 }
+// How far a program goes in a root buffer (`crate::rootbounds`, which holds it to what is bound): at the buffer's own line, or by
+// program where it goes elsewhere in it and for every program of another file that writes.
+// reach words in fill: count * 4 + (width != 0 ? 4 : 0)
+// reach words in trace: (hygiene & (HY_FILTER1 | HY_FILTER2)) != 0 ? probes * 512 : 0
+// reach words in trace_groups: 36
+// reach words in filter: probes * 512
+// reach words in reflect_exits: ((width + 1) / 2) * ((height + 1) / 2) * 4
+// reach sky in trace_frame, trace_lists: SKY_END
 RWByteAddressBuffer words : register(u0);
 RWTexture2D<uint> image : register(u1);
 RWTexture2D<float4> history : register(u2);
-RWByteAddressBuffer records : register(u3);
-RWByteAddressBuffer means : register(u4);
-RWByteAddressBuffer flags : register(u5);
-RWByteAddressBuffer sky : register(u6);
+RWByteAddressBuffer records : register(u3); // reach for all: probes * 12
+RWByteAddressBuffer means : register(u4); // reach: probes * 4
+RWByteAddressBuffer flags : register(u5); // reach: probes * 2
+RWByteAddressBuffer sky : register(u6); // reach: SKY_END
 Texture2D<float> depth : register(t0);
 Texture2D<uint2> stencil : register(t1);
 // The player's figure (stencil bits 0 and 6 without 1). With the sky term or the openings (the set's sky term,
@@ -93,15 +101,15 @@ Texture2D<uint2> stencil : register(t1);
 // neither shades the room nor sets its level.
 bool figure_of(uint g) { return (g4_word & 3u) != 0 && (g & 0x43u) == 0x41u; }
 bool figure_at(int2 at) { return has_stencil != 0 && figure_of(stencil[at].g); }
-ByteAddressBuffer camera : register(t2);
-ByteAddressBuffer k_now : register(t3);
-ByteAddressBuffer k_before : register(t4);
+ByteAddressBuffer camera : register(t2); // reach: 76
+ByteAddressBuffer k_now : register(t3); // reach: 16
+ByteAddressBuffer k_before : register(t4); // reach: 4
 Texture2D<float4> colour : register(t5);
 // The title's lamps this frame (512 bytes each) and their colours (16 bytes each), for the lamps' level.
-ByteAddressBuffer lamps : register(t6);
-ByteAddressBuffer lamp_colours : register(t7);
+ByteAddressBuffer lamps : register(t6); // reach: (lamps_held != 0 ? lamps_held : 384) * 512
+ByteAddressBuffer lamp_colours : register(t7); // reach: 384 * 16
 // The title's frame constants: the camera's world position at byte 944.
-ByteAddressBuffer globals : register(t8);
+ByteAddressBuffer globals : register(t8); // reach: 956
 float3 eye() { return asfloat(globals.Load3(944)); }
 float3 un_e5(uint w) { return float3(w & 511, (w >> 9) & 511, (w >> 18) & 511) * exp2(float(w >> 27) - 24); }
 // The loop's break (HY_LOOP): the G-buffer's colour (an sRGB view: linear) and the diffuse light the title's
@@ -1190,7 +1198,9 @@ void filter(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     }
     GroupMemoryBarrierWithGroupSync();
     float3 dir = texel_direction(uint2(gi & 7, gi >> 3), n);
-    uint2 own = active ? words.Load2((p * 64 + gi) * 8) : 0;
+    // (A choice, `?:`, would read whatever it says: the last row's groups past the last probe, past the buffer's end.)
+    uint2 own = 0;
+    [branch] if (active) own = words.Load2((p * 64 + gi) * 8);
     float own_t = asfloat(own.y);
     float total = own_t < 0 ? 0.25 : 1;
     float3 own_light = un_e5(own.x);

@@ -4,19 +4,22 @@
 // programs do the rest as ever: they light those hits, filter them, and hand them to the hits of the next rays.
 //
 // A root signature of its own: the tree at u7 and `unused3` as in the rays' pass, the title's buffers in space 1.
-ByteAddressBuffer fill_list : register(t0, space1);     // the title's list: a cell (level in bits 29 to 31) and its tile
-ByteAddressBuffer fill_grid : register(t1, space1);     // the frame's constants: the cache's grid, the camera's place at 944
-ByteAddressBuffer fill_args : register(t3, space1);     // the title's dispatch: two groups a probe
-ByteAddressBuffer fill_hits : register(t4, space1);     // our rooms' rays (`hits` of `swrt_title.hlsli`), for the marks
-RWByteAddressBuffer fill_records : register(u0, space1);// six bytes a ray, by tile
-RWByteAddressBuffer fill_counts : register(u1, space1); // the hits of each tile
-RWByteAddressBuffer fill_own : register(u2, space1);    // ours: `FILL_*`
-RWByteAddressBuffer fill_told : register(u3, space1);   // the cache's own constants
-RWByteAddressBuffer fill_rooms : register(u4, space1);  // how many hits of a tile have a room
-RWByteAddressBuffer fill_nearest : register(u5, space1);// the nearest of those: half its distance's bits above its room
+ByteAddressBuffer fill_list : register(t0, space1);     // the title's list: a cell (level in bits 29 to 31) and its tile; reach: FILL_MOST * 8
+ByteAddressBuffer fill_grid : register(t1, space1);     // the frame's constants: the cache's grid, the camera's place at 944; reach: 0x734
+ByteAddressBuffer fill_args : register(t3, space1);     // the title's dispatch: two groups a probe; reach: 4
+ByteAddressBuffer fill_hits : register(t4, space1);     // our rooms' rays (`hits` of `swrt_title.hlsli`), for the marks; reach: TITLE_COUNTS
+RWByteAddressBuffer fill_records : register(u0, space1);// six bytes a ray, by tile; reach: title_entries * 384
+RWByteAddressBuffer fill_counts : register(u1, space1); // the hits of each tile; reach: title_entries * 4
+RWByteAddressBuffer fill_own : register(u2, space1);    // ours: `FILL_*`; reach: FILL_ROWS + FILL_MOST * 12
+RWByteAddressBuffer fill_told : register(u3, space1);   // the cache's own constants; reach: 0x58
+RWByteAddressBuffer fill_rooms : register(u4, space1);  // how many hits of a tile have a room; reach: title_entries * 4
+RWByteAddressBuffer fill_nearest : register(u5, space1);// the nearest of those: half its distance's bits above its room; reach: title_entries * 4
 RWBuffer<uint> fill_marks : register(u6, space1);       // a byte a cell: 64 = asked for in this frame
 RWTexture2D<float> fill_far : register(u7, space1);     // the distances, tiles of ten with their border
 
+// (The harmonics of a cell's light, there.)
+// reach fill_records in fill_sum: title_entries * 56
+// reach tree in fill_walk: tree_bytes
 static const uint FILL_MOST = 1024;     // probes a frame
 static const uint FILL_COUNTS = 0;      // 48 words of counts, of which the ninth is the probes of this frame
 static const uint FILL_PROBES = 32;
@@ -48,6 +51,10 @@ uint cloth_lit(uint surface, float3 face, float3 place, uint ray, uint wide) {
 static const float SKY_LEAST = 0;       // how far up, of 1
 static const uint FILL_SKY = 60;        // those rays, for the log
 bool sky_from(float3 from) { float most = asfloat(tree.Load(28)) * 0.5; return sky_above && dot(from, from) < most * most; }
+// The entries the title's buffers have (`C_ENTRIES` in `places.rs`): a tile past them is no place of theirs.
+#define title_entries unused5
+// Nothing is counted for the log in this frame (`uncounted`).
+#define fill_uncounted ((unused3 & 16u) != 0)
 static const uint FILL_K = 0x00c083c5, FILL_C = 0x3c6ef35f;
 
 groupshared uint2 fill_words[64];
@@ -126,6 +133,12 @@ void fill_walk(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     bool on = nth < probes_now;
     // (Read whatever `on` says, so at a place that is there: a root view has no end.)
     uint2 item = fill_list.Load2((on ? nth : 0) * 8);
+    bool out_of = on && (item.y & 0x7fff) >= title_entries;
+    if (out_of && gi == 0) {
+        fill_own.Store3(FILL_ROWS + nth * 12, 0);
+        if (nth == 0) fill_own.Store(FILL_PROBES, probes_now);
+    }
+    on = on && !out_of;
     item = on ? item : 0;
     uint level, tile = item.y & 0x7fff, root = tree.Load(0);
     float3 at = fill_place(item.x, level), way = fill_way(at, gi), face;
@@ -247,7 +260,7 @@ void fill_vote(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= min(fill_own.Load(FILL_PROBES), FILL_MOST)) return;
     uint3 row = fill_own.Load3(FILL_ROWS + id.x * 12);
-    if (row.y == 0 || row.y >> 31 != 0) return;
+    if (row.y == 0 || row.y >> 31 != 0 || row.x >= title_entries) return;
     // (Told once: in a frame without rays the title's cells get nothing of these.)
     fill_own.Store(FILL_ROWS + id.x * 12 + 4, 1u << 31);
     uint was;
@@ -262,7 +275,7 @@ void fill_sum(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= min(fill_own.Load(FILL_PROBES), FILL_MOST)) return;
     uint2 row = fill_own.Load2(FILL_ROWS + id.x * 12);
-    if (row.y != 1u << 31) return;
+    if (row.y != 1u << 31 || row.x >= title_entries) return;
     fill_own.Store(FILL_ROWS + id.x * 12 + 4, 0);
     uint2 h = fill_records.Load2(row.x * 56);
     float l = max(dot(f16tof32(uint3(h.x, h.x >> 16, h.y)), LUMA) / 3.5449077, 0);

@@ -113,16 +113,23 @@ fn rays() {
     const STREET: &str = "-DSTREET_RAYS=1";
     // The surfaces' new light with a ray weighed as the title's filter weighs it (`LARP_SWRT_RAY_WEIGHT`).
     const WEIGHT: &str = "-DRAY_WEIGHT=1";
+    // The pieces' settling where one takes its light whole at its first look after a cut (`LARP_SWRT_SEEN_AGAIN`).
+    const CUT: &str = "-DAFTER_CUT=1";
     let own = ["swrt_room", "catch_rays", "catch_air"];
     let all = plain
         .map(|entry| (entry, "", vec![]))
         .into_iter()
         .chain(own.map(|entry| (entry, "_pictures", vec![PICTURES])))
         .chain([("swrt_room", "_small", vec![SMALL_WAVES]), ("swrt_room", "_pictures_small", vec![SMALL_WAVES, PICTURES])])
-        .chain([("cache_pick", "_places", vec![PLACES]), ("cache_list", "_places", vec![PLACES]), ("title_walk", "_small", vec![SMALL_WAVES]), ("fill_walk", "_small", vec![SMALL_WAVES]), ("world_walk", "_small", vec![SMALL_WAVES]), ("cloth_walk", "_small", vec![SMALL_WAVES]), ("sun_walk", "_small", vec![SMALL_WAVES]), ("sun_write", "_small", vec![SMALL_WAVES]), ("title_take", "", vec![TITLE]), ("title_take", "_small", vec![SMALL_WAVES, TITLE]), ("cache_add", "_title", vec![TITLE]), ("cache_add", "_title_weight", vec![TITLE, WEIGHT]), ("cache_add", "_street_weight", vec![STREET, TITLE, WEIGHT]), ("cache_settle", "_title", vec![TITLE]), ("figure_add", "_title", vec![TITLE]), ("figure_settle", "_title", vec![TITLE]), ("cache_pick", "_title", vec![TITLE]), ("cache_pick", "_places_title", vec![PLACES, TITLE]), ("cache_read", "_title", vec![TITLE]), ("figure_read", "_title", vec![TITLE]), ("figure_home", "_small", vec![SMALL_WAVES]), ("figure_join", "_small", vec![SMALL_WAVES])])
+        .chain([("cache_pick", "_places", vec![PLACES]), ("cache_list", "_places", vec![PLACES]), ("title_walk", "_small", vec![SMALL_WAVES]), ("fill_walk", "_small", vec![SMALL_WAVES]), ("world_walk", "_small", vec![SMALL_WAVES]), ("cloth_walk", "_small", vec![SMALL_WAVES]), ("sun_walk", "_small", vec![SMALL_WAVES]), ("sun_write", "_small", vec![SMALL_WAVES]), ("cache_sky", "_small", vec![SMALL_WAVES]), ("fill_ask", "_small", vec![SMALL_WAVES]), ("fill_ask", "_street_small", vec![STREET, SMALL_WAVES]), ("swrt_view", "_small", vec![SMALL_WAVES]), ("title_take", "", vec![TITLE]), ("title_take", "_small", vec![SMALL_WAVES, TITLE]), ("cache_add", "_title", vec![TITLE]), ("cache_add", "_title_weight", vec![TITLE, WEIGHT]), ("cache_add", "_street_weight", vec![STREET, TITLE, WEIGHT]), ("cache_settle", "_title", vec![TITLE]), ("figure_add", "_title", vec![TITLE]), ("figure_settle", "_title", vec![TITLE]), ("cache_pick", "_title", vec![TITLE]), ("cache_pick", "_places_title", vec![PLACES, TITLE]), ("cache_read", "_title", vec![TITLE]), ("figure_read", "_title", vec![TITLE]), ("figure_home", "_small", vec![SMALL_WAVES]), ("figure_join", "_small", vec![SMALL_WAVES])])
+        .chain(["catch_rays", "catch_air"].into_iter().flat_map(|entry| [(entry, "_small", vec![SMALL_WAVES]), (entry, "_pictures_small", vec![SMALL_WAVES, PICTURES])]))
+        .chain([("cache_settle", "_title_cut", vec![TITLE, CUT]), ("cache_settle", "_street_cut", vec![STREET, TITLE, CUT])])
         .chain([("title_walk", "_street", vec![STREET]), ("title_walk", "_street_small", vec![STREET, SMALL_WAVES]), ("title_take", "_street_small", vec![STREET, TITLE, SMALL_WAVES]), ("cache_pick", "_places_street", vec![STREET, TITLE, PLACES]), ("cache_list", "_places_street", vec![STREET, PLACES]), ("cache_read", "_street_own", vec![STREET]), ("fill_walk", "_street", vec![STREET]), ("fill_walk", "_street_small", vec![STREET, SMALL_WAVES]), ("fill_ask", "_street", vec![STREET]), ("world_walk", "_street", vec![STREET]), ("world_walk", "_street_small", vec![STREET, SMALL_WAVES]), ("world_settle", "_street", vec![STREET]), ("world_end", "_street", vec![STREET])])
         .chain(["title_take", "cache_pick", "cache_list", "cache_add", "cache_settle", "cache_read"].map(|entry| (entry, "_street", vec![STREET, TITLE])));
+    // (By name, for `src/rootbounds.rs`.)
+    let mut built = String::from("/// The programs of `swrt.hlsl`: entry, kind and code.\nstatic BUILT: &[(&str, &str, &[u8])] = &[\n");
     for (entry, kind, defines) in all {
+        built += &format!("(\"{entry}\", \"{kind}\", include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{entry}{kind}.dxil\"))),\n");
         let to = out.join(format!("{entry}{kind}.dxil"));
         let run = Command::new(dxc())
             .args(["-nologo", "-T", "cs_6_6", "-E", entry, "-HV", "2018", "-O3", "-Qstrip_reflect", "-I", "src"])
@@ -138,6 +145,7 @@ fn rays() {
             }
         }
     }
+    write(&out.join("programs.rs"), (built + "];\n").as_bytes());
 }
 
 /// The same search as `apps/larp/build.rs`.

@@ -4,6 +4,9 @@
 // an occupancy grid of the world about the camera, and the openings' list.
 // Its constants (`cbuffer G4`) are declared at the head of screenprobes.hlsl.
 // The occupancy grid's side in cells (a power of two) and a cell's size in metres (`crate::screenprobes::sky`).
+// reach sky in trace_planes, occ_scroll, occ_carve, occ_solid: SKY_END
+// reach words in car_shade: count + CAR_HEAD + tiles * 8
+// reach words in reflection_fill: (g4_flags & G4_EXITS) != 0 ? (g4_exits & 0xffff) * (g4_exits >> 16) * 4 : 0
 static const uint occ_cells = 64;
 static const float occ_cell = 0.5;
 // the set's sky term: a ray that reaches nothing on screen takes the sky cube that way where the occupancy grid lets
@@ -18,9 +21,9 @@ static const uint G4_OCC = 8;
 // The occupancy grid: occ_cells^3 words, a cell's slot its world index wrapped (as `grid`'s), 0 never seen, 1 seen
 // empty (a camera ray crossed it), 2 seen solid (a surface the depth showed in it). Its window's origin (a cell index)
 // is at byte occ_cells^3 * 4, then 1 once set. Never light: only what is where.
-RWByteAddressBuffer occ : register(u8);
+RWByteAddressBuffer occ : register(u8); // reach: by its view
 // The room's openings: 64 bytes each, four float4s, a corner's world position each (`crate::portals::Portal::record`).
-ByteAddressBuffer portals : register(t12);
+ByteAddressBuffer portals : register(t12); // reach: by its view
 
 static const uint OCC_UNSEEN = 0;
 static const uint OCC_EMPTY = 1;

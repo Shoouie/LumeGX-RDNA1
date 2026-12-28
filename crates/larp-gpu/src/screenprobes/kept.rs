@@ -301,6 +301,16 @@ pub(super) mod tests {
         assert!(SOURCE.contains("REST_POWERS[5] = { 1, 194, 194 * 194, 194 * 194 * 194, 194u * 194 * 194 * 194 };"));
     }
 
+    /// What is too old is taken out of every slot before the slots' clock comes round to it, at the longest step a frame can have.
+    #[test]
+    fn the_slots_are_swept_before_their_clock_comes_round() {
+        assert!(SOURCE.contains("KEPT_ROUND = 2047;") && SOURCE.contains("KEPT_LIFE = 450;") && SOURCE.contains("turn % (KEPT_SLOTS / 1024)") && SOURCE.contains("i < 16; i++) {\r\n        uint at = KEPT_AT"));
+        let (slots, steps_most, ticks_a_step) = (64 * 64 * 64 * 6, 8, 8);
+        assert!(slots / 1024 * steps_most < (2047 - 450) * ticks_a_step);
+        // (The mark, the room's bit and the clock share the word.)
+        assert!(SOURCE.contains("KEPT_MARK = 0xfffff;") && SOURCE.contains("KEPT_INSIDE = 1u << 20;") && SOURCE.contains("(clock % KEPT_ROUND + 1) << 21"));
+    }
+
     /// Its words lie past the light store's in `sky` and below the lamps' level, and the store past that.
     #[test]
     fn its_words_are_its_own() {

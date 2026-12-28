@@ -7,12 +7,16 @@ use super::super::worldcache::tests::{CELLS, Card, bytes32, consts, half_bits};
 use super::super::*;
 
 mod cost;
+mod cuts;
 mod daylight;
 mod every;
+mod drives;
+mod fars;
 mod films;
 mod filter;
 mod held;
 mod levels;
+mod loops;
 mod listed;
 mod nearest;
 mod nights;
@@ -24,6 +28,7 @@ mod round;
 mod signs;
 mod skips;
 mod steady;
+mod sweeps;
 mod trims;
 mod turns;
 mod looks;
@@ -69,6 +74,8 @@ struct Scene {
     glow: Vec<(usize, f32)>,
     /// The solid that is the player's figure.
     figure: Option<usize>,
+    /// The solid that is a vehicle.
+    car: Option<usize>,
     /// The solids that are not grey: their colour and glow by channel.
     tints: Vec<(usize, V3)>,
     /// The light of the distant ground where it is over 250.
@@ -390,6 +397,17 @@ fn tried(mut text: String) -> String {
     }
     swapped(text)
 }
+thread_local! {
+    /// A bench's own answer for `SIMPLE_FAR`, in the stead of the switch's.
+    static FAR: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+fn carried_as_asked(text: &str) -> String {
+    const FAR_ON: &str = "#define SIMPLE_FAR 1\r\n";
+    match FAR.get() {
+        None => text.to_owned(),
+        Some(on) => text.replace(FAR_ON, "") + if on { FAR_ON } else { "" },
+    }
+}
 /// The text with what stands in [`SWAPS`].
 fn swapped(mut text: String) -> String {
     SWAPS.with_borrow(|swaps| {
@@ -428,11 +446,11 @@ impl Bench {
     fn on(card: Card, way: Way, day: f32, scene: Scene) -> Bench {
         // (A room's level that is left behind, `room::left`: the bench has it where its switch is not set.)
         let text = match way {
-            Way::Simple => tried(super::mended().to_owned() + super::glare::define(true) + &super::levels(super::room::left() || std::env::var_os("LARP_SIMPLE_ROOM_LEFT").is_none()) + &super::text(true, false, false)),
+            Way::Simple => tried(carried_as_asked(super::mended()) + super::glare::define(true) + &super::levels(super::room::left() || std::env::var_os("LARP_SIMPLE_ROOM_LEFT").is_none()) + &super::text(true, false, false)),
             Way::Glowing => super::mended().to_owned() + &super::text(false, false, false),
             Way::Steady => super::mended().to_owned() + &super::text(true, true, true),
             Way::Trace => source_with(true, false, &["OCC_OWN", "OCC_START", "OCC_THIN", "OCC_NO_BODIES"]),
-            Way::Now => kept::nights().to_owned() + &swapped(source_with(true, false, &NOW.into_iter().chain(kept::glow_held().then_some(kept::GLOW_HELD)).chain(kept::trials()).chain(super::solid::TRIED.get().unwrap_or_else(|| std::env::var("LARP_PROBE_SKYWARD").is_ok_and(|v| v.trim() == "1")).then_some(SKYWARD)).chain(NEAREST.get().then_some(PIXEL_NEAREST)).collect::<Vec<_>>())),
+            Way::Now => kept::nights().to_owned() + &swapped(source_with(true, false, &NOW.into_iter().chain(kept::glow_held().then_some(kept::GLOW_HELD)).chain(kept::trials()).chain(super::solid::TRIED.get().unwrap_or_else(|| std::env::var("LARP_PROBE_SKYWARD").is_ok_and(|v| v.trim() == "1")).then_some(SKYWARD)).chain(NEAREST.get().then_some(PIXEL_NEAREST)).chain(std::env::var("LARP_PROBE_FAR").map_or(true, |v| v.trim() != "0").then_some(street::FAR_LIGHT)).collect::<Vec<_>>())),
         };
         let grid = [
             (card.pso(&text, s!("occ_scroll")), [16, 16, 16], true),
@@ -471,8 +489,12 @@ impl Bench {
     }
 
     fn look(&self, eye: V3, yaw: f32) -> Seen {
+        self.look_down(eye, yaw, 8.0)
+    }
+    /// The same, `down` degrees below the level.
+    fn look_down(&self, eye: V3, yaw: f32, down: f32) -> Seen {
         let (sn, cs) = yaw.to_radians().sin_cos();
-        let (sp, cp) = 8f32.to_radians().sin_cos();
+        let (sp, cp) = down.to_radians().sin_cos();
         let f = [cs * cp, sn * cp, -sp];
         let (right, up) = ([sn, -cs, 0.0], [cs * sp, sn * sp, cp]);
         let row = |k: usize| [0.7 * right[k], 0.4 * up[k], f[k]];
@@ -511,7 +533,7 @@ impl Bench {
                     self.scene.rooms.iter().any(|(lo, hi)| (0..3).all(|k| (lo[k]..hi[k]).contains(&p[k])))
                 };
                 let figure = got.is_some_and(|h| self.scene.figure == Some(h.3));
-                stencil.extend([0u32, if got.is_some_and(indoors) { INTERIOR_BITS } else { 0 } | if figure { 0x41 } else { 0 }]);
+                stencil.extend([0u32, if got.is_some_and(indoors) { INTERIOR_BITS } else { 0 } | if figure { 0x41 } else if got.is_some_and(|h| self.scene.car == Some(h.3)) { 2 } else { 0 }]);
                 let of = got.map_or([1.0; 3], |h| self.scene.tint(h.3));
                 albedo.extend(of.map(|t| got.map_or(0, |h| ((h.2 * t).powf(1.0 / 2.2) * 255.0).round() as u8)));
                 albedo.push(255);

@@ -52,7 +52,9 @@ fn mended() -> &'static str {
                 mends.push_str("#define SIMPLE_MEND_KEY 1\r\n");
             }
         }
-        mends + &rest(|name| std::env::var(name).ok())
+        let more = carried(|name| std::env::var(name).ok());
+        tracing::info!(again = more.contains("AGAIN"), far = more.contains("FAR"), dusk = more.contains("DUSK"), "screen probes: the simple light looks round twice after a cut, what is far off has its own light, and a street at dusk all of its sky (LARP_SIMPLE_AGAIN, LARP_PROBE_FAR, LARP_SIMPLE_DUSK; 0 leaves one out)");
+        mends + &rest(|name| std::env::var(name).ok()) + &more
     })
 }
 
@@ -67,6 +69,24 @@ fn rest(value: impl Fn(&str) -> Option<String>) -> String {
         tracing::info!(rest = on.contains("KEPT_REST"), own = on.contains("KEPT_OWN"), edge = on.contains("KEPT_EDGE"), "screen probes: the simple light at rest (LARP_KEPT_REST, LARP_KEPT_OWN, LARP_KEPT_EDGE; 0 leaves one out)");
     }
     on
+}
+
+/// What the simple light has of the mends for the cut and the distance: every place of the air looks round again in the first frame with a
+/// picture after a cut that was known in its own (`LARP_SIMPLE_AGAIN`), and what is far off has a light of its own (`LARP_PROBE_FAR`,
+/// the normal light's switch too, `street::far_on`); and at dusk a street has all of its sky, not a window's part (`LARP_SIMPLE_DUSK`). `0`
+/// leaves one out.
+const CARRIED: [(&str, &str); 3] = [("LARP_SIMPLE_AGAIN", "SIMPLE_AGAIN"), ("LARP_PROBE_FAR", "SIMPLE_FAR"), ("LARP_SIMPLE_DUSK", "SIMPLE_DUSK")];
+fn carried(value: impl Fn(&str) -> Option<String>) -> String {
+    CARRIED.iter().filter(|(name, _)| value(name).is_none_or(|v| v.trim() != "0")).map(|(_, define)| format!("#define {define} 1\r\n")).collect()
+}
+/// The hygiene bit of that frame (the shader's `air_anew`).
+const HY_AGAIN: u32 = 1 << 31;
+/// It, in the first trace that has a `picture` of the frame before after one that had none: a cut known in its own frame, a load, the run's first.
+/// (`hold`: a trace away from the main view, which looks at nothing kept.)
+pub(super) fn looks_again(picture: bool, hold: bool) -> u32 {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    static BLIND: AtomicBool = AtomicBool::new(true);
+    if on() && !hold && BLIND.swap(!picture, Relaxed) && picture { HY_AGAIN } else { 0 }
 }
 
 /// The hygiene bit of the mends at work (the shader's `mend_on`), read only with `LARP_SIMPLE_MEND_KEY=1`.
@@ -321,6 +341,25 @@ mod tests {
                 crate::host::compile(&text, entry, s!("cs_5_1")).unwrap_or_else(|e| panic!("{mends}: {e}"));
             }
         }
+    }
+
+    /// The mends for the cut and the distance are on unless `0`; each changes its own programs and no other, and they compile together.
+    #[test]
+    fn the_cut_and_the_distance_are_mended_unless_left_out() {
+        let asked = |set: &[(&str, &str)]| super::carried(|name| set.iter().find(|(n, _)| *n == name).map(|(_, v)| v.to_string()));
+        assert_eq!(asked(&[]), "#define SIMPLE_AGAIN 1\r\n#define SIMPLE_FAR 1\r\n#define SIMPLE_DUSK 1\r\n");
+        assert_eq!(asked(&[("LARP_PROBE_FAR", " 0 "), ("LARP_SIMPLE_DUSK", "0")]), "#define SIMPLE_AGAIN 1\r\n");
+        assert_eq!(asked(&[("LARP_SIMPLE_AGAIN", "0"), ("LARP_SIMPLE_DUSK", "0")]), "#define SIMPLE_FAR 1\r\n");
+        let entries = [s!("kept_find"), s!("kept_means"), s!("kept_groups"), s!("kept_air"), super::ENTRY];
+        let code = |text: &str| entries.map(|e| crate::host::compile(text, e, s!("cs_5_1")).unwrap_or_else(|e| panic!("{e}")));
+        let off = format!("#define SIMPLE_FORGET 1\r\n{}", super::text(true, false, false));
+        let before = code(&off);
+        for (name, changed) in [("SIMPLE_AGAIN", [false, false, true, true, false]), ("SIMPLE_FAR", [false, false, false, false, true]), ("SIMPLE_DUSK", [false, false, false, true, false])] {
+            let on = code(&format!("#define {name} 1\r\n{off}"));
+            assert_eq!(std::array::from_fn::<bool, 5, _>(|i| on[i] != before[i]), changed, "{name}");
+        }
+        code(&format!("{}{}{}", asked(&[]), super::glare::define(true), super::text(true, true, true)));
+        assert_eq!(super::HY_AGAIN, 1 << 31);
     }
 
     /// `text` without what stands between `#ifdef` (or `#if`) of a mend's name alone and its `#endif`.

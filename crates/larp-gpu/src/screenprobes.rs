@@ -812,7 +812,7 @@ const SOURCE: &str = include_str!("screenprobes.hlsl");
 fn source() -> &'static str {
     static S: PerLight<String> = PerLight::new();
     S.get_or_init(|| {
-        let defined: Vec<&str> = [(pixel_nearest(), PIXEL_NEAREST), (worldcache::switched(), "WORLD_CACHE"), (terms::on(), "PROBE_TERMS"), (sky::occ_own(), "OCC_OWN"), (sky::occ_start(), "OCC_START"), (sky::occ_thin(), "OCC_THIN"), (sky::occ_no_bodies(), "OCC_NO_BODIES"), (kept::on(), "KEPT_LIGHT"), (kept::glow_held(), kept::GLOW_HELD), (street::on(), "STREET_LIGHT"), (carshade::on(), "CAR_SHADE"), (lean::lamps_rest(), "LAMP_REST"), (crate::swrt::on(), OWN_RAYS), (lamppics::on(), "LAMP_PICTURES"), (kept::on() && skyward_asked(std::env::var("LARP_PROBE_SKYWARD").ok().as_deref()), SKYWARD)]
+        let defined: Vec<&str> = [(pixel_nearest(), PIXEL_NEAREST), (worldcache::switched(), "WORLD_CACHE"), (terms::on(), "PROBE_TERMS"), (sky::occ_own(), "OCC_OWN"), (sky::occ_start(), "OCC_START"), (sky::occ_thin(), "OCC_THIN"), (sky::occ_no_bodies(), "OCC_NO_BODIES"), (kept::on(), "KEPT_LIGHT"), (kept::glow_held(), kept::GLOW_HELD), (street::on(), "STREET_LIGHT"), (street::far_on(), street::FAR_LIGHT), (carshade::on(), "CAR_SHADE"), (lean::lamps_rest(), "LAMP_REST"), (crate::swrt::on(), OWN_RAYS), (lamppics::on(), "LAMP_PICTURES"), (kept::on() && skyward_asked(std::env::var("LARP_PROBE_SKYWARD").ok().as_deref()), SKYWARD)]
             .into_iter()
             .filter_map(|(on, name)| on.then_some(name))
             .chain(kept::trials().filter(|_| kept::on()))
@@ -1918,7 +1918,7 @@ fn traced_pass(
     if keeps.is_some() {
         hygiene |= kept::HY_KEPT;
     }
-    hygiene |= simple::mend_bit() | simple::glare::bit();
+    hygiene |= simple::mend_bit() | simple::glare::bit() | simple::looks_again(kept_history, hold);
     // The street's light by place, likewise; it needs the cube for the time of day.
     let street = pass.street.as_ref().filter(|_| !simple::on() && keeps.is_some() && cube.is_some());
     if street.is_some() {

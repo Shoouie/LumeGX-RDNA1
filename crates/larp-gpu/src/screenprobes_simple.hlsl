@@ -89,6 +89,57 @@ bool in_an_opening(uint k, float3 s) {
 }
 #endif
 
+#ifdef SIMPLE_FAR
+// What is far off, past the places in the air (14 m), has no light of the street at the camera (the normal light's `FAR_LIGHT`): the
+// mean light of the surfaces the picture shows about it, so many metres wide, and the hour's sky from above.
+static const float AFAR_ABOUT = 12;
+// How steep a way is there that ends in the sky, not at all and always: over open country, and where what is about it is lit by far more
+// than the sky gives, so that lamps stand there, and houses.
+static const float4 AFAR_UP = float4(0, 0.2, 0.4, 1);
+// Past the grid (16 m from the camera) a way is followed in the picture, so far of the surface's distance (metres at least, at most), and
+// what it goes behind is taken to stand so deep.
+static const float3 AFAR_WAY = float3(0.4, 12, 60);
+static const float AFAR_DEEP = 40;
+// Four of its sixteen steps, as `simple_steps`.
+uint afar_steps(float3 o, float3 d, float z, float2 size, uint first) {
+    float3x3 inv = inverse3(basis());
+    float reach = clamp(AFAR_WAY.x * z, AFAR_WAY.y, AFAR_WAY.z);
+    [loop] for (uint i = first; i < 16; i += 4) {
+        float f = (i + 1) / 16.0;
+        float3 q = project(inv, o + d * (reach * f * f), size);
+        if (!(q.z > 0.05) || any(q.xy < 0) || any(q.xy >= size)) break;
+        float at = depth[int2(q.xy)];
+        if (!(at > 0)) continue;
+        float stands = lin_depth(at), over = q.z - stands;
+        if (over > 0.3 + 0.01 * q.z && over < AFAR_DEEP && stands > 0.5 * z) return 1u << OCC_WAY_BLOCKED;
+    }
+    return 0;
+}
+groupshared float4 afar_seen[64];
+groupshared float afar;
+// Thread `gi`'s look at the picture about the surface at `place`, nothing where it shows something else.
+float4 afar_look(uint gi, int2 pixel, float3 place, float3 n, float z, float2 size) {
+    float3x3 r = basis();
+    float turn = 2.39996323 * gi;
+    float wide = AFAR_ABOUT / z * 0.5 * size.x / max(length(mul(r, float3(1, 0, 0))), 1e-3);
+    int2 c = int2(pixel + float2(cos(turn), sin(turn)) * sqrt((gi + 0.5) / 64) * wide);
+    float d = all(c >= 0) && all(c < int2(size)) ? depth[c] : 0;
+    if (!(d > 0)) return 0;
+    float zs = lin_depth(d), k = asfloat(k_before.Load(0));
+    float3 v = position(r, c, zs, size) - place;
+    float4 kept;
+    // (What lies behind the surface gives it nothing: the room of an outer wall, seen through its window.)
+    if (dot(v, n) < -0.5) return 0;
+    if (!(k > 0 && k < 1e20) || dot(v, v) > 4 * AFAR_ABOUT * AFAR_ABOUT || kept_texel(c, d, zs, r, size, last_view(), kept).x < 0) return 0;
+    float3 l = scrubbed(kept.rgb) * k;
+#ifdef SIMPLE_SIGNS
+    float level_sky = asfloat(sky.Load(KEPT_CUBE + 12));
+    if (level_sky > 0) l *= min(1, (0.5 * SIGNS_LAMP + SIGNS_SKY * level_sky) / max(dot(l, LUMA), 1e-9));
+#endif
+    return float4(l, 1) / (1 + dot(v, v) / (AFAR_ABOUT * AFAR_ABOUT));
+}
+#endif
+
 #ifdef SIMPLE_LISTED
 // The placed probes alone (`simple_probes` runs over their list, in the trace's place for its own), for a slot
 // without one costs its group and lights nothing. How many so far in this frame, and how many `simple_probes` has: words of these passes.
@@ -157,14 +208,35 @@ void simple_probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi
     levels.sky = asfloat(sky.Load(KEPT_CUBE + 12));
     float3 surface = active ? position(basis(), pixel, z, size) : 0;
     simple_met[gi] = 0;
-    [branch] if (active && day > 0) {
-        float3 look = texel_direction_at(float2(tid.xy & 6) + 2 * ray_offset(p), n);
-        simple_met[gi] = simple_steps(surface + n * (0.02 + 0.004 * z), n, look, (tid.x & 1) + (tid.y & 1) * 2);
+#ifdef SIMPLE_FAR
+    // (There the ways stay as they are from frame to frame: they are few.)
+    bool distant = active && !inside && length(surface) > 16;
+    float2 within = distant ? 0.5 : ray_offset(p);
+#else
+    const bool distant = false;
+    float2 within = ray_offset(p);
+#endif
+    [branch] if (active && (day > 0 || distant)) {
+        float3 look = texel_direction_at(float2(tid.xy & 6) + 2 * within, n);
+#ifdef SIMPLE_FAR
+        if (distant) simple_met[gi] = afar_steps(surface + n * (0.02 + 0.004 * z), look, z, size, (tid.x & 1) + (tid.y & 1) * 2);
+#endif
+        [branch] if (day > 0) simple_met[gi] |= simple_steps(surface + n * (0.02 + 0.004 * z), n, look, (tid.x & 1) + (tid.y & 1) * 2);
 #ifdef SKYWARD
         simple_clear[gi] = up_clear;
 #endif
     }
     air_about(gi, p, active && day < 1, surface, n);
+#ifdef SIMPLE_FAR
+    float3 afar_off = abs(surface) * float3(1, 1, 2);
+    // (By night up to some way past the air the mean held for the outside stands, the street's at the camera: nothing of it from 27 metres on, or 10
+    // under the camera, as the normal light has it.)
+    float beyond_air = smoothstep(9, 13, max(afar_off.x, max(afar_off.y, afar_off.z)));
+    float beyond_street = 1 - (1 - smoothstep(17, 27, length(surface.xy))) * (1 - smoothstep(5, 10, -surface.z)) * (1 - smoothstep(5, 15, surface.z));
+    if (gi == 0) afar = active && !inside && day < 1 ? beyond_air * lerp(1, beyond_street, kept_night()) : 0;
+    afar_seen[gi] = 0;
+    [branch] if (active && !inside && day < 1 && max(afar_off.x, max(afar_off.y, afar_off.z)) > 9 && kept_history != 0) afar_seen[gi] = afar_look(gi, pixel, surface, n, z, size);
+#endif
     if (gi == 0) probe_albedo = active && day > 0 ? local_albedo(pixel) : 0;
 #ifdef SKYWARD
     if (gi == 0) up_room = active && day > 0 && by_a_room(pixel, z, size) ? 1 : 0;
@@ -177,7 +249,7 @@ void simple_probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi
     bool blocked = (met & (1u << OCC_WAY_BLOCKED)) != 0;
 #ifdef SKYWARD
     // (One of the four threads of a way counts for it.)
-    float way_up = active && day > 0 ? texel_direction_at(float2(tid.xy & 6) + 2 * ray_offset(p), n).z : -1;
+    float way_up = active && day > 0 ? texel_direction_at(float2(tid.xy & 6) + 2 * within, n).z : -1;
     up_way(gi, active && day > 0 && gi == quad && up_room == 0, float2(met == 0 ? 1 : 0, blocked ? 1 : 0), way_up,
         min(min(simple_clear[quad], simple_clear[quad + 1]), min(simple_clear[quad + 8], simple_clear[quad + 9])));
 #endif
@@ -191,6 +263,9 @@ void simple_probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi
     GroupMemoryBarrierWithGroupSync();
     for (uint a = 32; a > 0; a >>= 1) {
         if (gi < a) simple_open[gi] += simple_open[gi + a];
+#ifdef SIMPLE_FAR
+        if (gi < a) afar_seen[gi] += afar_seen[gi + a];
+#endif
         GroupMemoryBarrierWithGroupSync();
     }
 #ifdef SIMPLE_COLOUR
@@ -201,6 +276,17 @@ void simple_probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi
 #ifdef SIMPLE_STEADY
     float steady = steady_factor(dot(due, LUMA), inside, levels.sky, day);
     light *= steady;
+#endif
+#ifdef SIMPLE_FAR
+    [branch] if (afar > 0) {
+        float3 level = afar_seen[0].w > 0 ? KEPT_SHARE * afar_seen[0].rgb / afar_seen[0].w : 0;
+        float built = saturate(0.5 * log2(max(dot(level, LUMA), 1e-9) / max(2 * levels.sky, 1e-9)));
+        float2 steep = lerp(AFAR_UP.xy, AFAR_UP.zw, built);
+        float up = blocked ? 0 : smoothstep(steep.x, steep.y, dir.z);
+        // (The hour's ground where the way goes down to it, a surface's share of that where it meets one.)
+        level = max(level, (blocked || dir.z > 0 ? 0.3 : 1) * levels.ground);
+        light = lerp(light, levels.sky > 0 ? lerp(level, cube_held(dir, levels.sky), up) : level, afar);
+    }
 #endif
     if (day > 0 && levels.sky > 0) {
         float2 open = simple_open[0].xy;

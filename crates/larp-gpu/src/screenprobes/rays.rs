@@ -689,7 +689,7 @@ mod tests {
 
     #[test]
     fn the_trace_marks_the_rays_with_an_opening() {
-        let all = ["WORLD_CACHE", "OCC_OWN", "OCC_START", "OCC_THIN", "OCC_NO_BODIES", "KEPT_LIGHT", "STREET_LIGHT"];
+        let all = ["WORLD_CACHE", "OCC_OWN", "OCC_START", "OCC_THIN", "OCC_NO_BODIES", "KEPT_LIGHT", "STREET_LIGHT", street::FAR_LIGHT];
         let without = source_with(true, false, &all);
         let with = source_with(true, false, &[&all[..], &[OWN_RAYS]].concat());
         assert_eq!(without.matches(DISTANCE).count(), 1, "the trace's distance is written in one place");

@@ -1,7 +1,6 @@
 // The light kept (`sky`, past the lamps' level): for each cell of the occupancy grid six slots of 8 bytes, one a side its surface may face
 // (+x, -x, +y, -y, +z, -z), so the two sides of a wall are kept apart. A slot is its light (R9G9B9E5, the scene's units)
-// and which of the cells that share it (each axis' cell / 64, 4 bits, upwards 3) wrote it when (the clock in 8 ticks, 20 bits), and
-// whether the surface stands in a room (KEPT_INSIDE).
+// and which of the cells that share it wrote it when, and whether the surface stands in a room (`kept_tag`, KEPT_INSIDE).
 // reach sky in kept_find, kept_means, kept_groups: SKY_END
 // reach words in kept_groups: 12
 // reach sky in kept_air: SKY_END
@@ -41,6 +40,8 @@ static const uint KEPT_DROPPED = KEPT_STATE + 120;
 static const uint KEPT_VIEW = KEPT_STATE + 124;
 // - while no surface takes light from the air: which quarters of its places have been let go since (`kept_groups`, a bit each).
 static const uint KEPT_AIR_GONE = KEPT_STATE + 128;
+// - how often `kept_means` ran, for its sweep (past the two words of the simple light's list).
+static const uint KEPT_SWEPT = KEPT_STATE + 140;
 // The share of the light kept that a probe takes (under 1: our own light in it cannot grow without end).
 static const float KEPT_SHARE = 0.9;
 // A slot's share of the new light a tick, and what bounds that: a pixel's to so many times the mean of its slot's others
@@ -62,10 +63,26 @@ float street_night() { return 1 - saturate(log2(max(cube_level_at(0.5), 1e-9) / 
 
 float kept_night() { return asfloat(sky.Load(KEPT_NIGHT)); }
 
-static const uint KEPT_INSIDE = 0x800;
+// A slot's second word: which cell of those that share it (KEPT_MARK), whether its surface stands in a room, and when it was seen: the clock
+// round its 2,047 steps of 8 ticks, 1 to 2,047 (0: nothing). The marks are the same again only 16 km along one level axis, 2 km straight up, or 4 km
+// along one axis with half a kilometre of height as well: farther than anything goes in the time a slot is read (`KEPT_LIFE`; at 100 m/s that is 12 km). With marks that
+// came round after 512 m the day's street lit another one by night. The clock comes round after nine minutes, so what is too old is
+// taken out before that (`kept_swept`).
+static const uint KEPT_MARK = 0xfffff;
+static const uint KEPT_INSIDE = 1u << 20;
+static const uint KEPT_ROUND = 2047;
 uint kept_tag(int3 c) {
-    uint3 w = uint3(c >> 6) & uint3(15, 15, 7);
-    return w.x | w.y << 4 | w.z << 8;
+    uint3 w = uint3(c >> 6);
+    // (512 along x and y, four upwards; the next two pairs of the height's bits turn over the highest two of the others.)
+    uint2 across = (w.xy & 511) ^ uint2((w.z >> 2 & 1) << 8 | (w.z >> 4 & 1) << 7, (w.z >> 3 & 1) << 8 | (w.z >> 5 & 1) << 7);
+    return across.x | across.y << 9 | (w.z & 3) << 18;
+}
+// The clock as a slot has it (never 0).
+uint kept_when(uint clock) { return (clock % KEPT_ROUND + 1) << 21; }
+// How many steps ago a slot of second word `w` was seen, and whether it is still read.
+bool kept_lives(uint w, uint2 clock, out uint age) {
+    age = (clock.x % KEPT_ROUND + 1 + KEPT_ROUND - (w >> 21)) % KEPT_ROUND;
+    return w >> 21 != 0 && age <= min(KEPT_LIFE, clock.x - min(clock.y, clock.x));
 }
 // Of the slot read last: whether its surface stands in a room.
 static bool kept_inside = false;
@@ -73,10 +90,8 @@ static bool kept_inside = false;
 bool kept_read(uint s, int3 c, uint2 clock, out float3 light, out uint age) {
     uint2 w = sky.Load2(KEPT_AT + s * 8);
     light = un_e5(w.x);
-    uint at = w.y >> 12;
-    age = clock.x - at;
     kept_inside = (w.y & KEPT_INSIDE) != 0;
-    return at != 0 && (w.y & 0xfff & ~KEPT_INSIDE) == kept_tag(c) && at >= clock.y && age <= KEPT_LIFE;
+    return kept_lives(w.y, clock, age) && (w.y & KEPT_MARK) == kept_tag(c);
 }
 // The clock and the time before which nothing is read, in 8 ticks.
 uint2 kept_clock() {
@@ -232,7 +247,7 @@ void kept_find(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
             // Rounded up or down by chance, so that a small step is not lost in the 9 bits.
             float unit = exp2(floor(log2(max(max(now.r, max(now.g, now.b)), 1e-6))) - 8);
             now += (ray_offset(slot).x - 0.5) * unit;
-            sky.Store2(KEPT_AT + slot * 8, uint2(e5(max(now, 0)), kept_tag(c) | (in_room ? KEPT_INSIDE : 0) | clock.x << 12));
+            sky.Store2(KEPT_AT + slot * 8, uint2(e5(max(now, 0)), kept_tag(c) | (in_room ? KEPT_INSIDE : 0) | kept_when(clock.x)));
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -310,6 +325,18 @@ float room_first(float s, float4 level) {
 }
 #endif
 
+// Takes what is no longer read out of 1,024 of the slots a frame, before the clock comes round to it: all of them in 1,536 frames, which at
+// eight ticks each, the most there are (`frame_steps`), are fewer steps than are left from a slot's end to the next round. (Counted here: this
+// pass does not run in every frame, and the clock goes on only where it does.)
+void kept_swept(uint gi) {
+    uint2 clock = kept_clock();
+    uint turn = sky.Load(KEPT_SWEPT);
+    [loop] for (uint i = 0; i < 16; i++) {
+        uint at = KEPT_AT + ((turn % (KEPT_SLOTS / 1024)) * 1024 + i * 64 + gi) * 8, age, w = sky.Load(at + 4);
+        if (w != 0 && !kept_lives(w, clock, age)) sky.Store2(at, uint2(0, 0));
+    }
+}
+
 // Once a frame, for every probe: the held means from what the probes' ways ended on last frame, the sky cube's levels,
 // the clock. Where most of the surfaces that stay in view have, from one frame to the next, clearly more or less light
 // than is kept for them (a fifth on the mean, `KEPT_CHANGE` at most each), and still have it after a flash's time, a light
@@ -317,6 +344,7 @@ float room_first(float s, float4 level) {
 [numthreads(64, 1, 1)]
 void kept_means(uint gi : SV_GroupIndex)
 {
+    kept_swept(gi);
     float4 o = 0, s = 0;
     uint rooms = 0;
     if (gi == 0) kept_rooms = 0;
@@ -385,6 +413,7 @@ void kept_means(uint gi : SV_GroupIndex)
         GroupMemoryBarrierWithGroupSync();
     }
     if (gi != 0) return;
+    sky.Store(KEPT_SWEPT, sky.Load(KEPT_SWEPT) + 1);
 #ifdef SIMPLE_GLARE
     sky.Store(KEPT_VIEW, kept_view);
 #endif
@@ -526,9 +555,10 @@ uint air_at(int3 k, int s) {
     uint3 u = uint3(k & (AIR_CELLS - 1));
     return AIR_AT + ((s - 1) * AIR_PLACES + (u.z * 32 + u.y) * 32 + u.x) * 32;
 }
+// (The height's fifth and sixth bit turn over the highest of the other two, as in `kept_tag`: 256 m up, in either grid, is another place.)
 uint air_tag(int3 k) {
-    uint3 w = uint3(k.x >> 5, k.y >> 5, k.z >> 4) & 15;
-    return w.x | w.y << 4 | w.z << 8;
+    uint3 w = uint3(k.x >> 5 & 15, k.y >> 5 & 15, k.z >> 4 & 63);
+    return (w.x | w.y << 4) ^ ((w.z >> 4 & 1) << 3 | (w.z >> 5) << 7) | (w.z & 15) << 8;
 }
 #ifdef KEPT_REST
 // The air at rest: a place looks round in REST_SETS fixed ways by turns, turned by its cell of the world and always the same
@@ -648,6 +678,15 @@ groupshared float rest_share;   // what the new look counts (1: nothing held bef
 groupshared uint rest_word;     // the sets' light with it
 #endif
 
+// Whether every place of the air looks round afresh in this frame: after a cut. The simple light's do in the frame after that too (the pass's
+// bit, `simple::looks_again`), where the cut was known in its own frame: that one had no picture yet, and nothing for them to find.
+bool air_anew() {
+#ifdef SIMPLE_AGAIN
+    return (hygiene & (HY_RESET | 1u << 31)) != 0;
+#else
+    return (hygiene & HY_RESET) != 0;
+#endif
+}
 // Whether any surface takes light from the air in this frame.
 bool air_wanted() { return (g4_flags & G4_OCC) != 0 && sky.Load(KEPT_AIR_ON) != 0; }
 // The dispatch of `kept_air` (`words`). Where the air is not wanted each place is looked at once more, a quarter of them a frame, which
@@ -656,7 +695,7 @@ bool air_wanted() { return (g4_flags & G4_OCC) != 0 && sky.Load(KEPT_AIR_ON) != 
 [numthreads(1, 1, 1)]
 void kept_groups()
 {
-    bool all_of_them = (hygiene & HY_RESET) != 0, wanted = air_wanted();
+    bool all_of_them = air_anew(), wanted = air_wanted();
     uint all_gone = (1u << AIR_EVERY) - 1, gone = sky.Load(KEPT_AIR_GONE);
     bool starts = wanted || gone != all_gone;
     sky.Store(KEPT_AIR_GONE, wanted ? 0 : all_of_them ? all_gone : (gone | 1u << value % AIR_EVERY) & all_gone);
@@ -667,7 +706,7 @@ void kept_groups()
 [numthreads(64, 1, 1)]
 void kept_air(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 {
-    bool all_of_them = (hygiene & HY_RESET) != 0;
+    bool all_of_them = air_anew();
     uint id = all_of_them ? gid.x : gid.x * AIR_EVERY + value % AIR_EVERY;
     int s = id < AIR_PLACES ? 1 : 2;
     float3 e = eye();
@@ -739,6 +778,12 @@ void kept_air(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         }
     }
     // Out of a room, or up: what lies beyond.
+#if defined(SIMPLE_DUSK) && defined(SIMPLE_FORGET)
+    // (From a place outside the sky is there down to the houses, not only high up as through a window.)
+    bool open_air = what == KEPT_OPEN && (air_side != 0 ? (air_side & 0xffff) >= (air_side >> 16) : sky.Load(KEPT_OUTSIDE) != 0);
+    if (open_air) way = float4(level_sky > 0 ? cube_held(d, level_sky) : 0, 1);
+    else
+#endif
     if (out_of_it > 0) way = float4(level_sky > 0 ? out_of_it * beyond_opening(d, levels_ground * k_street(), level_sky) : 0, 1);
     air_ways[gi] = way;
     air_dirs[gi] = d;

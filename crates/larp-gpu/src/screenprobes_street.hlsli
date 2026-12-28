@@ -182,9 +182,20 @@ void street_levels(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
     sky.Store2(SL_HEAD + 16, asuint(float2(1, SL_MOST * root * root)));
 }
 
+#ifdef FAR_LIGHT
+// How much of it a place `v` from the camera takes: nothing past the points there are on every side of the camera, wherever it stands in
+// its cell (27 metres over the ground, 10 down). What is far off, or under a plane, else had the light at the edge of the box. Upwards
+// it goes out slower: the fronts over a street are lit from below.
+float street_reaches(float3 v) {
+    return (1 - smoothstep(17, 27, length(v.xy))) * (1 - smoothstep(5, 10, -v.z)) * (1 - smoothstep(5, 15, v.z));
+}
+#endif
 // The level at world point `p` (rgb, the scene's units) and the share the trace takes of it (w; 0 by day).
 float4 street_light(float3 p) {
     float4 head = asfloat(sky.Load4(SL_HEAD));
+#ifdef FAR_LIGHT
+    head.w *= street_reaches(p - eye());
+#endif
     if ((hygiene & HY_STREET) == 0 || !(head.w > 0)) return 0;
     float3 f = clamp((p - head.xyz) / SL_STEP - 0.5, 0, float3(SL_POINTS - 1) - 0.001);
     int3 i = int3(f);

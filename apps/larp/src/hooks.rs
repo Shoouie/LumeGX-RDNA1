@@ -202,7 +202,10 @@ unsafe extern "C" fn audio_output_mode(regs: *mut larp_loader::callhook::Regs) {
         unsafe { (*(flag as *const std::sync::atomic::AtomicU8)).store(1, Ordering::Release) };
     }
     let was = AUDIO_NO_OUTPUT.swap(on, Ordering::Relaxed);
-    if on && !was {
+    if on && !was && larp_hle::modules::lifecycle::ending() {
+        // Its suspend takes the outputs down: every game that is closed comes through here.
+        tracing::info!("audio: the title gives its audio output up as it ends");
+    } else if on && !was {
         let count = engine as usize + larp_game::hooks::AudioMixUnlock::DEVICES;
         // SAFETY: the engine is the call's first argument; its count of devices is a u32 in it.
         let devices = unsafe { (count as *const u32).read() };

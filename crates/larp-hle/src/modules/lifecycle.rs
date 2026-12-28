@@ -392,10 +392,17 @@ fn say_window(message: u32, wparam: usize) {
     }
 }
 
+/// The title is being suspended for its end ([`end_title`]).
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the title is being suspended for its end: what it gives up now is no failure.
+pub fn ending() -> bool {
+    ENDING.load(Ordering::SeqCst)
+}
+
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
-    static ENDING: AtomicBool = AtomicBool::new(false);
     if ENDING.swap(true, Ordering::SeqCst) {
         return;
     }

@@ -119,6 +119,7 @@ pub mod swrtfigure;
 mod swrtstreet;
 mod lightset;
 mod swrtsun;
+pub mod lowhistory;
 mod swrtevery;
 mod swrttitle;
 mod swrtfill;

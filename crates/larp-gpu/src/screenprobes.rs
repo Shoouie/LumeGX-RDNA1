@@ -2140,6 +2140,7 @@ fn traced_pass(
         title::traced(titles.is_some(), simple::on());
     }
     // Every probe's own rays, in place of the trace and of what is kept on surfaces (`crate::swrtevery`).
+    crate::lowhistory::tell(width, height);
     let every = if titles.is_some() { crate::swrtevery::rays_of(crate::swrtevery::wanted(), crate::swrtevery::taken_anew()) } else { None };
     if own_rays {
         title::told(titles.is_some(), state.shade_pipeline().is_some());

@@ -378,7 +378,7 @@ impl Every {
                     got
                 }
             }
-            Some((filter, exposure)) => filter.frame(card, seen, gpu(&out), self.rays, *exposure),
+            Some((filter, exposure)) => filter.frame(card, (&seen.records, &seen.camera_words), gpu(&out), self.rays, *exposure),
             None => words(&card.read(&out, 0, u64::from(PROBES) * 512)).chunks_exact(2).map(|w| colour_of(w[0])).collect(),
         };
         (0..PROBES as usize)
@@ -416,6 +416,16 @@ fn car() -> Scene {
         s.lamps.push(([5.6, at + 3.1, 5.0], 40.0));
     }
     body(s, [-1.9, 8.0, 0.35], [-0.1, 12.5, 1.55])
+}
+/// A man in the long shade of a house, the ground beside it in the sun.
+fn shade() -> Scene {
+    let solids = vec![
+        Solid([-300.0, -300.0, -1.0], [300.0, 300.0, 0.1], 0.3),
+        Solid([-3.6, 6.3, 0.0], [12.0, 14.0, 7.2], 0.4),
+        Solid([3.2, -14.0, 0.0], [9.0, 6.3, 5.2], 0.5),
+        Solid([-16.0, -20.0, 0.0], [-11.2, 20.0, 5.2], 0.5),
+    ];
+    body(Scene { solids, ..Default::default() }, [-1.25, 0.85, 0.1], [-0.75, 1.15, 1.85])
 }
 const SCENES: [(&str, fn() -> Scene, V3); 2] = [("a man by a lamp", man, [-1.0, -2.0, 1.7]), ("a car on a road", car, [-1.0, 3.0, 2.0])];
 
@@ -563,16 +573,24 @@ fn every_probe_has_the_light_that_falls_on_it() {
 }
 
 /// The same rays through our own filter, and through our step and the title's, against our plain taking of them: how far each group's light steps from one
-/// frame to the next, and that of single probes (95 of 100 stay under it), from the 8th frame on and in the first ones after a cut; how
+/// frame to the next, and that of single probes (95 of 100 stay under it), from the 8th frame on and in the first ones after a cut; how far
+/// a probe stands out over the ones about it (95 of 100 stay under it / the most) in the first frame, the next seven, and after; how
 /// far the level is off, at the end. Judged: no group steps by more than 0.1 stop from the 8th frame on, and none is more than 0.3 off.
 #[test]
 #[ignore = "needs a D3D12 device, for the title's LARP_BENCH_TITLE_FILTER: cargo test --release -p larp-gpu --lib -- --ignored simple::street::every::a_filter_holds"]
 fn a_filter_holds_the_light_still() {
     const FRAMES: usize = 40;
+    // (A part of it at a time, by words in a row's name.)
+    let asked = std::env::var("LARP_BENCH_CASE").unwrap_or_default();
     let mut bad = Vec::new();
-    for (name, of, eye) in SCENES {
+    let shade: (&str, fn() -> Scene, V3) = ("shade beside the sun", shade, [-1.0, -4.0, 1.7]);
+    for (name, of, eye) in SCENES.into_iter().chain([shade]) {
         for day in [0.000_01f32, 1.0] {
-            println!("{name}, {}", if day == 1.0 { "by day" } else { "by night" });
+            let row = format!("{name}, {}", if day == 1.0 { "by day" } else { "by night" });
+            if !row.contains(&asked) {
+                continue;
+            }
+            println!("{row}");
             let mut want: Vec<f32> = Vec::new();
             for (rays, filtered, ours) in [(16u32, false, false), (16, false, true), (16, true, false), (8, true, false), (4, true, false)] {
                 let b = Bench::of(Way::Now, day, of());
@@ -610,8 +628,23 @@ fn a_filter_holds_the_light_still() {
                     let steps = |from: usize, to: usize| (from..to).map(|i| ev(sum(&frames[i]), sum(&frames[i - 1])).abs()).fold(0.0, f32::max);
                     let mut single: Vec<f32> = (8..FRAMES).flat_map(|i| on.iter().map(move |&p| (i, p))).map(|(i, p)| ev(frames[i][p], frames[i - 1][p]).abs()).collect();
                     single.sort_by(f32::total_cmp);
+                    // How far a probe stands out brighter than the ones about it, more than it should: 95 of 100, and the most.
+                    let spots = |from: usize, to: usize| -> (f32, f32) {
+                        let mut all: Vec<f32> = (from..to)
+                            .flat_map(|i| on.iter().map(move |&p| (i, p)))
+                            .filter_map(|(i, p)| {
+                                let (x, y) = (p as i32 % ACROSS as i32, p as i32 / ACROSS as i32);
+                                let by: Vec<usize> = on.iter().copied().filter(|&q| q != p && (q as i32 % ACROSS as i32 - x).abs() < 2 && (q as i32 / ACROSS as i32 - y).abs() < 2).collect();
+                                let mean = |v: &[f32]| by.iter().map(|&q| v[q]).sum::<f32>() / by.len() as f32;
+                                (by.len() > 2).then(|| ev(frames[i][p], mean(&frames[i])) - ev(want[p], mean(&want)))
+                            })
+                            .collect();
+                        all.sort_by(f32::total_cmp);
+                        all.last().map_or((0.0, 0.0), |most| (all[all.len() * 95 / 100], *most))
+                    };
+                    let of: Vec<String> = [(0, 1), (1, 8), (8, FRAMES)].map(|(from, to)| spots(from, to)).iter().map(|s| format!("{:.2}/{:.2}", s.0, s.1)).collect();
                     let (early, late, off) = (steps(1, 8), steps(8, FRAMES), ev(sum(&frames[FRAMES - 1]), sum(&want)));
-                    row += &format!("; {what} first {:+.2}, steps {early:.2} then {late:.3}, single {:.2}, at the end {off:+.2}", ev(sum(&frames[0]), sum(&want)), single[single.len() * 95 / 100]);
+                    row += &format!("; {what} first {:+.2}, steps {early:.2} then {late:.3}, single {:.2}, spots {}, at the end {off:+.2}", ev(sum(&frames[0]), sum(&want)), single[single.len() * 95 / 100], of.join(" "));
                     if (filtered || ours) && rays == 16 && (late > 0.1 || off.abs() > 0.3) {
                         bad.push(format!("{name}, day {day}, {what}: steps {late:.3}, off {off:+.2}"));
                     }

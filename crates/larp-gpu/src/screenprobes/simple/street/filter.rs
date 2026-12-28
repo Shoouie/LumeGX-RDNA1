@@ -4,7 +4,7 @@
 use super::super::super::inject::tests::{half, texels};
 use super::*;
 use larp_shader::RootType;
-use larp_shader::emit::{HostShader, ROOT_CBV_SPACE, SLOT_TABLES, USER_VIEW_END};
+use larp_shader::emit::{HostShader, ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_TABLES, USER_GROUP_BASE, USER_VIEW_END};
 
 const ATLAS: u32 = 2048;
 const DOWN: u32 = PROBES.div_ceil(256) * 8;
@@ -42,6 +42,9 @@ impl TitleFilter {
         larp_shader::emit::set_view_heap_limit(PLACES - 1);
         larp_shader::emit::set_view_title_limit(PLACES - 1);
         let shader = larp_shader::emit::translate(&std::fs::read(file).expect("the title's program")).expect("it is translated");
+        if let Ok(to) = std::env::var("LARP_BENCH_DUMP") {
+            std::fs::write(to, &shader.dxil).expect("written");
+        }
         let mut params = vec![crate::host::root_param_constants(0, shader.user_data_dwords())];
         for &t in &shader.root_srvs {
             params.push(D3D12_ROOT_PARAMETER {
@@ -50,7 +53,7 @@ impl TitleFilter {
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             });
         }
-        assert_eq!((&shader.root_srvs[..], shader.root_cbvs.len(), shader.root_uavs.len()), (&[SLOT_TABLES][..], 0, 0), "it reads by its tables alone");
+        assert_eq!((&shader.root_srvs[..], shader.root_cbvs.len(), shader.root_uavs.len()), (&[SLOT_TABLES, SLOT_SHIFTS][..], 0, 0), "it reads by its tables alone");
         let samplers: Vec<_> = shader
             .static_samplers
             .iter()
@@ -73,7 +76,7 @@ impl TitleFilter {
             pParameters: params.as_ptr(),
             NumStaticSamplers: samplers.len() as u32,
             pStaticSamplers: samplers.as_ptr(),
-            Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
         };
         // SAFETY: the description points at live arrays; the blob's bytes are used before it is dropped.
         let (root, bytes): (ID3D12RootSignature, Vec<u8>) = unsafe {
@@ -89,12 +92,12 @@ impl TitleFilter {
     }
 
     /// `rays`, as `every_keep` leaves them, `each` a probe, through our step and the title's filter: the light of the probes' 64 parts, in
-    /// the scene's units. `exposure`: the picture's.
-    pub(super) fn frame(&mut self, card: &Card, seen: &Seen, rays: u64, each: u32, exposure: f32) -> Vec<V3> {
+    /// the scene's units. `seen`: the probes' records; `looks`: the camera. `exposure`: the picture's.
+    pub(super) fn frame(&mut self, card: &Card, (seen, looks): (&[u32], &[u32]), rays: u64, each: u32, exposure: f32) -> Vec<V3> {
         // SAFETY: a live buffer.
         let gpu = |b: &ID3D12Resource| unsafe { b.GetGPUVirtualAddress() };
         let all = (ATLAS * DOWN) as usize;
-        let records = card.buffer(&bytes32(&seen.records));
+        let records = card.buffer(&bytes32(seen));
         let scale = card.buffer(&bytes32(&[K.to_bits(), (1.0 / K).to_bits(), 1f32.to_bits(), 0]));
         let zeroes = |bytes: u32| card.buffer(&vec![0u8; bytes as usize]);
         let (backs, means) = (zeroes(PROBES * 4), zeroes(PROBES * 4));
@@ -127,7 +130,7 @@ impl TitleFilter {
         let shown = card.texture(1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, 16, &[exposure; 4].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(), false);
         let out = card.texture(ATLAS, DOWN, DXGI_FORMAT_R32_UINT, 4, &vec![0u8; all * 4], true);
         let unused = card.texture(ATLAS, DOWN, DXGI_FORMAT_R32G32B32A32_FLOAT, 16, &vec![0u8; all * 16], true);
-        let mut camera = seen.camera_words.clone();
+        let mut camera = looks.to_vec();
         (camera[19], camera[20]) = ((1.0 / W as f32).to_bits(), (1.0 / H as f32).to_bits());
         let mut globals = vec![0u32; 512];
         (globals[0x704 / 4], globals[0x708 / 4], globals[0x70c / 4]) = (ACROSS, PROBES / ACROSS, TILE);
@@ -150,7 +153,6 @@ impl TitleFilter {
         // SAFETY: a heap of ours; live resources; an open list, waited for before anything goes.
         unsafe {
             let heap: ID3D12DescriptorHeap = card.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: PLACES, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }).expect("a heap");
-            let samplers: ID3D12DescriptorHeap = card.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, NumDescriptors: 1, Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0 }).expect("a heap");
             let (start, size) = (heap.GetCPUDescriptorHandleForHeapStart().ptr, card.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize);
             let place = |k: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + k as usize * size };
             let mut lists = vec![PLACES - 1; (LIST * 2) as usize];
@@ -211,7 +213,8 @@ impl TitleFilter {
             }
             put(1, 13, &|at| card.device.CreateUnorderedAccessView(&unused, None::<&ID3D12Resource>, Some(&uav(DXGI_FORMAT_R32G32B32A32_FLOAT)), at));
             put(1, 14, &|at| card.device.CreateUnorderedAccessView(&out, None::<&ID3D12Resource>, Some(&uav(DXGI_FORMAT_R32_UINT)), at));
-            let lists = card.buffer(&bytes32(&lists));
+            // (Both before anything is bound: making a buffer runs the list. Every view here begins where the title's would.)
+            let (lists, shifts) = (card.buffer(&bytes32(&lists)), card.buffer(&[0u8; 4096]));
             let user: Vec<u32> = {
                 let mut user = vec![0u32; self.shader.user_data_dwords() as usize];
                 for u in &self.shader.user_data {
@@ -219,16 +222,19 @@ impl TitleFilter {
                         // (The byte its list starts at, eight times.)
                         RootType::Table => u32::from(u.slot) * LIST * 4 * 8,
                         RootType::Other(USER_VIEW_END) => PLACES,
+                        // (The number of the first group: all go at once.)
+                        RootType::Other(USER_GROUP_BASE) => 0,
                         other => panic!("a word of {other:?}"),
                     };
                 }
                 user
             };
-            card.list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
+            card.list.SetDescriptorHeaps(&[Some(heap.clone())]);
             card.list.SetComputeRootSignature(&self.root);
             card.list.SetPipelineState(&self.program);
             card.list.SetComputeRoot32BitConstants(0, user.len() as u32, user.as_ptr().cast(), 0);
             card.list.SetComputeRootShaderResourceView(1, gpu(&lists));
+            card.list.SetComputeRootShaderResourceView(2, gpu(&shifts));
             card.list.Dispatch(PROBES, 1, 1);
             card.run();
         }
@@ -246,4 +252,49 @@ fn words_of(b: &[u8]) -> Vec<u32> {
 #[test]
 fn a_half_is_read_back() {
     assert_eq!([0x3c00u16, 0x4000, 0x3800].map(|h| half(&h.to_le_bytes())), [1.0, 2.0, 0.5]);
+}
+
+/// The filter alone, on rays that all bring the same light: it leaves that light, frame after frame, and the debug layer has nothing to say.
+#[test]
+#[ignore = "sets the debug layer for the process, by its whole name, alone, on the card (the software device's compiler falls over the program): LARP_D3D12_DEBUG=1 and LARP_BENCH_TITLE_FILTER; LARP_BENCH_CHECKED=1 for the layer's checks on the card"]
+fn the_titles_filter_leaves_an_even_light() {
+    assert!(std::env::var_os("LARP_D3D12_DEBUG").is_some(), "LARP_D3D12_DEBUG=1 is not set");
+    crate::softdevice::layer();
+    if std::env::var_os("LARP_BENCH_CHECKED").is_some() {
+        let mut debug: Option<ID3D12Debug1> = None;
+        // SAFETY: before the process's first device.
+        unsafe {
+            D3D12GetDebugInterface(&mut debug).expect("the debug layer");
+            debug.expect("the debug layer").SetEnableGPUBasedValidation(true);
+        }
+    }
+    let card = Card::debugged();
+    let mut filter = TitleFilter::new(&card).expect("LARP_BENCH_TITLE_FILTER names a file");
+    let words = crate::softdevice::said(&card.device);
+    assert!(words.is_empty(), "making it: {words:#?}");
+    // (Half of white in the title's packing, 3 m away, in the middle of each ray's block.)
+    let light = 256u32 | 256 << 9 | 256 << 18 | 15 << 27;
+    let want = un_e5(light)[0] * K;
+    let ray = |k: u32| if k < 16 { [light, 0x4200 | 128 << 16 | 128 << 24] } else { [0, 0] };
+    let rays = card.buffer(&bytes32(&(0..PROBES * 64).flat_map(|i| ray(i % 64)).collect::<Vec<_>>()));
+    let records: Vec<u32> = (0..PROBES).flat_map(|p| [(p % ACROSS * TILE + TILE / 2) | (p / ACROSS * TILE + TILE / 2).min(H - 1) << 13 | 0x8000_0000, 5f32.to_bits(), 0x00ff_8080]).collect();
+    let mut looks = vec![0u32; 72];
+    looks[2] = NEAR.to_bits();
+    for (i, v) in [1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0].iter().enumerate() {
+        looks[4 + i] = v.to_bits();
+    }
+    (looks[17], looks[18]) = ((W as f32).to_bits(), (H as f32).to_bits());
+    for frame in 0..3 {
+        // SAFETY: a live buffer.
+        let at = unsafe { rays.GetGPUVirtualAddress() };
+        let got = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| filter.frame(&card, (&records, &looks), at, 16, 1.0)));
+        // Two things it says are known: that the bench asks a texture for a buffer's address (745), and that a view of whole numbers is read as
+        // floats (1483), which every translated program does, for the bits.
+        let mut words = crate::softdevice::said(&card.device);
+        words.retain(|w| !w.contains("GetGPUVirtualAddress returns NULL for non-buffer") && !w.contains("resource format channel class differs"));
+        let got = got.expect("the frame ends");
+        let (low, high) = got.iter().fold((f32::MAX, 0f32), |(l, h), v| (l.min(v[0]), h.max(v[0])));
+        println!("  frame {frame}: {low:.4} to {high:.4}, want {want:.4}; history {:.1} frames", filter.age);
+        assert!(words.is_empty() && low > want * 0.98 && high < want * 1.02);
+    }
 }

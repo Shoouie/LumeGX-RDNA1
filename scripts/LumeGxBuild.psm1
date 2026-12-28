@@ -81,6 +81,23 @@ function Invoke-Capture {
     }
 }
 
+function Invoke-RustProbe {
+    # Run rustc/cargo from the repository root, where the build runs.
+    # rustup picks the toolchain by the current folder, so anywhere else
+    # this would describe the user's default one, not the pinned one.
+    param(
+        [Parameter(Mandatory = $true)][string]$RepoRoot,
+        [Parameter(Mandatory = $true)][string]$Exe,
+        [string[]]$Arguments = @()
+    )
+    if (-not (Test-Path -LiteralPath $RepoRoot -PathType Container)) {
+        return Invoke-Capture $Exe $Arguments
+    }
+    Push-Location -LiteralPath $RepoRoot
+    try { return Invoke-Capture $Exe $Arguments }
+    finally { Pop-Location }
+}
+
 function Get-PinnedToolchain {
     # Parse channel/targets out of rust-toolchain.toml without a TOML parser.
     param([Parameter(Mandatory = $true)][string]$RepoRoot)
@@ -269,7 +286,7 @@ function Test-LumeGxPrerequisites {
 
     if ($rustc) {
         if ($safeToProbeRust) {
-            $v = Invoke-Capture $rustc @('--version')
+            $v = Invoke-RustProbe $RepoRoot $rustc @('--version')
             $results += New-CheckResult 'rustc' 'OK' ("{0} ({1})" -f $v.Output, $rustc)
         }
         else {
@@ -283,7 +300,7 @@ function Test-LumeGxPrerequisites {
     }
     if ($cargo) {
         if ($safeToProbeRust) {
-            $v = Invoke-Capture $cargo @('--version')
+            $v = Invoke-RustProbe $RepoRoot $cargo @('--version')
             $results += New-CheckResult 'cargo' 'OK' ("{0} ({1})" -f $v.Output, $cargo)
         }
         else {
@@ -332,7 +349,7 @@ function Test-LumeGxPrerequisites {
     }
 
     if ($rustc -and $safeToProbeRust) {
-        $vv = Invoke-Capture $rustc @('-vV')
+        $vv = Invoke-RustProbe $RepoRoot $rustc @('-vV')
         if ($vv.Output -match '(?m)^host:\s*(\S+)') {
             $hostTriple = $Matches[1]
             if ($hostTriple -eq 'x86_64-pc-windows-msvc') {

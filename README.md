@@ -286,6 +286,7 @@ build: it fetches 13 files of AMD's FidelityFX SDK. Without them the build warns
 - **[PengVIn](https://git.gtahub.st/joshdude/PengVIn)** (`GPL-3.0`), after Hufflez's Linux build, for where the game chooses its PS5 Pro preset.
 - **[VODKA](https://github.com/skuza-oss/vodka)** (`GPL-3.0`) for the far street lamps (PandaChanMan) and the reflections at the ultra quality (MarkPorohnja and others), and for where a moved texture is exchanged while the textures' heaps are compacted.
 - **[Mandy](https://git.gtahub.st/Mandy/Mandy)** (`GPL-3.0-or-later`) for keeping our frame generation off while OptiScaler generates frames, and for taking the raw mouse back from a plugin or overlay (see [NOTICE](NOTICE)).
+- **coroq** (`GPL-3.0-or-later`) by Coroq for the finding that shapes with a header not loaded yet can harm the ray tracing structures, which came to us through clancy-larp (see [NOTICE](NOTICE)).
 - **icyFri** for the study of graphics cards with little memory and the order of memory that comes from it.
 - **[VIda-LARP](https://github.com/Zelbrad/VIda-LARP)** (`GPL-3.0`) by Zelbrad for the even frame pacing: a frame after a late one is not made up for by a faster one.
 - **[Whiskey](https://github.com/nerofrizzy/Whiskey)** (`GPL-3.0`) by frizzynero for the sun's shadow tiles.

@@ -515,22 +515,104 @@ fn windows_name() -> Option<String> {
     Some(windows_text(&product, reg_text(KEY, "DisplayVersion").as_deref().unwrap_or(""), &build))
 }
 
-/// Whether the player is told that Developer Mode would let the layer have card memory the CPU
-/// writes directly: Windows `build` is known and before 24H2 (from there on Windows gives it by
-/// itself), `developer_mode` is off, and the Environment variables field (`extra`) does not turn
-/// it off (`LARP_UPLOAD_HEAPS_OPT_IN` or `LARP_GPU_UPLOAD_HEAPS`).
-fn wants_developer_mode(build: Option<u32>, developer_mode: bool, extra: &str) -> bool {
+/// What the launcher tells of ReBAR: whether the last session had card memory the CPU writes directly
+/// (GPU upload heaps), and if not, what stands in the way.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Rebar {
+    On,
+    /// No session yet, or something was changed since that decides it.
+    Unchecked,
+    /// Windows before 24H2 gives it only with Developer Mode, which is off.
+    DeveloperMode,
+    /// Asked for as it should be, and the driver has none.
+    Bios,
+    /// The same on an RX 5000, whose driver may want a value in the registry as well. (The player's to write.)
+    Rx5000,
+    /// None, on a card that may never have it ([`may_lack_rebar`]).
+    OldCard,
+    /// Not asked for, as this file of another program was loaded beside the layer.
+    OtherDll(String),
+    /// Switched off by the player's variables.
+    Off,
+}
+
+impl Rebar {
+    /// The text that says what to do; none where there is nothing to.
+    pub fn advice(&self, lang: Lang) -> Option<String> {
+        match self {
+            Rebar::On | Rebar::Unchecked | Rebar::Off => None,
+            Rebar::DeveloperMode => Some(text(lang, "dev_mode").to_owned()),
+            Rebar::Bios => Some(text(lang, "rebar_bios").to_owned()),
+            Rebar::Rx5000 => Some(text(lang, "rebar_rx5000").to_owned()),
+            Rebar::OldCard => Some(text(lang, "rebar_old_card").to_owned()),
+            Rebar::OtherDll(dll) => Some(fmt(text(lang, "rebar_other_dll"), &[dll])),
+        }
+    }
+}
+
+/// [`Rebar`] from the start of the last session's `log`, Windows' `build`, whether its Developer Mode
+/// is on now, the Environment variables field (`extra`) and the card's name.
+///
+/// The `host can:` line is the answer; the line of the request only says why it is no. A Direct3D of
+/// another driver's set (`LARP_OWN_DLLS=trust`) refuses the request and has the heaps all the same,
+/// so there a refusal says nothing of Developer Mode.
+fn rebar_of(log: Option<&str>, build: Option<u32>, developer_mode: bool, extra: &str, card: &str) -> Rebar {
     let off = |name: &str| {
         let value = crate::play::extra_variables(extra).filter(|(n, _)| n == name).last();
         value.is_some_and(|(_, v)| ["0", "off", "false"].iter().any(|w| v.eq_ignore_ascii_case(w)))
     };
-    build.is_some_and(|b| b < 26100) && !developer_mode && !off("LARP_UPLOAD_HEAPS_OPT_IN") && !off("LARP_GPU_UPLOAD_HEAPS")
+    let Some(log) = log else { return Rebar::Unchecked };
+    // The last ones: a game that starts itself again goes on in the same log.
+    let Some((before, has)) = log.rsplit_once("host can: GPU upload heaps: ") else { return Rebar::Unchecked };
+    let has = has.starts_with("true");
+    let asked = before.lines().rfind(|l| l.contains("LARP_UPLOAD_HEAPS_OPT_IN") && l.contains("GPU upload heaps")).unwrap_or("");
+    let own_set = before.contains("LARP_OWN_DLLS=trust (for tests)");
+    let needs_mode = build.is_some_and(|b| b < 26100) && !own_set;
+    if off("LARP_UPLOAD_HEAPS_OPT_IN") && needs_mode || off("LARP_GPU_UPLOAD_HEAPS") {
+        return Rebar::Off;
+    }
+    if has {
+        // Given on request, and Developer Mode was turned off since: the next start is refused.
+        let lost = needs_mode && !developer_mode && asked.contains("was granted");
+        return if lost { Rebar::DeveloperMode } else { Rebar::On };
+    }
+    if may_lack_rebar(card) {
+        return Rebar::OldCard;
+    }
+    if let Some((_, rest)) = asked.split_once("not asked for, as a ") {
+        return rest.split_once(" beside LumeGX").map_or(Rebar::Unchecked, |(dll, _)| Rebar::OtherDll(dll.to_owned()));
+    }
+    if asked.contains("was refused") && !own_set {
+        // (On by now, or a newer Windows: the next start tells.)
+        return if needs_mode && !developer_mode { Rebar::DeveloperMode } else { Rebar::Unchecked };
+    }
+    if asked.contains("LARP_UPLOAD_HEAPS_OPT_IN=0") {
+        return Rebar::Unchecked;
+    }
+    // (That value is AMD's own driver's.)
+    if rx_5000(card) && !own_set { Rebar::Rx5000 } else { Rebar::Bios }
 }
 
-/// [`wants_developer_mode`] of this PC. Only reads: Windows' settings are the player's.
-pub fn developer_mode_hint(extra: &str) -> bool {
+fn rx_5000(card: &str) -> bool {
+    let card = card.to_ascii_uppercase();
+    card.contains("RADEON") && ["RX ", "PRO W"].iter().any(|s| number_after(&card, s).is_some_and(|n| (5000..6000).contains(&n)))
+}
+
+/// Whether a card may have no ReBAR at all, by its name: NVIDIA's before the RTX 30, AMD's before
+/// the RX 5000.
+fn may_lack_rebar(card: &str) -> bool {
+    let card = card.to_ascii_uppercase();
+    if card.contains("NVIDIA") || card.contains("GEFORCE") {
+        return !card.contains("RTX") || ["QUADRO", "TITAN"].iter().any(|old| card.contains(old)) || number_after(&card, "GEFORCE RTX ").is_some_and(|n| n < 3000);
+    }
+    let three = |s: &str| card.find(s).is_some_and(|at| card[at + s.len()..].chars().take_while(char::is_ascii_digit).count() == 3);
+    card.contains("RADEON") && (["VEGA", "RADEON VII", "PRO VII"].iter().any(|v| card.contains(v)) || ["RX ", "R9 ", "R7 "].iter().any(|s| three(s)))
+}
+
+/// [`rebar_of`] this PC; none under Wine. Only reads: Windows' settings are the player's.
+pub fn rebar(log: Option<&str>, extra: &str, card: &str) -> Option<Rebar> {
     let build = reg_text(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuild").and_then(|b| b.trim().parse().ok());
-    !on_wine() && wants_developer_mode(build, developer_mode(), extra)
+    (!on_wine()).then(|| rebar_of(log, build, developer_mode(), extra, card))
 }
 
 /// Under Wine, which has no Developer Mode and where the layer does not ask for that memory.
@@ -773,23 +855,101 @@ mod tests {
         assert!(left_text(9 * GB + GB / 2, Lang::En).unwrap().contains("about 9 GB"));
     }
 
+    /// A log's start with this said of the request, and this of the card.
+    fn rebar_log(asked: &str, has: bool) -> String {
+        format!("run: started\n2026-01-01T00:00:00.0Z  INFO larp_gpu::uploadheaps: {asked} build=1\n2026-01-01T00:00:01.0Z  INFO larp_gpu::caps: host can: GPU upload heaps: {has}\n2026-01-01T00:00:01.0Z  INFO larp_gpu::caps: host can: dynamic depth bias: true\n")
+    }
+
+    const GRANTED: &str = "GPU upload heaps (LARP_UPLOAD_HEAPS_OPT_IN): the request for Windows before 24H2 was granted; the `host can:` line says whether the driver has them";
+    const REFUSED: &str = "GPU upload heaps (LARP_UPLOAD_HEAPS_OPT_IN): the request was refused (Developer Mode off, or a runtime without the feature); the host goes on without them";
+    const NATIVE: &str = "GPU upload heaps (LARP_UPLOAD_HEAPS_OPT_IN): this Windows offers them itself (24H2 or later), nothing asked";
+    const OTHERS: &str = "GPU upload heaps (LARP_UPLOAD_HEAPS_OPT_IN): not asked for, as a winmm.dll beside LumeGX is loaded (another program's, such as OptiScaler): a device it has made already would be removed by the request";
+    const CARD: &str = "AMD Radeon RX 6600";
+
     #[test]
-    fn developer_mode_is_asked_for_only_where_it_would_help() {
+    fn rebar_is_told_as_the_last_session_found_it() {
+        let of = |asked, has, build, mode| rebar_of(Some(&rebar_log(asked, has)), Some(build), mode, "", CARD);
+        assert_eq!(rebar_of(None, Some(19045), false, "", CARD), Rebar::Unchecked, "no session yet");
+        assert_eq!(rebar_of(Some("run: started\n"), Some(26100), false, "", CARD), Rebar::Unchecked, "it ended before");
+        for build in [26100, 26200] {
+            assert_eq!(of(NATIVE, true, build, false), Rebar::On);
+            assert_eq!(of(NATIVE, false, build, false), Rebar::Bios);
+        }
         for build in [19045, 22631, 26099] {
-            assert!(wants_developer_mode(Some(build), false, ""), "{build}");
-            assert!(!wants_developer_mode(Some(build), true, ""), "{build}: on already");
+            assert_eq!(of(GRANTED, true, build, true), Rebar::On);
+            assert_eq!(of(GRANTED, false, build, true), Rebar::Bios, "the driver has none");
+            assert_eq!(of(REFUSED, false, build, false), Rebar::DeveloperMode);
+            assert_eq!(of(REFUSED, false, build, true), Rebar::Unchecked, "turned on since");
+            assert_eq!(of(GRANTED, true, build, false), Rebar::DeveloperMode, "turned off since");
         }
-        // 24H2 and later need none; a build that is not known is not judged.
-        for build in [Some(26100), Some(26200), None] {
-            assert!(!wants_developer_mode(build, false, ""), "{build:?}");
+        assert_eq!(of(REFUSED, false, 26100, false), Rebar::Unchecked, "a newer Windows since");
+        assert_eq!(of(OTHERS, false, 19045, false), Rebar::OtherDll("winmm.dll".into()));
+        // A game that started itself again: its last word counts.
+        let twice = rebar_log(REFUSED, false) + &rebar_log(GRANTED, true);
+        assert_eq!(rebar_of(Some(&twice), Some(19045), true, "", CARD), Rebar::On);
+    }
+
+    /// Another driver's Direct3D refuses the request and has the heaps: no word of Developer Mode.
+    #[test]
+    fn rebar_with_another_drivers_direct3d_is_not_a_matter_of_developer_mode() {
+        let own = "LARP_OWN_DLLS=trust (for tests): dxgi.dll in LumeGX's own folder counts as Windows' own for the window's picture";
+        for (has, told) in [(true, Rebar::On), (false, Rebar::Bios)] {
+            let log = format!("{own}\n{}", rebar_log(REFUSED, has));
+            assert_eq!(rebar_of(Some(&log), Some(19045), false, "", CARD), told);
         }
-        // Switched off by the player: nothing to gain.
+        assert_eq!(rebar_of(Some(&rebar_log(REFUSED, true)), Some(19045), false, "", CARD), Rebar::On, "the card's answer counts, not the request's");
+    }
+
+    #[test]
+    fn an_rx_5000s_driver_may_want_more_than_the_bios() {
+        for (card, told) in [("AMD Radeon RX 5700 XT", Rebar::Rx5000), ("Radeon RX 5500", Rebar::Rx5000), ("AMD Radeon(TM) RX 5600M Series", Rebar::Rx5000), ("AMD Radeon RX 6600", Rebar::Bios), ("AMD Radeon RX 9070", Rebar::Bios)] {
+            assert_eq!(rebar_of(Some(&rebar_log(NATIVE, false)), Some(26100), false, "", card), told, "{card}");
+            assert_eq!(rebar_of(Some(&rebar_log(GRANTED, false)), Some(19045), true, "", card), told, "{card}");
+            assert_eq!(rebar_of(Some(&rebar_log(REFUSED, false)), Some(19045), false, "", card), Rebar::DeveloperMode, "{card}: that first");
+        }
+        // With another driver than AMD's the value does nothing.
+        let log = format!("LARP_OWN_DLLS=trust (for tests): dxgi.dll counts\n{}", rebar_log(REFUSED, false));
+        assert_eq!(rebar_of(Some(&log), Some(19045), false, "", "AMD Radeon RX 5700 XT (RADV NAVI10)"), Rebar::Bios);
+    }
+
+    #[test]
+    fn rebar_switched_off_by_the_player_is_no_advice() {
+        let log = rebar_log(REFUSED, false);
         for extra in ["LARP_UPLOAD_HEAPS_OPT_IN=0", "LARP_X=1; larp_gpu_upload_heaps = OFF", "LARP_GPU_UPLOAD_HEAPS=1;LARP_GPU_UPLOAD_HEAPS=false"] {
-            assert!(!wants_developer_mode(Some(22631), false, extra), "{extra}");
+            assert_eq!(rebar_of(Some(&log), Some(22631), false, extra, CARD), Rebar::Off, "{extra}");
         }
+        assert_eq!(rebar_of(Some(&rebar_log(NATIVE, true)), Some(26100), false, "LARP_GPU_UPLOAD_HEAPS=0", CARD), Rebar::Off, "there, and not used");
+        assert_eq!(rebar_of(Some(&rebar_log(NATIVE, true)), Some(26100), false, "LARP_UPLOAD_HEAPS_OPT_IN=0", CARD), Rebar::On, "never asked for there");
         for extra in ["LARP_UPLOAD_HEAPS_OPT_IN=1", "LARP_GPU_UPLOAD_HEAPS=auto", "LARP_GPU_UPLOAD_HEAPS=0;LARP_GPU_UPLOAD_HEAPS=1", "LARP_FED_MAPPED=0"] {
-            assert!(wants_developer_mode(Some(22631), false, extra), "{extra}");
+            assert_eq!(rebar_of(Some(&log), Some(22631), false, extra, CARD), Rebar::DeveloperMode, "{extra}");
         }
+        // Switched off in that session, and no more.
+        let log = rebar_log("GPU upload heaps: LARP_UPLOAD_HEAPS_OPT_IN=0, nothing asked", false);
+        assert_eq!(rebar_of(Some(&log), Some(22631), true, "", CARD), Rebar::Unchecked);
+    }
+
+    #[test]
+    fn cards_that_may_have_no_rebar_have_their_own_words() {
+        for card in ["NVIDIA GeForce GTX 1070", "NVIDIA GeForce GTX 1660 SUPER", "NVIDIA GeForce RTX 2060", "NVIDIA Quadro P3000", "Quadro RTX 4000 NVIDIA", "NVIDIA TITAN RTX", "Radeon RX 580 Series", "AMD Radeon RX Vega", "AMD Radeon VII", "AMD Radeon R9 390"] {
+            assert!(may_lack_rebar(card), "{card}");
+            for asked in [NATIVE, REFUSED] {
+                assert_eq!(rebar_of(Some(&rebar_log(asked, false)), Some(19045), false, "", card), Rebar::OldCard, "{card}");
+            }
+            assert_eq!(rebar_of(Some(&rebar_log(NATIVE, true)), Some(26100), false, "", card), Rebar::On, "{card}: has it all the same");
+        }
+        for card in ["NVIDIA GeForce RTX 3050 Laptop GPU", "NVIDIA GeForce RTX 4060", "NVIDIA RTX A2000", "NVIDIA RTX 2000 Ada Generation", "AMD Radeon RX 5700 XT", "AMD Radeon RX 9070", "AMD Radeon AI PRO R9700", "Intel(R) Arc(TM) B580 Graphics", ""] {
+            assert!(!may_lack_rebar(card), "{card}");
+        }
+    }
+
+    #[test]
+    fn rebar_advice_is_there_in_every_language() {
+        for told in [Rebar::DeveloperMode, Rebar::Bios, Rebar::Rx5000, Rebar::OldCard, Rebar::OtherDll("dxgi.dll".into())] {
+            let all: std::collections::HashSet<_> = Lang::ALL.iter().map(|&l| told.advice(l).unwrap()).collect();
+            assert_eq!(all.len(), Lang::ALL.len(), "{told:?}");
+            assert!(all.iter().all(|t| t.contains("ReBAR") && !t.contains('{') && (!matches!(told, Rebar::OtherDll(_)) || t.contains("dxgi.dll"))), "{told:?}");
+        }
+        assert!([Rebar::On, Rebar::Unchecked, Rebar::Off].iter().all(|told| told.advice(Lang::En).is_none()));
     }
 
     #[test]

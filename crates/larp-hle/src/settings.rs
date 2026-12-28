@@ -608,12 +608,41 @@ fn most_generated() -> u32 {
     MOST_GENERATED.get()
 }
 
-/// Whether the menus offer a choice: HelixSR's frame generation only where its DLL is, no more
+#[cfg(not(test))]
+fn dlss_generation_not_here() -> bool {
+    larp_gpu::dlssfg::dlss_not_here().is_some()
+}
+
+/// (As [`MOST_GENERATED`].)
+#[cfg(test)]
+thread_local!(static DLSS_GENERATION_NOT_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+#[cfg(test)]
+fn dlss_generation_not_here() -> bool {
+    DLSS_GENERATION_NOT_HERE.get()
+}
+
+/// Whether the card has little memory ([`larp_gpu::cardmem::under_7_gb`]).
+#[cfg(not(test))]
+fn small_card() -> bool {
+    larp_gpu::cardmem::under_7_gb()
+}
+
+/// (As [`MOST_GENERATED`].)
+#[cfg(test)]
+thread_local!(static SMALL_CARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+#[cfg(test)]
+fn small_card() -> bool {
+    SMALL_CARD.get()
+}
+
+/// Whether the menus offer a choice: HelixSR's frame generation only where its DLL is, DLSS's not on another
+/// maker's card once it is known not to run (on an NVIDIA card the row says why: a driver, a file), no more
 /// generated frames than the chosen generator makes on this card, and a rate that is no whole number of
 /// pictures only with the generator that makes it.
 fn offered(def: &Setting, i: usize) -> bool {
     match (def.target, &def.choices[i]) {
         (Target::FrameGenerator, c) if c.text == "helixsr" => larp_gpu::dlssfg::helix_found(),
+        (Target::FrameGenerator, c) if c.text == "dlss" => extra::nvidia() || !dlss_generation_not_here(),
         (Target::FrameGeneration, c) if c.value.fract() != 0.0 || c.value >= 10.0 => larp_gpu::dlssfg::makes_any_rate(),
         (Target::FrameGeneration, c) => c.value <= f64::from(most_generated()),
         _ => true,

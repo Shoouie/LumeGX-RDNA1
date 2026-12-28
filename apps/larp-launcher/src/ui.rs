@@ -387,7 +387,7 @@ pub struct App {
     cache_stop: Arc<std::sync::atomic::AtomicBool>,
     /// What Status tells of ReBAR (none under Wine), and the variables and card that was judged by;
     /// looked at again when the window comes back to the front.
-    dev_hint: Option<(bool, String)>,
+    rebar: Option<(Option<system::Rebar>, String)>,
     /// DLLs in place that are not the build the launcher fetches (Status), and their check while
     /// it runs on a thread of its own.
     swaps: Vec<(deps::Set, deps::Swap)>,
@@ -1595,7 +1595,7 @@ impl App {
             "sharpening" => {
                 let mut v = vec![("default".to_owned(), t("v_sharp_default")), ("off".to_owned(), t("v_off_f"))];
                 // In percent, as in F10.
-                v.extend(["0.2", "0.4", "0.6", "0.8", "1", "1.25", "1.5", "1.75", "2"].map(|x| named(x.to_owned())));
+                v.extend(play::SHARPENING.map(|x| named(x.to_owned())));
                 if let Some(last) = v.last_mut() {
                     last.1 = format!("{} ({})", last.1, t("v_max"));
                 }

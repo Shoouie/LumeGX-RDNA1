@@ -155,7 +155,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "menu.page.picture",
         &[
             ("look.section.output", &["*console", "resolution", "borderless", "+stretch", "+tearing"]),
-            ("look.section.upscaler", &["upscaler", "upscaler_mode", "scaling_mode", "upscaler_sharpening", "manual_mip_bias", "taa"]),
+            ("look.section.upscaler", &["upscaler", "upscaler_mode", "upscaler_sharpening", "manual_mip_bias", "taa"]),
             ("look.section.image", &["exposure", "gamma", "lighting"]),
             ("look.section.effects", &["motion_blur", "motion_blur_scale", "motion_blur_limit", "vignette", "film_grain", "lens_flares"]),
         ],
@@ -196,9 +196,16 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
 /// here.
 const WITHOUT_READER: [&str; 5] = ["desired_fps", "graphics_quality_preset", "texture_quality", "sharpen_intensity", "async_compute_enabled"];
 
-/// Whether the option `key` never has a row here: nothing reads it, or it is not offered for now.
+/// Whether the option `key` changes nothing whatever else is set; no row in either menu, its value stays in the file.
+/// `scaling_mode`: the title works out a size by it, and its own upscaler, which picks two thirds, writes over that
+/// (title+0x1DE4030, +0x28F1E70); with one of the layer's upscalers the size is that one's.
+pub(super) fn without_effect(key: &str) -> bool {
+    key == "scaling_mode"
+}
+
+/// Whether the option `key` never has a row here: nothing reads it, it changes nothing, or it is not offered for now.
 fn without_row(key: &str) -> bool {
-    WITHOUT_READER.contains(&key) || larp_game::settings::hidden(key)
+    WITHOUT_READER.contains(&key) || without_effect(key) || larp_game::settings::hidden(key)
 }
 
 /// The untested options' tabs, by their keys.
@@ -232,6 +239,10 @@ fn tabs(s: &State) -> Vec<Tab> {
                 Item::Opt(o) => !hidden(s, &s.opts[o]),
                 // Nothing for it to do with frame generation off, nor with XeSS's, for which the file has the layer's own off.
                 Item::Start(i) if super::extra::STARTS[i].key == super::extra::FG_QUEUE => is_on(s, "frame_generation") != Some(false),
+                // (One that is on stays in sight, with the note why it does nothing, until it is turned off.)
+                Item::Start(i) if super::extra::STARTS[i].key == super::extra::MFG_UNLOCKER => {
+                    super::extra::nvidia() || super::extra::fixed(i) || !super::extra::is_default(s, i)
+                }
                 _ => true,
             });
         }
@@ -1283,7 +1294,9 @@ fn view(s: &State) -> View {
             if o.key == super::extra::FG_QUEUE && let Some(dll) = larp_gpu::other_dxgi() {
                 notes.push(larp_core::i18n::format("look.start.fg_present_queue.other_dxgi", &[&dll]));
             }
-            if o.key == "mfg_unlocker" && larp_core::mfg::NOT_FOR_CARD.load(std::sync::atomic::Ordering::Relaxed) {
+            if o.key == super::extra::MFG_UNLOCKER
+                && (!super::extra::nvidia() || larp_core::mfg::NOT_FOR_CARD.load(std::sync::atomic::Ordering::Relaxed))
+            {
                 notes.push(t("look.start.mfg_unlocker.not_nvidia").to_owned());
             }
             (
@@ -1336,7 +1349,14 @@ fn view(s: &State) -> View {
                 let kind = opt_of(s, "frame_generator").map_or("", |o| menu::setting_label(o.def));
                 notes.push(larp_core::i18n::format("look.slider.needs_mvfg", &[&kind]));
             }
-            if matches!(opt.def.key, "scaling_mode" | "upscaler_mode") {
+            if super::small_card() {
+                match opt.def.key {
+                    "frame_generation" | "frame_generator" => notes.push(t("look.note.small_card.frame_generation").to_owned()),
+                    "upscaler_mode" => notes.push(t("look.note.small_card.upscaler").to_owned()),
+                    _ => {}
+                }
+            }
+            if matches!(opt.def.key, "upscaler" | "upscaler_mode") {
                 let (w, h) = output_size(s);
                 notes.push(larp_core::i18n::format("look.res.output", &[&format!("{w} × {h}")]));
             }
@@ -1463,7 +1483,6 @@ fn is_on(s: &State, key: &str) -> Option<bool> {
 fn hidden(s: &State, opt: &super::Opt) -> bool {
     const AMD: u32 = 0x1002;
     match opt.def.key {
-        "scaling_mode" => upscaler_on(s),
         "upscaler_mode" | "upscaler_sharpening" => !upscaler_on(s),
         "frame_generator" => is_on(s, "frame_generation") == Some(false),
         "motion_blur_scale" | "motion_blur_limit" => is_on(s, "motion_blur") == Some(false),
@@ -1496,8 +1515,9 @@ pub(super) fn default_choice(opt: &super::Opt) -> Option<usize> {
 /// for the others the first value is the default.
 fn picks(opt: &super::Opt) -> Vec<super::Pick> {
     // (A saved 3x or 4x stays in the row until another is chosen: the row says what was asked for, the
-    // note under it what runs and why, and it counts again with a generator that makes as many.)
-    let kept = |i| opt.def.target == Target::FrameGeneration && opt.wanted == Some(i);
+    // note under it what runs and why, and it counts again with a generator that makes as many. So with a
+    // saved generator that cannot run here: it is the choice again on a card, or with files, that it runs on.)
+    let kept = |i| matches!(opt.def.target, Target::FrameGeneration | Target::FrameGenerator) && opt.wanted == Some(i);
     let all = (0..opt.def.choices.len()).filter(|&i| super::offered(opt.def, i) || kept(i));
     match default_choice(opt) {
         Some(d) => all.map(|i| (i != d).then_some(i)).collect(),
@@ -1577,22 +1597,12 @@ fn capital(text: &str) -> String {
     }
 }
 
-/// The render size of a value of the render scale or of the upscaler's mode,
-/// after its name: "2/3 · 1280 × 720".
+/// The render size of the upscaler's mode, or of the title's own upscaler where none of the layer's is on,
+/// after its name: "Off · 1280 × 720".
 fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> String {
     let (w, h) = output_size(s);
     let size = match opt.def.key {
-        "scaling_mode" => {
-            let i = match pick {
-                Some(i) => Some(i),
-                None => opt.title.map(|v| v as usize),
-            };
-            i.and_then(|i| opt.def.choices.get(i)).and_then(|c| {
-                let (a, b) = c.text.split_once('/')?;
-                let (a, b): (f64, f64) = (a.parse().ok()?, b.parse().ok()?);
-                Some(((w as f64 * a / b).round() as u32, (h as f64 * a / b).round() as u32))
-            })
-        }
+        "upscaler" => pick.filter(|&i| opt.def.choices[i].value == 0.0).map(|_| (own_side(w), own_side(h))),
         "upscaler_mode" => {
             let r = match &opt.env {
                 Some((_, v)) => *v,
@@ -1607,6 +1617,12 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
         Some((a, b)) => format!("{text} · {a} × {b}"),
         None => text,
     }
+}
+
+/// One side of what the title's own upscaler renders for an output side `x`: two thirds, the fraction dropped
+/// (title+0x7E9440), not on the grid.
+fn own_side(x: u32) -> u32 {
+    (x as f32 * (2.0 / 3.0)) as u32
 }
 
 /// One side of the render size the menu shows for an output side `x` at
@@ -2808,6 +2824,29 @@ mod tests {
         assert_eq!(kept.keys().collect::<Vec<_>>(), ["stretch"], "of another tab");
     }
 
+    /// With the upscaler off the size told is the one the title draws, whatever its render scale says, and that
+    /// option has no row in either menu.
+    #[test]
+    fn the_titles_own_size_is_told_beside_off() {
+        let mut s = crate::settings::test_state();
+        let (upscaler, resolution, scale) = (at(&s, "upscaler"), at(&s, "resolution"), at(&s, "scaling_mode"));
+        let size = |s: &State, text: &str| {
+            let i = s.opts[resolution].def.choices.iter().position(|c| c.text == text);
+            assert!(i.is_some(), "{text}");
+            i
+        };
+        for (output, told) in [("1920x1080", "Off · 1280 × 720"), ("2560x1440", "Off · 1706 × 960"), ("3840x2160", "Off · 2560 × 1440")] {
+            s.opts[resolution].wanted = size(&s, output);
+            for picked in [None, Some(0), Some(1)] {
+                s.opts[scale].wanted = picked;
+                assert_eq!(with_size(&s, &s.opts[upscaler], Some(0), "Off".to_owned()), told);
+            }
+        }
+        assert_eq!(with_size(&s, &s.opts[upscaler], Some(2), "FSR".to_owned()), "FSR");
+        assert_eq!(with_size(&s, &s.opts[upscaler], None, "DLSS or FSR".to_owned()), "DLSS or FSR");
+        assert!((0..4).all(|page| !menu::on_page(&s, page).contains(&scale)));
+    }
+
     #[test]
     fn rows_that_do_nothing_are_not_shown() {
         let mut s = crate::settings::test_state();
@@ -2820,7 +2859,7 @@ mod tests {
         let (upscaler, generation, blur, rate) = (at(&s, "upscaler"), at(&s, "frame_generation"), at(&s, "motion_blur"), at(&s, "frame_rate"));
         s.opts[upscaler].wanted = Some(0);
         s.opts[generation].wanted = Some(1);
-        assert!(!shown(&s, "upscaler_mode") && !shown(&s, "upscaler_sharpening") && shown(&s, "scaling_mode"));
+        assert!(!shown(&s, "upscaler_mode") && !shown(&s, "upscaler_sharpening") && !shown(&s, "scaling_mode"));
         assert!(shown(&s, "frame_generator"));
         // Not known yet what the title has: shown.
         assert!(shown(&s, "motion_blur_scale") && shown(&s, "sync_interval"));
@@ -2919,7 +2958,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// HelixSR's frame generation has no place in either menu where it is not there, but a saved one is read.
+    /// DLSS's frame generation has no place in the menu of another maker's card, but a saved one is shown as saved.
+    /// An NVIDIA card keeps it: what is missing there can be put right.
+    #[test]
+    fn dlss_frame_generation_is_offered_unless_it_is_known_not_to_run() {
+        let mut s = crate::settings::test_state();
+        let o = at(&s, "frame_generator");
+        let named = |s: &State, name: &str| s.opts[o].def.choices.iter().position(|c| c.text == name);
+        let (dlss, fsr) = (named(&s, "dlss"), named(&s, "fsr"));
+        assert!(picks(&s.opts[o]).contains(&dlss), "not known yet");
+        crate::settings::DLSS_GENERATION_NOT_HERE.set(true);
+        assert!(picks(&s.opts[o]).contains(&dlss), "an NVIDIA card");
+        super::super::extra::NVIDIA.set(false);
+        assert!(!picks(&s.opts[o]).contains(&dlss));
+        s.opts[o].wanted = dlss;
+        let all = picks(&s.opts[o]);
+        assert_eq!(all[picked_of(&s.opts[o], &all)], dlss);
+        s.opts[o].wanted = fsr;
+        assert!(!picks(&s.opts[o]).contains(&dlss), "gone once another is chosen");
+    }
+
+    /// NVIDIA's unlocker has a row on NVIDIA's cards, and elsewhere only while a saved one is on.
+    #[test]
+    fn the_mfg_unlocker_is_offered_on_nvidia_cards_only() {
+        let dir = std::env::temp_dir().join(format!("larp-mfg-row-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = crate::settings::test_state();
+        s.path = dir.join("settings.ini");
+        let i = crate::settings::extra::start("mfg_unlocker").expect("the row");
+        let there = |s: &State| tabs(s).iter().any(|t| rows(t).contains(&Item::Start(i)));
+        assert!(there(&s));
+        crate::settings::extra::NVIDIA.set(false);
+        assert!(!there(&s));
+        set_to(&mut s, Item::Start(i), 1);
+        assert!(there(&s), "on: it can be turned off");
+        set_to(&mut s, Item::Start(i), 0);
+        assert!(!there(&s));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// HelixSR's frame generation has no place in either menu where it is not there, but a saved one is
+    /// read and shown as saved.
     #[test]
     fn helixsr_frame_generation_is_not_offered_without_its_dll() {
         let mut s = crate::settings::test_state();
@@ -2927,10 +3007,38 @@ mod tests {
         let def = s.opts[o].def;
         let helix = def.choices.iter().position(|c| c.text == "helixsr").expect("the choice");
         assert_eq!(crate::settings::parse(def, "helixsr"), Some(Some(helix)));
+        assert!(!picks(&s.opts[o]).contains(&Some(helix)) && picks(&s.opts[o]).len() == def.choices.len());
         s.opts[o].wanted = Some(helix);
         let picks = picks(&s.opts[o]);
-        assert!(!picks.contains(&Some(helix)) && picks.len() == def.choices.len());
-        assert_eq!(picks[picked_of(&s.opts[o], &picks)], None);
+        assert_eq!(picks[picked_of(&s.opts[o], &picks)], Some(helix));
+    }
+
+    /// What frame generation and Native take of a small card's memory stands with their rows there, and
+    /// nowhere else; no choice changes for it.
+    #[test]
+    fn a_small_cards_memory_is_told_of_beside_the_choices() {
+        let _one = RATES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = crate::settings::test_state();
+        let generation = at(&s, "frame_generation");
+        s.opts[generation].wanted = Some(1);
+        let notes = |s: &mut State, key: &str| {
+            let o = at(s, key);
+            let (tab, row) = tabs(s).iter().enumerate().find_map(|(i, t)| Some((i, rows(t).iter().position(|r| *r == Item::Opt(o))?))).unwrap();
+            s.menu.look.row = vec![0; tabs(s).len()];
+            (s.menu.look.tab, s.menu.look.row[tab]) = (tab, row);
+            view(s).notes.join("\n")
+        };
+        let (fg, native) = (t("look.note.small_card.frame_generation"), t("look.note.small_card.upscaler"));
+        let wanted: Vec<_> = s.opts.iter().map(|o| o.wanted).collect();
+        for small in [false, true] {
+            crate::settings::SMALL_CARD.set(small);
+            assert_eq!(notes(&mut s, "frame_generation").contains(fg), small);
+            assert_eq!(notes(&mut s, "frame_generator").contains(fg), small);
+            assert_eq!(notes(&mut s, "upscaler_mode").contains(native), small);
+            assert!(!notes(&mut s, "texture_detail").contains("7 GB"));
+        }
+        crate::settings::SMALL_CARD.set(false);
+        assert_eq!(s.opts.iter().map(|o| o.wanted).collect::<Vec<_>>(), wanted);
     }
 
     /// FSR makes one frame to each of the game's: no 3x or 4x to choose, but a saved one is not shown as another.
@@ -3210,8 +3318,10 @@ mod tests {
     #[test]
     fn the_layout_holds_at_every_size_text_size_and_language() {
         let _one = RATES.lock().unwrap_or_else(|e| e.into_inner());
-        // The generator with every rate: frame generation's slider is then at its longest.
+        // The generator with every rate: frame generation's slider is then at its longest. And the notes of a
+        // small card, which make its help longer.
         larp_gpu::dlssfg::ask_generator(Some(3));
+        crate::settings::SMALL_CARD.set(true);
         let mut faults: Vec<String> = Vec::new();
         let mut seen = std::collections::HashSet::new();
         for lang in ["en", "de", "zh-CN"] {
@@ -3230,7 +3340,10 @@ mod tests {
                     let long = crate::settings::extra::start(crate::settings::extra::FG_QUEUE).map(Item::Start);
                     let long = list.iter().position(|i| Some(*i) == long);
                     let slider = list.iter().position(|i| *i == Item::Opt(generation));
-                    for at in [0, n - 1].into_iter().chain(long).chain(slider) {
+                    // And the one with the values and a small card's note.
+                    let mode = at(&s, "upscaler_mode");
+                    let mode = list.iter().position(|i| *i == Item::Opt(mode));
+                    for at in [0, n - 1].into_iter().chain(long).chain(slider).chain(mode) {
                         s.menu.look.row = vec![at; count];
                         let mut v = view(&s);
                         for (w, h) in OUTPUTS {
@@ -3251,6 +3364,7 @@ mod tests {
         }
         larp_core::i18n::initialize(Some("en"));
         larp_gpu::dlssfg::ask_generator(None);
+        crate::settings::SMALL_CARD.set(false);
         assert!(faults.is_empty(), "{} faults, first: {:#?}", faults.len(), &faults[..faults.len().min(25)]);
     }
 

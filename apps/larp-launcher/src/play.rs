@@ -835,6 +835,9 @@ fn ini_values(path: &Path) -> std::collections::HashMap<String, String> {
 /// The limits of the textures' memory the launcher offers beside off and auto, as F10 has them.
 pub const TEXTURE_MEMORY: [&str; 6] = ["400 MB", "600 MB", "800 MB", "1000 MB", "1200 MB", "1500 MB"];
 
+/// The strengths of the upscaler's sharpening, as F10 has them.
+pub const SHARPENING: [&str; 14] = ["0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1", "1.25", "1.5", "1.75", "2"];
+
 /// The mouse sensitivities the launcher offers.
 pub const MOUSE_SENS: [&str; 6] = ["0.5", "0.75", "1.0", "1.25", "1.5", "2.0"];
 
@@ -1106,7 +1109,7 @@ fn setting_defaults(layer: &Layer) -> String {
 /// What the game's own files hold of the launcher's choices ([`menu_choices`] in reverse): a
 /// change made in the F10 menu, which writes them while the game runs, is taken into `s`, so
 /// that the launcher shows it and PLAY does not write it back over. A value the launcher has no
-/// choice for (a sharpening of 0.3, a resolution it does not list) leaves the launcher's
+/// choice for (a sharpening of 0.35, a resolution it does not list) leaves the launcher's
 /// own, and PLAY leaves it in the file ([`to_write`]). `default` in the world's load is `keep`, so
 /// that a profile's value does not come back; in the options PS5 Pro holds it is no choice of the
 /// player's, and they stay held. Intel XeSS frame generation, which the game's files do not hold,
@@ -1176,7 +1179,7 @@ pub fn sync_from_game(s: &mut Settings, layer: Option<&Layer>) -> Vec<&'static s
         (Some("off"), _) => put(s, "upscaler", "game taa".to_owned()),
         _ => {}
     }
-    if let Some(v) = get(&file, "upscaler_sharpening").filter(|v| matches!(*v, "default" | "off" | "0.2" | "0.4" | "0.6" | "0.8" | "1" | "1.25" | "1.5" | "1.75" | "2")) {
+    if let Some(v) = get(&file, "upscaler_sharpening").filter(|v| matches!(*v, "default" | "off") || SHARPENING.contains(v)) {
         put(s, "sharpening", v.to_owned());
     }
     match (get(&file, "frame_generation"), get(&file, "frame_generator")) {
@@ -2386,7 +2389,7 @@ mod tests {
             ("upscaler", &["game taa"]),
             ("language", &["auto", "en", "pt-BR", "es", "de", "fr", "pl", "tr", "zh-CN", "zh-TW"]),
             ("frame_rate", &["30", "40", "60"]),
-            ("sharpening", &["default", "off", "0.2", "0.4", "0.6", "0.8", "1", "1.25", "1.5", "1.75", "2"]),
+            ("sharpening", &["default", "off", "0.1", "0.2", "0.3", "0.4", "0.5", "0.6", "0.7", "0.8", "0.9", "1", "1.25", "1.5", "1.75", "2"]),
             ("frame_generation", &["off", "fsr 2x", "mvfg auto 30", "mvfg auto 40", "mvfg auto 60", "mvfg 1.1x", "mvfg 1.2x", "mvfg 2x", "mvfg 2.5x", "mvfg 3x", "mvfg 3.9x", "mvfg 4x", "dlss 2x", "dlss 3x", "dlss 4x", "xess 2x", "xess 3x", "xess 4x", "helixsr 2x"]),
             ("exposure", &["-2", "-1.5", "-1", "-0.75", "-0.5", "-0.25", "0", "0.25", "0.5", "0.75", "1", "1.5", "2"]),
             ("world_lod", &["keep", "default", "0.5"]),
@@ -2881,7 +2884,7 @@ mod tests {
                 ("upscaler_mode", "quality".into()),
                 ("frame_rate", "60".into()),
                 ("borderless", "on".into()),
-                ("upscaler_sharpening", "0.3".into()),
+                ("upscaler_sharpening", "0.35".into()),
                 ("exposure", "-1.0".into()),
                 ("texture_detail", "1 level down".into()),
             ],
@@ -2893,7 +2896,7 @@ mod tests {
         assert_eq!(s.get("upscaler"), "fsr quality");
         assert_eq!(s.get("frame_rate"), "60");
         assert_eq!(s.get("window_mode"), "borderless");
-        assert_eq!(s.get("sharpening"), before_sharp, "0.3 is no launcher choice");
+        assert_eq!(s.get("sharpening"), before_sharp, "0.35 is no launcher choice");
         assert_eq!(exposure(s.get("exposure")), "-1.0");
         assert_eq!(s.get("texture_detail"), "1 level down");
         assert_eq!(s.get("perf_panel"), "compact");
@@ -2958,17 +2961,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// Every step F10 has is one here too, so that the launcher shows what the game uses.
+    #[test]
+    fn f10s_sharpening_steps_are_all_taken() {
+        let steps = larp_game::settings::SETTINGS.iter().find(|o| o.key == "upscaler_sharpening").unwrap().choices;
+        assert_eq!(steps.iter().map(|c| c.text).filter(|t| *t != "off").collect::<Vec<_>>(), SHARPENING);
+        let (d, layer, mut s) = played("sharp", true, &[("upscaler", "fsr quality"), ("sharpening", "0.2")]);
+        let ini = layer.home.join("data").join("7952987A").join("settings.ini");
+        set_ini_values(&ini, &vec![("upscaler_sharpening", "0.3".into())]).unwrap();
+        s = reopened(&s, &layer);
+        assert_eq!(s.get("sharpening"), "0.3");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn f10s_values_with_no_choice_here_stay_until_one_is_made() {
         let (d, layer, mut s) = played("beyond", true, &[("upscaler", "fsr quality"), ("sharpening", "0.2")]);
         let data = layer.home.join("data").join("7952987A");
-        set_ini_values(&data.join("settings.ini"), &vec![("upscaler_sharpening", "0.3".into())]).unwrap();
+        set_ini_values(&data.join("settings.ini"), &vec![("upscaler_sharpening", "0.35".into())]).unwrap();
         set_ini_values(&data.join("menu_style.ini"), &vec![("perf_overlay", "mini".into())]).unwrap();
         let value = |file: &str, k: &str| ini_values(&data.join(file)).get(k).cloned().unwrap_or_default();
         for _ in 0..2 {
             s = reopened(&s, &layer);
             write_as_play(&mut s, &layer);
-            assert_eq!(value("settings.ini", "upscaler_sharpening"), "0.3");
+            assert_eq!(value("settings.ini", "upscaler_sharpening"), "0.35");
             assert_eq!(value("menu_style.ini", "perf_overlay"), "mini");
         }
         s.set("sharpening", "0.6");
@@ -3194,7 +3210,7 @@ mod tests {
         ("perf_panel", "on"), ("shader_notice", "always"), ("audio_lock", "off"), ("pipelines_at_menu", "on"), ("pipeline_wait", "8"),
         ("cpu_reuse", "off"), ("mesh_defer", "off"), ("simple_light", "on"), ("recording_threads", "5"), ("async_compute", "on"),
         ("world_lod", "keep"), ("draw_scale", "60%"), ("crowd_density", "50%"), ("traffic_density", "25%"),
-        ("title_options", "rt_local_shadows=low;local_shadow_quality=high"), ("check_seen", "x"), ("mfg_seen", "on"), ("files_seen", "x"),
+        ("title_options", "rt_local_shadows=low;local_shadow_quality=high"), ("check_seen", "x"), ("mfg_seen", "on"), ("files_seen", "x"), ("files_stop", "5"),
         ("extra", "LARP_X=1"), ("hide_on_play", "off"), ("skip_intro", "off"), ("achievement_popup", "off"), ("achievement_place", "top"), ("achievement_size", "large"), ("rdnative", "on"),
     ];
 

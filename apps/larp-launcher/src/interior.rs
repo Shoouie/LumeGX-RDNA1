@@ -1056,7 +1056,8 @@ impl App {
         }
         self.pad(ui);
         self.group(ui, self.t("grp_status"));
-        self.developer_hint(ui);
+        self.rebar_hint(ui);
+        self.cache_hint(ui);
         self.status(ui);
     }
     /// A quiet line above Status with what there is to say, and a button where `button` names one:
@@ -1292,6 +1293,14 @@ impl App {
                 Some(have) => ("rdn_name", Dot::Good, format!("{}  ·  {}", have.version, self.t(if self.s.on("rdnative") { "on" } else { "off" })), self.t("rdn_note").to_owned(), None),
                 None => ("rdn_name", Dot::Offer, self.t("rdn_missing").to_owned(), String::new(), Some(deps::Set::RdNative)),
             });
+        }
+        if let Some((Some(rebar), _)) = &self.rebar {
+            let (dot, value) = match rebar {
+                system::Rebar::On => (Dot::Good, "on"),
+                system::Rebar::Unchecked => (Dot::Offer, "rebar_unchecked"),
+                _ => (Dot::Offer, "off"),
+            };
+            rows.push(("st_rebar", dot, self.t(value).to_owned(), rebar.advice(self.lang).unwrap_or_default(), None));
         }
         let dir = self.s.get("game_dir").trim().to_owned();
         let game = match self.game_state() {
@@ -1633,6 +1642,11 @@ impl App {
             self.s.set(key, value);
         }
     }
+    /// Whether the card is known to have little memory: what takes some of it is told of beside its choice.
+    fn small_card(&self) -> bool {
+        self.hw.as_ref().is_some_and(|h| h.vram_gb > 0. && h.vram_gb < profiles::SMALL_CARD_GB)
+    }
+
     fn page_quality(&mut self, ui: &mut egui::Ui) {
         let fsr = play::has_fsr(self.root.layer.as_ref());
         let host = self.profile_host();
@@ -1698,6 +1712,9 @@ impl App {
             // It is the upscaler's: DLSS and XeSS run without it.
             fsr && self.s.get("upscaler").starts_with("fsr "),
         );
+        if self.small_card() {
+            banner(ui, self.t("small_card_upscaler"), false);
+        }
         if !self.has_rtx && play::helixsr_k_dll(self.root.layer.as_ref()).is_some() {
             let r = slot(ui, 65.);
             self.choose(
@@ -1732,6 +1749,9 @@ impl App {
             "\u{e9d9}",
             uses_fsr,
         );
+        if self.small_card() {
+            banner(ui, self.t("small_card_framegen"), false);
+        }
         // With frame generation off too, so that it is found; another generator has its rate in its name.
         if uses_fsr && (self.s.get("frame_generation") == "off" || self.s.get("frame_generation").starts_with("mvfg ")) {
             let row = slot(ui, 64.);

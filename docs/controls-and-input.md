@@ -13,6 +13,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 - Every key press, click and wheel notch reaches the game as a press of its own, up to 8 of a button, however short it is and however long a frame takes, for up to a second; in menus and with either keyboard layout too. This does not change key bindings, extend mouse movement or generate repeated presses.
 - **The game has the mouse without a click** while its window is in front, after the shaders are made. In `auto`, once you use a controller the mouse is free again, until you press a key or click in the picture; after a click it stays the game's, controller or not.
 - **Release mouse:** Press **`F6`** (again, or a click, takes it back), **`F10`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
+- **`F5`: on-foot keys in vehicles.** For a seat in which the game expects the keys you use on foot. While it is on, keyboard driving and the flight keys are off, so **`W` and `S` do not drive**; press `F5` again to drive. A notice at the right edge says which it is. It is off at every start.
 
 ### Keys in the game's own input system (`LARP_CONTROLS=native`, to try)
 The game maps every control to actions with names of their own (`INPUT_JUMP`, `INPUT_VEH_CAR_ACCELERATE`), and this version of it has no key for any. With `LARP_CONTROLS=native` LumeGX adds keys and mouse buttons there, in place of pressing the buttons of a gamepad for them. The game then decides by what you are doing which action of a key counts, as it does for a gamepad's buttons, and prompts show the key of the very action.
@@ -55,6 +56,7 @@ The game maps every control to actions with names of their own (`INPUT_JUMP`, `I
 | **Pause** | `Esc` or `P` | Menu |
 | **Larp Settings Menu** | **`F10`** | — |
 | **Larp Performance Overlay** | **`F9`**: once for the compact meter, again within 5 seconds for the full panel, then off. While frame generation runs, both also show the rate the screen gets with the generated frames, in green (in the compact meter under the game's own rate, "With FG"). Both have a CPU row: how busy the whole PC keeps the processor (not only the game), and a small bar for each core, coloured by its load (blue, amber from 60%, red from 90%). A core with two threads shows the busier one; performance cores come first, then a gap and the efficiency cores. The graphics card's use is there too, as Windows' Task Manager shows it in the card's 3D graph (the whole PC's, not only the game's); near 100% is normal for a card | — |
+| **On-foot keys in vehicles** | **`F5`** (again: driving keys back) | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 
 ### Controls profiles

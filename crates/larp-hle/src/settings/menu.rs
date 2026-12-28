@@ -294,7 +294,7 @@ pub(super) fn switch_style(s: &mut State) {
 }
 
 /// The options of a settings page (`TAB_PICTURE` or `TAB_UNTESTED`), by index.
-fn on_page(s: &State, page: usize) -> Vec<usize> {
+pub(super) fn on_page(s: &State, page: usize) -> Vec<usize> {
     let target = match page {
         TAB_PICTURE => Page::Picture,
         TAB_UNTESTED => Page::Untested,
@@ -302,6 +302,7 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     };
     let mut list: Vec<usize> = (0..s.opts.len())
         .filter(|&i| s.opts[i].def.page == target && !larp_game::settings::hidden(s.opts[i].def.key))
+        .filter(|&i| !super::look::without_effect(s.opts[i].def.key))
         .filter(|&i| s.opts[i].def.key != "field_of_view" || !crate::fov::left_out())
         .collect();
     // The first page ends with the menu's style (the way to the new look) and

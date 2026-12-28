@@ -2867,7 +2867,7 @@ pub fn handle_window_message(
             if lparam & (1 << 30) == 0 && is_players_key(wparam) {
                 super::keys_used();
             }
-            // F5 toggles force on-foot mode,
+            // F5 toggles force on-foot mode (for a seat in which the title expects the keys of one on foot),
             // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,
             // and '[' / ']' adjust look sensitivity live.
             let is_repeat = (lparam & (1 << 30)) != 0;
@@ -2878,6 +2878,11 @@ pub fn handle_window_message(
                 if wparam == 0x74 /* VK_F5 */ {
                     let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, Ordering::SeqCst);
                     tracing::info!(active = next, "mouse: force on-foot mode toggled (F5)");
+                    larp_gpu::pipeline::notice::tell(if next {
+                        &["controls.on_foot.on", "controls.on_foot.on_hint"]
+                    } else {
+                        &["controls.on_foot.off"]
+                    });
                     return true;
                 } else if wparam == 0x75 /* VK_F6 */ {
                     let take = matches!(free, Some(Free::LetGo | Free::Pad));
@@ -3009,6 +3014,7 @@ fn is_mouse_vk(vk: u8) -> bool {
 
 /// `F5` temporarily overrides `keyboard_driving` back to on-foot bindings
 /// (useful in scripted vehicle seats where the game expects normal prompts).
+/// F5: in a vehicle the keys do what they do on foot. Off at every start; each press says so on the picture.
 static FORCE_ON_FOOT_MODE: AtomicBool = AtomicBool::new(false);
 
 fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {

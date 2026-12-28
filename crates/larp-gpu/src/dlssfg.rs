@@ -631,6 +631,10 @@ pub fn status() -> String {
     };
     let asked = asked();
     if asked == 0 {
+        // With no frames asked for too: DLSS is in the list of an NVIDIA card that cannot run it.
+        if requested_generator() == Some(Generator::Dlss) && let Some(why) = dlss_not_here() {
+            return larp_core::i18n::format("status.not_there", &[&format!("{}: {why}", Generator::Dlss.name())]);
+        }
         // (The launcher's choice may have been written as off.)
         return launcher_choice().and_then(|_| differs()).unwrap_or_default();
     }
@@ -1070,6 +1074,12 @@ fn available_helix() -> Result<u32, String> {
 /// For the settings menu: whether HelixSR's frame generation was found at the start.
 pub fn helix_found() -> bool {
     matches!(OFFERED[Generator::Helix.index()].get(), Some(Ok(_)))
+}
+
+/// For the settings menu: why DLSS frame generation, looked for at the start, cannot run here: the card,
+/// its driver or its files. Not known before the look, and not what only this run has against it.
+pub fn dlss_not_here() -> Option<&'static str> {
+    OFFERED[Generator::Dlss.index()].get()?.as_ref().err().map(String::as_str)
 }
 
 /// Whether a change from `running` to `next` goes through off: HelixSR's and another's are never both there.

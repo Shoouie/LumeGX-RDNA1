@@ -404,7 +404,8 @@ pub fn card_too_old(layer: &Layer) -> Option<String> {
     log_head(layer).filter(|log| !log.contains("is there but not used")).and_then(|log| crate::system::too_old(&log, larp_core::displays::present().as_deref()))
 }
 
-fn log_head(layer: &Layer) -> Option<String> {
+/// The start of the last session's `play.log`, with what the layer said of the PC.
+pub fn log_head(layer: &Layer) -> Option<String> {
     use std::io::Read;
     let mut head = Vec::new();
     let log = std::fs::File::open(layer.home.join("logs").join("play.log")).ok()?;

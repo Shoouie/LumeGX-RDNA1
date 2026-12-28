@@ -88,7 +88,7 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
         first: Some("LARP_DS_TRIGGERS"),
     },
-    Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
+    Start { key: MFG_UNLOCKER, store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
     // The graphics card's own queue for the pictures of frame generation (`larp_gpu`'s
     // `presentqueue`): off, as the card was lost with it on some PCs.
     Start { key: FG_QUEUE, store: Store::Menu, values: OFF_ON, first: Some("LARP_FG_PRESENT_QUEUE") },
@@ -115,6 +115,23 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("--card-budget"),
     },
 ];
+
+/// NVIDIA's MFG Unlocker: nothing for another maker's card.
+pub(super) const MFG_UNLOCKER: &str = "mfg_unlocker";
+
+/// Whether the game runs on an NVIDIA card (asked of Windows once).
+#[cfg(not(test))]
+pub(super) fn nvidia() -> bool {
+    static IS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS.get_or_init(larp_gpu::nvidia_card)
+}
+
+#[cfg(test)]
+thread_local!(pub(super) static NVIDIA: std::cell::Cell<bool> = const { std::cell::Cell::new(true) });
+#[cfg(test)]
+pub(super) fn nvidia() -> bool {
+    NVIDIA.get()
+}
 
 pub(super) fn start(key: &str) -> Option<usize> {
     STARTS.iter().position(|s| s.key == key)

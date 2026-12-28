@@ -138,6 +138,20 @@ pub(crate) fn card_size() -> CardSize {
     })
 }
 
+/// Whether the card is known to have less than 7 GiB of its own: what the menu says of such cards.
+/// Not before the device is made, nor for a card whose memory is the PC's or not known. By the card alone,
+/// not as [`card_size`], which a launch's lower budget makes smaller.
+pub fn under_7_gb() -> bool {
+    // (Asked first: the host is made by then.)
+    let mb = crate::caps::card_memory_mb();
+    mb != 0 && crate::host::host().is_some_and(|h| small_own(mb, h.caps.uma))
+}
+
+/// Whether `mb` of a card's own are under 7 GiB (0: not known); `uma`: they are the PC's.
+fn small_own(mb: u64, uma: bool) -> bool {
+    !uma && (1..7 << 10).contains(&mb)
+}
+
 /// [`card_size`] of a card of `dedicated` bytes (0: not known), less what a test holds of it
 /// (`held`), or of the launch's budget `asked` (0: none) where that is lower.
 fn size_of(dedicated: u64, held: u64, asked: u64, uma: bool) -> CardSize {
@@ -2477,6 +2491,13 @@ mod reserve_tests {
     use crate::caps::Switch;
 
     const MB: u64 = 1 << 20;
+
+    #[test]
+    fn a_card_is_called_small_by_its_own_memory_alone() {
+        assert!([4_080, 6_128, 7_167].iter().all(|&mb| small_own(mb, false)));
+        assert!([0, 7_168, 8_150, 16_300].iter().all(|&mb| !small_own(mb, false)));
+        assert!(!small_own(512, true) && !small_own(6_128, true));
+    }
 
     #[test]
     fn small_cards_reserve_by_default_and_larger_ones_do_not() {

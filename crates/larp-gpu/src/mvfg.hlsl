@@ -46,7 +46,7 @@ cbuffer Constants : register(b0)
 // takes the picture's nearest row, and such a frame does not show the place.
 uint barA() { return bars & 0xFFFFu; }
 uint barB() { return bars >> 16; }
-bool under(uint bar, int y) { return y < int(bar) || y >= int(osz.y - bar); }
+bool barred(uint bar, int y) { return y < int(bar) || y >= int(osz.y - bar); }
 
 // flags
 #define F_DEPTH_INVERTED 1u
@@ -66,6 +66,11 @@ bool under(uint bar, int y) { return y < int(bar) || y >= int(osz.y - bar); }
 #define F_NOSHARP 8192u
 #define F_NOEXACT 32768u
 #define F_NOFRINGE 0x80000000u
+#define F_NOFLICK 262144u  // the title's vectors are never taken for lost in a hard turn
+#define F_NOWIDE 1048576u  // nor does a texel of A cover more than itself come nearer,
+#define F_NOWHEEL 4194304u // nor a wheel before the road by both frames
+#define F_PANES 524288u    // a pane of glass is looked for, and what lies on it moves with it
+#define F_ROAD 2097152u    // light and shadow on the road go by its look about a place and its colours
 #define F_CROSS 131072u // LENS: frames A and B are without the scope's cross; B's alpha is how much of the picture it lets through
 
 Texture2D<float4> frameA : register(t0);
@@ -467,7 +472,7 @@ groupshared float seen_[SIZES];
         const float turn = length(by_camera(cam, middle, 0.0, rsz, rsz).xy - middle);
         const float travel = abs(cam[2].z) * min(nearp, farp);
         const bool pivot = length(float2(cam[0].z, cam[1].z)) * min(nearp, farp) < 4.0 * length(float2(cam[0].w, cam[1].w));
-        const bool lost = same * 6u < seen && fit * 5u >= seen && turn > 0.1 * float(rsz.x) && pivot && travel < 3.0;
+        const bool lost = (flags & F_NOFLICK) == 0u && same * 6u < seen && fit * 5u >= seen && turn > 0.1 * float(rsz.x) && pivot && travel < 3.0;
         // (2: the two frames show next to nothing in common.)
         keys[rsz.x * rsz.y] = (flags & F_CAMERA) != 0u && seen < 6u ? 2u : same * 2u > seen ? 1u : lost ? 3u : 0u;
         // Did the player turn with the camera, or go on facing the same way while it went around them? By which of the two
@@ -955,7 +960,7 @@ bool carry_a(int2 o)
         return false;
     const uint depth = v.z > 0.0 ? uint(clamp(int((log2(v.z) + 20.0) * 47.95) + 64, 64, 1023)) : 4u;
     const uint key = (depth << 22) | ((uint(o.y) & 255u) << 8) | ((uint(o.x) & 255u) ^ 128u);
-    [branch] if (wide)
+    [branch] if (wide && (flags & F_NOWIDE) == 0u)
         cover(at.xy - 0.5, half_of(o, u, d, at), key, v);
     else
         splat(at.xy - 0.5, key, v);
@@ -1125,7 +1130,7 @@ groupshared uint least_[3], most_[3], alike;
         alike = 0u;
     GroupMemoryBarrierWithGroupSync();
     const float3 a = fetch(frameA, barA(), int2(id.xy)).rgb;
-    [branch] if (all(id.xy < osz) && !under(max(barA(), barB()), int(id.y)) && most(abs(a - fetch(frameB, barB(), int2(id.xy)).rgb)) < 2.5)
+    [branch] if (all(id.xy < osz) && !barred(max(barA(), barB()), int(id.y)) && most(abs(a - fetch(frameB, barB(), int2(id.xy)).rgb)) < 2.5)
     {
         InterlockedAdd(alike, 1u);
         [unroll] for (uint k = 0u; k < 3u; ++k)
@@ -1169,7 +1174,7 @@ bool is_text(int2 p, float3 darkest, float3 brightest)
 {
     const int reach = max(int(osz.y) / 180, 3);
     const bool plain = (flags & F_NOSTILL) != 0u;
-    [branch] if (under(max(barA(), barB()), p.y))
+    [branch] if (barred(max(barA(), barB()), p.y))
         return false;
     const float3 a0 = fetch(frameA, barA(), p).rgb;
     [branch] if (!plain && max(most(brightest - a0), most(a0 - darkest)) <= 80.0)
@@ -1222,9 +1227,9 @@ bool is_text(int2 p, float3 darkest, float3 brightest)
     {
         const float2 q = float2(id.xy * 8u) + float(k) * 4.0 + 2.0;
         const float2 uA = q * float2(rszA) / float2(osz), uB = q * float2(rsz) / float2(osz);
-        if (!under(barA(), int(q.y)) && stands(uA, rzA(texA(uA))))
+        if (!barred(barA(), int(q.y)) && stands(uA, rzA(texA(uA))))
             a += float4(bilinear(frameA, barA(), q).rgb, 1.0);
-        if (!under(barB(), int(q.y)) && dil[clamp(texB(uB), int2(0, 0), int2(rsz) - 1)].w < 0.0)
+        if (!barred(barB(), int(q.y)) && dil[clamp(texB(uB), int2(0, 0), int2(rsz) - 1)].w < 0.0)
             b += float4(bilinear(frameB, barB(), q).rgb, 1.0);
     }
     const uint3 a_ = uint3(clamp(a.rgb / max(a.w, 1.0) * 4.0 + 0.5, 0.0, 1023.0)), b_ = uint3(clamp(b.rgb / max(b.w, 1.0) * 4.0 + 0.5, 0.0, 1023.0));
@@ -1408,11 +1413,13 @@ float apart(float2 u, float rz, float2 sc, float2 scA)
     const float2 a = by_camera(cam, u, rz, rsz, rszA).xy * scA, b = by_camera(camAt, u, rz, rsz, rsz).xy * sc;
     if (any(min(a, b) < 12.0) || any(max(a, b) > float2(osz) - 12.0))
         return 1e3;
+    if (min(a.y - float(barA()), b.y - float(barB())) < 12.0 || max(a.y + float(barA()), b.y + float(barB())) > float(osz.y) - 12.0)
+        return 1e3;
     float d[16], mean = 0.0;
     [unroll] for (int k = 0; k < 16; ++k)
     {
         const float2 by = float2(k % 4, k / 4) * 6.0 - 9.0;
-        d[k] = dot(bilinear(frameA, a + by).rgb - bilinear(frameB, b + by).rgb, float3(0.3, 0.59, 0.11));
+        d[k] = dot(bilinear(frameA, barA(), a + by).rgb - bilinear(frameB, barB(), b + by).rgb, float3(0.3, 0.59, 0.11));
         mean += d[k] / 16.0;
     }
     float off = 0.0;
@@ -1465,7 +1472,7 @@ float pane_at(float2 u, float2 sc, float2 scA)
     if (any(id.xy * 8u >= osz))
         return;
     uint2 out_ = uint2(0u, 0u);
-    [branch] if (all((id.xy & 1u) == 0u) && camera_told()) // (of each four blocks for all)
+    [branch] if ((flags & F_PANES) != 0u && all((id.xy & 1u) == 0u) && camera_told()) // (of each four blocks for all)
     {
         const float zg = pane_at((float2(id.xy * 8u) + 8.0) * float2(rsz) / float2(osz), float2(osz) / float2(rsz), float2(osz) / float2(rszA));
         [branch] if (zg > 0.0)
@@ -1506,7 +1513,7 @@ float pane_at(float2 u, float2 sc, float2 scA)
 #if !HDR && !defined(LENS)
         const float sun = min(a_.r, b_.r), dark = max(A0.r, B0.r);
         const float warm = min(a_.r - a_.b, b_.r - b_.b), cool = max(A0.r - A0.b, B0.r - B0.b);
-        [branch] if (seen && sun > dark + 60.0 && warm > 30.0 && cool < 4.0)
+        [branch] if ((flags & F_ROAD) != 0u && seen && sun > dark + 60.0 && warm > 30.0 && cool < 4.0)
         {
             const float4 road = dil[clamp(texB(here), int2(0, 0), int2(rsz) - 1)];
             const float2 then = (here + road.xy) * scA;
@@ -1543,6 +1550,8 @@ float pane_at(float2 u, float2 sc, float2 scA)
     if (any(id.xy >= osz) || !by_depth() || any(rsz != rszA))
         return;
     const int2 p = int2(id.xy);
+    if (barred(max(barA(), barB()), p.y))
+        return;
     const float2 u = (float2(p) + 0.5) * float2(rsz) / float2(osz);
     const int2 r = clamp(int2(u), int2(0, 0), int2(rsz) - 1), q = clamp(t < 0.5 ? texA(u) : texB(u), int2(0, 0), int2(rsz) - 1);
     if ((uint(dil[q].z) & (t < 0.5 ? 1u : 2u)) == 0u || keys[uint(r.y) * rsz.x + uint(r.x)] != 0u && lvl[0][r].z > (t < 0.5 ? rzA(q) : rzB(q)))
@@ -1558,7 +1567,7 @@ float pane_at(float2 u, float2 sc, float2 scA)
 bool made(int2 p)
 {
     // The bars are those of the title's newer picture, as its interface over it is.
-    if (under(barB(), p.y))
+    if (barred(barB(), p.y))
     {
         outImg[p] = shown.Load(int3(p, 0));
         return true;
@@ -1575,7 +1584,7 @@ bool made(int2 p)
     // What the scope itself is stays where it is: its tube and all around it, and its cross; in a flick everything does.
     [branch] if (lens > 1.05)
     {
-        const float4 a = frameA.Load(int3(p, 0)), b = frameB.Load(int3(p, 0)), own = shown.Load(int3(p, 0));
+        const float4 b = frameB.Load(int3(p, 0)), a = barred(barA(), p.y) ? b : frameA.Load(int3(p, 0)), own = shown.Load(int3(p, 0));
         const bool flick = length(mB(int2(rsz / 2u))) > 0.15 * float(rsz.x);
         const float3 ea = enc(a).rgb, eb = enc(b).rgb, off = abs(ea - eb), top = max(ea, eb);
         if (flick || length(float2(p) + 0.5 - 0.5 * float2(osz)) > 0.63 * float(osz.y) || max(top.r, max(top.g, top.b)) < 32.0)
@@ -1929,7 +1938,7 @@ bool made(int2 p)
     [branch] if (exact && knows && !by_depth() && visA != visB && dA0 > v.z * 1.06)
     {
         const float dB0 = rzB(texB(here));
-        covered = dB0 > v.z * 1.06 && abs(dA0 - dB0) < 0.2 * dA0;
+        covered = (flags & F_NOWHEEL) == 0u && dB0 > v.z * 1.06 && abs(dA0 - dB0) < 0.2 * dA0;
 #ifndef REST
         // Outside a gap only the wheel itself can change this pixel.
         if (covered && (hole || ((flags & F_OLDER) != 0u && meters(dA0) / meters(dB0) > 0.96)))
@@ -1986,9 +1995,11 @@ bool made(int2 p)
     // (Told for a piece of road, not for a pixel: a rough one came out as black specks. And where the shadow keeps its place
     // on the screen, that of the car one drives, the frame that has it here as both have it here now.)
     float wO = wA;
-    [branch] if (both && exact && most(abs(cA.rgb - cB.rgb)) > 16.0)
+    [branch] if ((flags & F_ROAD) == 0u)
+        wO = lerp(wA, saturate(wA * 8.0 - 3.5), both && exact ? saturate(most(abs(cA.rgb - cB.rgb)) / 48.0 - 1.0) : 0.0);
+    else [branch] if (both && exact && most(abs(cA.rgb - cB.rgb)) > 16.0)
     {
-        const float3 Aw = lp5(frameA, qA), Bw = lp5(frameB, qB), A0 = lp5(frameA, float2(p)), B0 = lp5(frameB, float2(p));
+        const float3 Aw = lp5(frameA, barA(), qA), Bw = lp5(frameB, barB(), qB), A0 = lp5(frameA, barA(), float2(p)), B0 = lp5(frameB, barB(), float2(p));
         const float3 now = lerp(A0, B0, t);
         const float apart = most(abs(Aw - Bw)), offA = most(abs(Aw - now)), offB = most(abs(Bw - now));
         const float2 deep = float2(meters(dA0), meters(rzB(texB(here))));
@@ -2095,7 +2106,7 @@ bool made(int2 p)
     [branch] if (slid > 0.0 && (any(awayA != 0.0) || any(awayB != 0.0)))
         o = lerp(o, there_at(back_at, back_z, sc, scA), 0.35 * slid);
     // (Where a bar has just gone from, A shows nothing.)
-    const float4 b0 = fetch(frameB, barB(), p), a0 = under(barA(), p.y) ? b0 : fetch(frameA, barA(), p);
+    const float4 b0 = fetch(frameB, barB(), p), a0 = barred(barA(), p.y) ? b0 : fetch(frameA, barA(), p);
     const float3 dd = abs(a0.rgb - b0.rgb);
     const float du = max(dd.r, max(dd.g, dd.b));
     // Hidden in both frames (road seen between two legs in a turn): what is in front of it there is no picture of it. The
@@ -2103,7 +2114,7 @@ bool made(int2 p)
     if (behind_text)
         o = a0 * (1.0 - t) + b0 * t;
     // (Nor is it where A alone has the place, and the car before it: its dark edge was left on the road as a thin broken line.)
-    else [branch] if ((flags & F_NOSTILL) == 0u && shA + shB <= 0.0 && (inA && inB || onward || (told || exact && knows && !inB) && inA && zP < 40.0 && meters(rzA(texA(qA / scA))) < zinA * 0.95 - 0.05 && !stands(qA / scA, rzA(texA(qA / scA)))) && !filled)
+    else [branch] if ((flags & F_NOSTILL) == 0u && shA + shB <= 0.0 && (inA && inB || onward || (flags & F_ROAD) != 0u && (told || exact && knows && !inB) && inA && zP < 40.0 && meters(rzA(texA(qA / scA))) < zinA * 0.95 - 0.05 && !stands(qA / scA, rzA(texA(qA / scA)))) && !filled)
     {
         const float least = zP * 0.8 - 0.1;
         // (Never what moves by itself: it has gone on from there, the car whose own place the gap is.)
@@ -2127,12 +2138,12 @@ bool made(int2 p)
     bool shaded = false;
     [branch] if (knows && exact && v.z > 0.0 && !filled && !behind_text && (visA || visB) && zP < 40.0 && here.y > 0.3 * float(rsz.y) && (zP < 10.0 || lies(visA ? qA / scA : here)))
     {
-        const float w_ = visA && visB ? wO : visA ? 1.0 : 0.0;
+        const float w_ = visA && visB ? ((flags & F_ROAD) != 0u ? wO : wA) : visA ? 1.0 : 0.0;
         float3 by = lerp(w_ < 1.0 ? gain(1u, c) : 1.0, w_ > 0.0 ? gain(0u, c) : 1.0, w_);
         // (What is as bright as here already, in a block that is not: a glow stood about painted lines.)
-        [branch] if (most(abs(by - 1.0)) > 0.15)
+        [branch] if ((flags & F_ROAD) != 0u && most(abs(by - 1.0)) > 0.15)
         {
-            const float now = dot(lerp(lp5(frameA, float2(p)), lp5(frameB, float2(p)), t), 1.0) + 6.0, it = dot(o.rgb, 1.0) + 6.0;
+            const float now = dot(lerp(lp5(frameA, barA(), float2(p)), lp5(frameB, barB(), float2(p)), t), 1.0) + 6.0, it = dot(o.rgb, 1.0) + 6.0;
             by = lerp(1.0, by, dot(by, 1.0) > 3.0 ? saturate((0.95 - it / now) / 0.25) : saturate((0.95 - now / it) / 0.25));
         }
         // (Little past what the frames show there: in smoke the ground's look says nothing, and it lit up in a ring. And by
@@ -2148,7 +2159,7 @@ bool made(int2 p)
         const float2 deep = float2(meters(dA0), meters(rzB(texB(here))));
         const float unlike_ = min(most(abs(o.rgb - a0.rgb)), most(abs(o.rgb - b0.rgb)));
         // (Not in a hard turn, that has little in common from place to place.)
-        [branch] if (unlike_ > 8.0 && (du < 2.0 * unlike_ || unlike_ > 40.0) && length(by_camera(camAt, here, 0.0, rsz, rsz).xy - here) < 0.1 * (1.0 - t) * float(rsz.x) && all(abs(deep - zP) < 0.25 * zP + 0.1) && length(from - c) > 3.0)
+        [branch] if (unlike_ > 8.0 && (du < 2.0 * unlike_ || (flags & F_ROAD) != 0u && unlike_ > 40.0) && length(by_camera(camAt, here, 0.0, rsz, rsz).xy - here) < 0.1 * (1.0 - t) * float(rsz.x) && all(abs(deep - zP) < 0.25 * zP + 0.1) && length(from - c) > 3.0)
         {
 #ifndef REST
             return false;
@@ -2157,25 +2168,28 @@ bool made(int2 p)
             const float3 mine = visA ? A1 : B1;
             float off = du < 2.0 * unlike_ ? min(most(abs(mine - A0)), most(abs(mine - B0))) - max(most(abs(A0 - B0)), most(abs(A1 - B1))) : 0.0;
 #if !HDR
-            // Beside a painted line the two differ by that: there by the sun, that is warm, and its shadows, that are not. (Where
-            // it came from there is shadow in both, too: that of a tree has gone on.)
-            const float3 low = min(A0, B0), high = max(A0, B0), a1 = fetch(frameA, int2(from)).rgb, b1 = fetch(frameB, int2(from)).rgb;
-            // (Or in that very pixel: near its edge the look about it has both.)
-            const float dark1 = min(max(A1.r, B1.r), max(a1.r, b1.r)), lit1 = max(min(A1.r, B1.r), min(a1.r, b1.r));
-            const float warm = o.r - o.b;
-            // The road has gone out of B, and the car's shadow has moved off its place in A too, but not far: B has it close by.
-            bool by_car = false;
-            [branch] if (visA && !inB && abs(here.x / float(rsz.x) - 0.5) < 0.24 && low.r > o.r * 1.3 + 16.0 && warm < 20.0 && max(A0.r - A0.b, B0.r - B0.b) > 15.0)
+            [branch] if ((flags & F_ROAD) != 0u)
             {
-                const float side = (from.x < 0.5 * float(rsz.x) * scA.x ? 0.006 : -0.006) * float(rsz.x) * scA.x;
-                float least = 255.0;
-                [unroll] for (int s = 1; s <= 3; ++s)
-                    least = min(least, fetch(frameB, int2(from + float2(side * float(s), 0.0))).r);
-                by_car = least < low.r * 0.5 && b1.r > low.r * 0.75;
+                // Beside a painted line the two differ by that: there by the sun, that is warm, and its shadows, that are not. (Where
+                // it came from there is shadow in both, too: that of a tree has gone on.)
+                const float3 low = min(A0, B0), high = max(A0, B0), a1 = fetch(frameA, barA(), int2(from)).rgb, b1 = fetch(frameB, barB(), int2(from)).rgb;
+                // (Or in that very pixel: near its edge the look about it has both.)
+                const float dark1 = min(max(A1.r, B1.r), max(a1.r, b1.r)), lit1 = max(min(A1.r, B1.r), min(a1.r, b1.r));
+                const float warm = o.r - o.b;
+                // The road has gone out of B, and the car's shadow has moved off its place in A too, but not far: B has it close by.
+                bool by_car = false;
+                [branch] if (visA && !inB && abs(here.x / float(rsz.x) - 0.5) < 0.24 && low.r > o.r * 1.3 + 16.0 && warm < 20.0 && max(A0.r - A0.b, B0.r - B0.b) > 15.0)
+                {
+                    const float side = (from.x < 0.5 * float(rsz.x) * scA.x ? 0.006 : -0.006) * float(rsz.x) * scA.x;
+                    float least = 255.0;
+                    [unroll] for (int s = 1; s <= 3; ++s)
+                        least = min(least, fetch(frameB, barB(), int2(from + float2(side * float(s), 0.0))).r);
+                    by_car = least < low.r * 0.5 && b1.r > low.r * 0.75;
+                }
+                if (by_car || low.r > max(dark1 + 25.0, o.r + 50.0) && min(A0.r - A0.b, B0.r - B0.b) > 15.0 && warm < 20.0
+                    || min(lit1 - 25.0, o.r - 50.0) > high.r && max(A0.r - A0.b, B0.r - B0.b) < 8.0 && warm > 20.0)
+                    off = 1e3;
             }
-            if (by_car || low.r > max(dark1 + 25.0, o.r + 50.0) && min(A0.r - A0.b, B0.r - B0.b) > 15.0 && warm < 20.0
-                || min(lit1 - 25.0, o.r - 50.0) > high.r && max(A0.r - A0.b, B0.r - B0.b) < 8.0 && warm > 20.0)
-                off = 1e3;
 #endif
             [branch] if (off > 10.0 && lies(visA ? qA / scA : here))
             {
@@ -2347,17 +2361,17 @@ bool made(int2 p)
                 [unroll] for (int k = 0; k < 5; ++k)
                 {
                     const float2 by = k == 0 ? float2(0.0, 0.0) : float2((k & 1) != 0 ? 3.0 : -3.0, k > 2 ? 3.0 : -3.0);
-                    off.x += most(abs(bilinear(frameA, a * scA + by).rgb - bilinear(frameB, b * sc + by).rgb)) / 5.0;
+                    off.x += most(abs(bilinear(frameA, barA(), a * scA + by).rgb - bilinear(frameB, barB(), b * sc + by).rgb)) / 5.0;
                     if (both)
-                        off.y += most(abs(bilinear(frameA, qA + by).rgb - bilinear(frameB, qB + by).rgb)) / 5.0;
+                        off.y += most(abs(bilinear(frameA, barA(), qA + by).rgb - bilinear(frameB, barB(), qB + by).rgb)) / 5.0;
                 }
-                const float4 on = lerp(sharp(frameA, a * scA), sharp(frameB, b * sc), t);
+                const float4 on = lerp(sharp(frameA, barA(), a * scA), sharp(frameB, barB(), b * sc), t);
                 // (Nor is a streak of light there that has gone by behind it, and that neither shows on it here.)
                 const float gone = saturate((40.0 + (both ? 2.0 * off.y : 0.0) - most(abs(o.rgb - on.rgb))) / 16.0);
                 o = lerp(o, on, gone * saturate((min(off.y, 28.0) + 2.0 - off.x) / 4.0));
             }
             else if (seenA || seenB)
-                o = seenA ? sharp(frameA, a * scA) : sharp(frameB, b * sc);
+                o = seenA ? sharp(frameA, barA(), a * scA) : sharp(frameB, barB(), b * sc);
         }
     }
 #endif

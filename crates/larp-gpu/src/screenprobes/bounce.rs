@@ -536,7 +536,7 @@ pub(super) mod tests {
             let moved: Vec<Triangle> = part.iter().map(|t| t.map(|p| std::array::from_fn(|k| p[k] + eye[k] - about[k]))).collect();
             let mut w = tree::structure(&moved, true).expect("a tree");
             let root = w.placed(all.len() as u64 * 4);
-            instances.push(Instance { bounds: w.bounds, into: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], root, room, run: if k == 1 || k == 2 { crate::swrt::RUNS_AT as u32 + 1024 * (k as u32 - 1) } else { 0 }, person: false, car: cars && k >= 3 });
+            instances.push(Instance { bounds: w.bounds, into: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], root, room, run: if k == 1 || k == 2 { crate::swrt::RUNS_AT as u32 + 1024 * (k as u32 - 1) } else { 0 }, mask: crate::swrt::tree::EVERY, person: false, car: cars && k >= 3 });
             all.extend(w.words);
             all.resize(all.len().next_multiple_of(64), 0);
         }
@@ -625,7 +625,7 @@ pub(super) mod tests {
             let (w, one) = (tree::structure(&moved, true).expect("a tree"), [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
             let bounds = w.bounds;
             let root = put(w);
-            let root = put(tree::top(&[Instance { bounds, into: one, root, room: 0, run: 0, person: false, car: false }]).expect("a top level"));
+            let root = put(tree::top(&[Instance { bounds, into: one, root, room: 0, run: 0, mask: crate::swrt::tree::EVERY, person: false, car: false }]).expect("a top level"));
             all[655_296 / 4..][..8].copy_from_slice(&tree::header(root, 8, 1, from, 64.0));
         }
         let house: Vec<Vec<Triangle>> = house.into_iter().enumerate().map(|(k, part)| if cars && k >= 3 { Vec::new() } else { part }).collect();

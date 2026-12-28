@@ -4151,6 +4151,12 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     Some(gpu)
 }
 
+/// How far a root UAV at `a` of copy `s` goes: to the end of its title buffer, or of the title's own
+/// ray structure or block of them it lies in (`crate::trees`).
+fn root_uav_len(a: u64, s: &crate::shadow::Shadow) -> u64 {
+    crate::trees::end_at(a).map_or_else(|| s.left(a), |end| end - a)
+}
+
 /// The user-data dword `USER_VIEW_BIAS` of the root view at `slot` of
 /// `roots`: the bytes it begins past 16 in the host copy `find` gives for
 /// its address (`State::root_uav`, `State::root_srv`), or in a block
@@ -4907,6 +4913,8 @@ impl State {
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
+        // (The builder binds what it was given: a stand-in's own memory.)
+        let address = crate::memory::original(address);
         set(self.roots(compute), slot, Root::View(address, size));
     }
 
@@ -5276,7 +5284,7 @@ impl State {
             USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_VIEW_END,
         };
         // Set between the parts of a large dispatch (`group_base`).
-        if kind == USER_GROUP_BASE {
+        if kind == USER_GROUP_BASE || kind == larp_shader::emit::USER_BOX_THREADS {
             return 0;
         }
         // The pixels of the quad the draw enables ([`State::quad_pipeline`]).
@@ -5336,6 +5344,7 @@ impl State {
         list: &HostList,
         compute: bool,
         writes: bool,
+        words: &[larp_shader::emit::UserData],
     ) -> Option<crate::memory::Ready> {
         let heap = match self.heaps[0] {
             0 => None,
@@ -5350,6 +5359,21 @@ impl State {
                 Root::View(address, _) => addresses.push(*address),
                 Root::Constants(values) => constants.extend_from_slice(values),
                 _ => {}
+            }
+        }
+        // The scene address can arrive through a table instead of a root view.
+        // Name it before the first traversal. A fault only maps it for the next frame.
+        if larp_shader::emit::lowered_walks() {
+            let roots = self.roots_ref(compute);
+            for word in words {
+                if word.root == RootType::Other(larp_shader::emit::USER_VIEW_ADDRESS)
+                    && let Some(&Root::Table(table)) = roots.get(usize::from(word.slot))
+                    && let Some(view) = crate::descriptor::view(table + u64::from(word.dword) * 4)
+                    && let Some(address) = crate::bvh::structure_view(&view)
+                    && !addresses.contains(&address)
+                {
+                    addresses.push(address);
+                }
             }
         }
         let ready = crate::memory::ready(list, heap, &addresses, &constants, writes);
@@ -5778,7 +5802,7 @@ impl State {
                 // by address written (every one was, each list: GBs a frame compared on the
                 // CPU).
                 let writes = writes && t.stores_by_address;
-                let Some(ready) = self.memory_ready(list, compute, writes) else {
+                let Some(ready) = self.memory_ready(list, compute, writes, &t.host.user_data) else {
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
                     return false;
                 };
@@ -5807,6 +5831,26 @@ impl State {
                             let roots = if compute { &self.compute } else { &self.graphics };
                             values[index as usize] =
                                 view_end(roots, &self.upload_blocks, slot, biased, |a| self.memo.named(a, 1, Asker::ViewBias));
+                        }
+                        UserWord::Host { index, kind: larp_shader::emit::USER_ROOT_VIEW, slot, .. } => {
+                            // Packed geometry programs index the same bounded view directly.
+                            // One the title did not set is empty, as every root view is: the
+                            // program for a structure's size has three and is given the one it
+                            // is asked to fill. One it set to memory that has no copy would
+                            // silently discard an entire build.
+                            let address = match self.roots_ref(compute).get(usize::from(slot)) {
+                                Some(&Root::View(address, _)) => Some(address).filter(|&a| a != 0),
+                                _ => None,
+                            };
+                            let view = match self.root_uav_slot(list, address, writes) {
+                                Some((view, _, there)) if there || address.is_none() => view,
+                                _ => {
+                                    once!(slot, address = format_args!("{address:x?}"), "root view: the title's structure builder writes memory that has no copy; that stage is left out");
+                                    self.scratch.values = values;
+                                    return false;
+                                }
+                            };
+                            values[index as usize] = view;
                         }
                         UserWord::Host { index, kind, slot, dword } => {
                             values[index as usize] = self.host_word(compute, kind, slot, dword, memory.as_ref());
@@ -6046,6 +6090,14 @@ impl State {
     /// shortcut: a root view has no size: the view, the refresh and the
     /// copy back cover all that is left of the title's buffer.
     fn root_uav(&mut self, list: &HostList, address: Option<u64>, param: u32, compute: bool, writes: bool) -> bool {
+        let Some((_, handle, _)) = self.root_uav_slot(list, address, writes) else { return false };
+        // SAFETY: an open list; the slot is in the bound view heap.
+        unsafe { self.sent.set(list, compute, param, Arg::Table, handle) };
+        true
+    }
+
+    /// Heap index, table handle and whether the slot has a writable copy.
+    fn root_uav_slot(&mut self, list: &HostList, address: Option<u64>, writes: bool) -> Option<(u32, u64, bool)> {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         let find = |a: u64| {
             let s = crate::shadow::find(a, 1)?;
@@ -6057,11 +6109,14 @@ impl State {
             Some(s)
         };
         let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
-            let len = s.left(a);
+            let len = root_uav_len(a, s);
             #[cfg(feature = "diagnostics")]
             crate::rootsize::used(true, a, 0, len, s.left(a));
             s.refresh(list, a, len, Ask::sizeless(Who::RootUav));
             if writes {
+                if !s.owned() && larp_shader::emit::lowered_walks() {
+                    crate::trees::mirrored_write(len);
+                }
                 s.gpu_writes(list, a, len);
             }
         };
@@ -6071,7 +6126,7 @@ impl State {
         };
         let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
             once!("draw: dropped, a root UAV without a bound view heap");
-            return false;
+            return None;
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0), 0);
         let (index, shadow) = match self.root_uav_slots.get(&key) {
@@ -6080,7 +6135,7 @@ impl State {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
                 let Some(index) = host.dynamic(1) else {
                     crate::slotsout::missing();
-                    return false;
+                    return None;
                 };
                 #[cfg(feature = "diagnostics")]
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
@@ -6093,7 +6148,7 @@ impl State {
                     // below, and the shader adds the rest to its offsets
                     // (`larp_shader::emit::USER_VIEW_BIAS`).
                     let bias = offset & 15;
-                    let len = s.left(*a);
+                    let len = root_uav_len(*a, s);
                     host.raw_uav_at(index, &s.buffer, offset - bias, len + bias);
                 }
                 if shadow.is_none() {
@@ -6113,10 +6168,7 @@ impl State {
         if let Some((a, s)) = &shadow {
             ready(*a, s);
         }
-        let handle = host.gpu_handle(index);
-        // SAFETY: an open list; the slot is in the bound view heap.
-        unsafe { self.sent.set(list, compute, param, Arg::Table, handle.ptr) };
-        true
+        Some((index, host.gpu_handle(index).ptr, shadow.is_some()))
     }
 
     /// The host address a root SRV at `address` is bound at
@@ -6643,6 +6695,9 @@ impl State {
                 "dispatch: dropped, no host pipeline"
             );
             list.counts.dropped();
+            if crate::pipeline::builds_trees(self.pipeline as This) {
+                crate::trees::stage(false, || crate::pipeline::programs(self.pipeline as This));
+            }
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -6655,7 +6710,11 @@ impl State {
             return;
         }
         let resolves = self.light_put_back(list, p);
-        if !self.bind(list, p, true) {
+        let bound = self.bind(list, p, true);
+        if crate::pipeline::builds_trees(self.pipeline as This) {
+            crate::trees::stage(bound, || crate::pipeline::programs(self.pipeline as This));
+        }
+        if !bound {
             list.counts.dropped();
             return;
         }
@@ -6713,6 +6772,13 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
+        // The structure builder's programs that are dispatched by a number of threads: the
+        // threads of the last group past it leave. The count is in threads, before rounding.
+        if threads && let Some((param, word)) = dispatch_word(p, larp_shader::emit::USER_BOX_THREADS) {
+            // SAFETY: the parameter and dword come from the bound compute pipeline.
+            unsafe { list.list().SetComputeRoot32BitConstant(param, asked[0], word) };
+            self.sent.forget(true, param);
+        }
         match group_base(p) {
             Some((param, dword)) if x > crate::indirect::PART => {
                 // More than the host runs in one dimension: in parts.
@@ -11573,9 +11639,13 @@ fn split_report(frames: f64) {
 /// group (`larp_shader::emit::USER_GROUP_BASE`): the root parameter of
 /// its user data and the dword in it.
 fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
+    dispatch_word(p, larp_shader::emit::USER_GROUP_BASE)
+}
+
+fn dispatch_word(p: &HostPipeline, kind: u32) -> Option<(u32, u32)> {
     let stage = p.stages.first().filter(|_| p.compute)?;
     let (param, _) = stage.user_data?;
-    let base = RootType::Other(larp_shader::emit::USER_GROUP_BASE);
+    let base = RootType::Other(kind);
     let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
     Some((param, word.index))
 }

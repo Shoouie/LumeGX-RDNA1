@@ -618,6 +618,20 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
+/// Whether the title's pipeline `this` is one of the structure builder's, run as the title's own
+/// (`crate::trees`).
+pub(crate) fn builds_trees(this: This) -> bool {
+    !this.is_null() && pipeline(this).builds_trees
+}
+
+/// The hashes of a title pipeline's programs, for the log.
+pub(crate) fn programs(this: This) -> String {
+    if this.is_null() {
+        return "none".to_owned();
+    }
+    pipeline(this).shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>().join(" ")
+}
+
 #[repr(C)]
 struct Pipeline {
     object: Object,
@@ -635,6 +649,8 @@ struct Pipeline {
     quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
+    /// One of the builder's, made and run ([`builds_trees`]).
+    builds_trees: bool,
     /// Its host pipeline is one the sun's shadow cascades share.
     folded: Option<Box<Folded>>,
 }
@@ -902,7 +918,8 @@ fn hand_out(
     tracing::trace!(?shaders, "pipeline: created");
     let folded = fold(&mut graphics).map(|bias| Box::new(Folded { bias, own: OnceLock::new(), own_quad: OnceLock::new() }));
     let host = make::Pending::new(shaders.clone(), graphics);
-    let builder = of_builder(&shaders);
+    let of_builder = of_builder(&shaders);
+    let builder = of_builder && !larp_shader::emit::lowered_walks();
     // The structure builder's are never made; every other is queued for
     // the workers now, and listed for the next start.
     let host = if builder || shaders.is_empty() {
@@ -921,6 +938,7 @@ fn hand_out(
         host,
         quad,
         builder,
+        builds_trees: of_builder && !builder,
         folded,
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),

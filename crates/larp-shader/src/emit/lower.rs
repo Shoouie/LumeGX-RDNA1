@@ -2753,7 +2753,7 @@ pub fn set_host_ray_queries(on: bool) {
 pub fn host_ray_queries() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let off = *OFF.get_or_init(|| std::env::var("LARP_RAY_QUERIES").is_ok_and(|v| v.trim() == "0"));
-    !off && HOST_RAY_QUERIES.load(std::sync::atomic::Ordering::Relaxed)
+    !off && HOST_RAY_QUERIES.load(std::sync::atomic::Ordering::Relaxed) && !lowered_walks()
 }
 
 /// Whether a node test of the console's structure walks whose nodes are in title memory answers
@@ -2771,7 +2771,26 @@ pub(super) fn empty_walks() -> bool {
         Ok("0") => Some(false),
         _ => None,
     });
-    asked.unwrap_or_else(|| !host_ray_queries())
+    !lowered_walks() && asked.unwrap_or_else(|| !host_ray_queries())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The tests' way to translate as with [`lowered_walks`].
+    pub(in crate::emit) static TEST_LOWERED_WALKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `LARP_RT_LOWERED=1` on a host without ray queries: the title's trace programs keep the
+/// console's structure walks, each node test as arithmetic (`intersect`), over the title's own
+/// structures in title memory, as PengVin does on RDNA 1 (its `ray_nodes.rs`, GPL-3.0). They
+/// find something only where those structures are built. Off by default.
+pub fn lowered_walks() -> bool {
+    #[cfg(test)]
+    if TEST_LOWERED_WALKS.get() {
+        return true;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_RT_LOWERED").is_ok_and(|v| v.trim() == "1"))
 }
 
 static HOST_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -3533,8 +3552,12 @@ impl<'a> Lower<'a> {
             s.flags |= flags::EARLY_DEPTH;
         }
         s.ordered_views = super::by_hash::current_lowering().ordered_views;
+        // (The structure builder's programs, with [`lowered_walks`]: a box is made from boxes other
+        // groups of the dispatch wrote, by the last thread to come up from them. A read answered
+        // by the compute unit's own cache gives an older box there.)
         s.coherent_views = super::coherent_swaps()
-            && (swaps_until_unchanged(p) || super::COHERENT_PROGRAMS.contains(&super::by_hash::current_hash()));
+            && (swaps_until_unchanged(p) || super::COHERENT_PROGRAMS.contains(&super::by_hash::current_hash()))
+            || lowered_walks() && crate::spill::is_spilled(x.native);
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
         let writes_uavs = insts().any(|i| {
             matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
@@ -4707,6 +4730,30 @@ impl<'a> Lower<'a> {
                     .or_insert_with_key(|gone| super::unseen_old::unseen_old(p, self.x.st, &self.x.res, gone))
                     .clone()
             });
+        }
+        // The structure builder's programs the title dispatches by a number of threads: the last
+        // group is started whole, and its threads past the number must do nothing. Box16 and Box32
+        // count the active lanes to find their children, ReloadTriangles and DecompressHeader
+        // write by the thread's number: past the end, over what lies behind. So the threads
+        // leave before the first ballot, load or store. None of the four has a group barrier.
+        // Never do this to arbitrary compute code. (0: a dispatch by groups, all threads run.)
+        if matches!(
+            super::by_hash::current_hash(),
+            0xcaa7_8b8c_a62b_c3d6 | 0x2891_8b71_50a7_aad5 | 0x4ddd_6f97_02fa_b2a7 | 0x5062_bc7a_48e8_42f8
+        ) && lowered_walks()
+        {
+            let entry = self.s.entry;
+            let count = self.host_word(RootType::Other(super::shader::USER_BOX_THREADS), 0, 0);
+            let x = self.s.m.i32(0);
+            let id = self.s.op(entry, "threadId.i32", Attr::ReadNone, self.s.t.i32, 93, &[x]);
+            let active = self.s.m.cmp(entry, pred::IULT, id, count);
+            let by_groups = self.s.m.cmp(entry, pred::EQ, count, x);
+            let active = self.s.m.bin(entry, Bin::Or, active, by_groups);
+            let (body, done) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(entry, Term::CondBr(active, body, done));
+            self.s.m.terminate(done, Term::Ret);
+            self.s.entry = body;
+            self.block[order[0]] = Some(body);
         }
         self.cur = self.s.entry;
         self.inputs()?;
@@ -9060,6 +9107,9 @@ impl<'a> Lower<'a> {
                 Fields::Ds { .. } => self.spanned(inst, live, |l| l.ds(inst, b, i)),
                 _ => self.spanned(inst, live, |l| l.flat(inst, b, i)),
             };
+            if r.is_ok() && self.reads_after(name) {
+                self.memory_fence();
+            }
             if let Err(why) = r {
                 for &(_, v) in &inst.writes {
                     self.vals.insert(v, Val::Missing(why));
@@ -9127,6 +9177,10 @@ impl<'a> Lower<'a> {
             Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
             Fields::Flat { .. } => Err("flat memory"),
         };
+        // (and what the thread reads after its atomic is not read before it)
+        if r.is_ok() && self.reads_after(name) {
+            self.memory_fence();
+        }
         if counts_here && r.is_ok() {
             // a group barrier of its own, whatever became of the title's (left out, fences
             // only, or waves ordered by other means): the request in shared memory is seen
@@ -9232,6 +9286,14 @@ impl<'a> Lower<'a> {
         let mode = self.s.m.i32(self.meeting_mode);
         let void = self.s.t.void;
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    /// Whether the instruction `name` is one by which the structure builder's threads agree who
+    /// goes on, with [`lowered_walks`]: what the thread reads next, others wrote before theirs.
+    fn reads_after(&self, name: &str) -> bool {
+        (name.starts_with("buffer_atomic") || name.starts_with("global_atomic"))
+            && lowered_walks()
+            && crate::spill::is_spilled(self.x.native)
     }
 
     /// UAV device memory fence (`dx.op.barrier` mode `2`): makes prior buffer
@@ -10265,9 +10327,10 @@ impl<'a> Lower<'a> {
             // (`empty_walks`): the ray-tracing structure the shadow traces start from
             // (CS_TraceShadowRays_Full and kin). Its address 0: the structure's header read there
             // reads 0 (no copy of title memory holds the page), an empty structure, which every
-            // ray misses, as the walks of an empty one do.
+            // ray misses, as the walks of an empty one do. With [`lowered_walks`] the address of
+            // the structure the slot's view names, which the host keeps by slot.
             if count <= 4
-                && empty_walks()
+                && (empty_walks() || lowered_walks())
                 && self.x.res.bvh.iter().any(|n| matches!(n.1, crate::resource::BvhNodes::Memory { .. }))
                 && self
                     .scalar
@@ -10276,10 +10339,16 @@ impl<'a> Lower<'a> {
                     .is_some_and(|rp| rp.root == RootType::ResourceHeap)
             {
                 let zero = self.s.m.i32(0);
+                let [lo, hi] = if lowered_walks() {
+                    let slot = self.heap_index(site, 0, false)?;
+                    self.structure_at(slot)
+                } else {
+                    [zero; 2]
+                };
                 for k in 0..count {
                     let reg = Reg::S(code + k as u8);
                     if k < 2 {
-                        self.write(inst, reg, zero, None);
+                        self.write(inst, reg, if k == 0 { lo } else { hi }, None);
                     } else if let Some(v) = inst.write(reg) {
                         self.vals.insert(v, Val::Missing(OTHER));
                         self.stale.insert(v);
@@ -10983,6 +11052,16 @@ impl<'a> Lower<'a> {
                     // (11) or writes (11 with the UAV bit). Indexed
                     // accesses reach here as raw ones at index times the
                     // entry's stride (`buffer`).
+                    // The structure builder's, with [`lowered_walks`]: a view of the host's copy
+                    // out of the heap, which has an end. Its programs follow pointers they read
+                    // out of a structure, up to 4 GiB from the root view, which has none: with a
+                    // structure not as they expect it, past every host buffer.
+                    (RootType::Descriptor, Some(ResourceType::Uav), 11 | 0x100b)
+                        if lowered_walks() && crate::spill::is_spilled(self.x.native) =>
+                    {
+                        let index = self.host_word(RootType::Other(super::shader::USER_ROOT_VIEW), rp.slot, 0);
+                        Ok(self.s.heap_handle(self.cur, index, false, false, (11 | 0x1000, 0)))
+                    }
                     (RootType::Descriptor, Some(ResourceType::Uav), 11 | 0x100b) => {
                         Ok(self.s.root_uav_handle(rp.slot))
                     }
@@ -11628,6 +11707,20 @@ impl<'a> Lower<'a> {
         );
         let f = self.s.m.extract(c, r, 0);
         self.as_int(f)
+    }
+
+    /// The title address (low dword, bits from 32 up) of the structure whose view is at heap slot
+    /// `index`, with [`lowered_walks`] (`shader.rs` `STRUCTURE_UNIT`), in the current block; 0
+    /// where the slot shows anything else.
+    fn structure_at(&mut self, index: V) -> [V; 2] {
+        let c = self.cur;
+        let word = self.shift_at(index);
+        let unit = self.s.m.i32(super::shader::STRUCTURE_UNIT);
+        let names = self.s.m.cmp(c, pred::IUGE, word, unit);
+        let zero = self.s.m.i32(0);
+        let word = self.s.m.select(c, names, word, zero);
+        let [up, down] = [8, 24].map(|n| self.s.m.i32(n));
+        [self.s.m.bin(c, Bin::Shl, word, up), self.s.m.bin(c, Bin::LShr, word, down)]
     }
 
     /// `count` dwords of the raw view `h` from byte `addr`, read up to four at a time like the

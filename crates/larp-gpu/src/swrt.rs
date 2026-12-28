@@ -40,6 +40,7 @@ pub(crate) const RUNS_AT: u64 = colour::RUNS_AT;
 #[cfg(test)]
 mod replay;
 mod ring;
+mod whole;
 mod shape;
 pub(crate) mod tree;
 mod trim;
@@ -160,6 +161,9 @@ pub fn on() -> bool {
         }
         if on {
             tracing::info!(reach = REACH, mb = pool_bytes() >> 20, "software rays: on (LARP_SWRT): rays of rooms' probes that reach nothing on screen walk a tree of our own");
+            if whole::on() {
+                tracing::info!("software rays: the tree has all that the title's own scene has, near and far (LARP_SWRT_WHOLE; 0: 24 m about the camera)");
+            }
         } else {
             tracing::info!("software rays: LARP_SWRT does nothing here: the host has ray tracing, or the probes are not lit by us");
         }
@@ -218,12 +222,12 @@ fn plain(name: &str) -> bool {
     plain.split(',').any(|v| v.trim() == name)
 }
 
-/// The buffer's bytes (`LARP_SWRT_MB`, 16 to 256): 48 MB, 64 with the street's table in it; with nothing drawn together 96, 80 on a card
+/// The buffer's bytes (`LARP_SWRT_MB`, 16 to 256; for the whole scene, `whole`, 96 or 128, and no more than that): 48 MB, 64 with the street's table in it; with nothing drawn together 96, 80 on a card
 /// of less than 8 GB, and 16 more with the street.
 fn pool_bytes() -> u64 {
     static BYTES: OnceLock<u64> = OnceLock::new();
     *BYTES.get_or_init(|| {
-        std::env::var("LARP_SWRT_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or_else(|| own_mb(crate::card_memory_mb(), !plain("trim"), crate::swrtstreet::bytes() != 0)).clamp(16, 256) << 20
+        std::env::var("LARP_SWRT_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or_else(|| if whole::on() { whole::own_mb(crate::card_memory_mb()) } else { own_mb(crate::card_memory_mb(), !plain("trim"), crate::swrtstreet::bytes() != 0) }).clamp(16, if whole::on() { whole::MOST_MB } else { 256 }) << 20
     })
 }
 /// By the card's memory in MB: a furnished flat's structures take 60 to 65 MB, which 80 hold ([`room_of`]) and 64 did not; `trimmed`
@@ -297,6 +301,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Where the title keeps its ray-tracing scene, as addresses (`larp_game::hooks::RtScene` in the image).
 #[derive(Clone, Copy, Debug)]
 pub struct SceneAt {
+    /// The title's record of a cube of its own, which it makes once at the start: its names stand at +8 and +24.
+    pub own: usize,
     /// The heads of the two kinds of records' tables, each with one for either set, and the number of the frame's set.
     pub tables: [usize; 2],
     pub set: usize,
@@ -329,6 +335,8 @@ enum Told {
     Not([u64; 2], Not, [u32; 2]),
     /// How the bones of the structure of that name stand now.
     Posed(u64, Vec<shape::Pose>),
+    /// How somebody's parts of that name stand in this frame ([`shape::Part`]).
+    Parts(u64, Vec<Way>),
     /// One the title may move, for the log: its names, and what it is.
     Mover([u64; 2], Mover),
     /// Which geometries of the structure of that name let rays through, by their number.
@@ -371,6 +379,8 @@ struct Moving {
     cars: bool,
     /// People and animals, each as a plain standing shape of its size (`LARP_SWRT_PEOPLE=1`).
     people: bool,
+    /// Trees, cables and ropes, those too that the title makes on the card once (the crossed cards of far trees).
+    trees: bool,
 }
 impl Moving {
     fn takes(self, kind: u32) -> bool {
@@ -378,6 +388,8 @@ impl Moving {
             0 | 1 => self.cloth,
             2 => self.cars,
             6 | 7 => self.people,
+            // (Trees, cables, ropes: they sway about how their model stands.)
+            3 | 4 | 5 | 9 | 10 => self.trees,
             _ => false,
         }
     }
@@ -390,9 +402,9 @@ fn moving() -> Moving {
     *ON.get_or_init(|| {
         let on = |name: &str| crate::lightset::var(name).is_some_and(|v| v.trim() == "1");
         // (Where every probe has its own rays each frame, `LARP_SWRT_EVERY`, nothing kept trails behind what moves: there they are in.)
-        let every = crate::swrtevery::wanted() != 0;
+        let every = crate::swrtevery::wanted() != 0 || whole::on();
         let body = |name: &str| std::env::var_os(name).map_or(every, |_| on(name));
-        let m = Moving { cloth: on("LARP_SWRT_CLOTH"), cars: body("LARP_SWRT_CARS"), people: body("LARP_SWRT_PEOPLE") };
+        let m = Moving { cloth: on("LARP_SWRT_CLOTH") || (whole::on() && crate::lightset::var("LARP_SWRT_CLOTH").is_none()), trees: whole::on(), cars: body("LARP_SWRT_CARS"), people: body("LARP_SWRT_PEOPLE") };
         if m.any() {
             tracing::info!(cloth = m.cloth, cars = m.cars, people = m.people, "software rays: what the game moves by its vertices is in the tree: things (LARP_SWRT_CLOTH) and vehicles (LARP_SWRT_CARS) as they are at rest, people and animals (LARP_SWRT_PEOPLE) as plain standing shapes");
         }
@@ -410,6 +422,15 @@ fn posed() -> bool {
         on
     })
 }
+/// Whether people and animals stand in the tree by their parts, each where its bone has it in this frame, and not as one plain standing shape
+/// (`LARP_SWRT_PARTS`, on with all of the scene; 0: the plain shape).
+fn in_parts() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| whole::on() && moving().people && larp_core::switch::on_or("LARP_SWRT_PARTS", true))
+}
+/// The bones whose places the title's thread is to copy in each frame, by the structure's name; and whether our thread has others.
+static PARTS: Mutex<BTreeMap<u64, Arc<[shape::Part]>>> = Mutex::new(BTreeMap::new());
+static PARTS_NEWS: AtomicBool = AtomicBool::new(false);
 /// A thing's bones are looked at once in so many frames, and it is read again at most once in so many rounds.
 const POSES_EVERY: u64 = 32;
 const POSED_AGAIN: u64 = 20;
@@ -602,6 +623,8 @@ struct Title {
     lie: BTreeMap<u64, Vec<u64>>,
     out: u32,
     told: Vec<Told>,
+    /// The names of the title's own cube, once they were told.
+    own: [u64; 2],
     /// Where the camera was, and when.
     camera: Option<(V, Instant)>,
 }
@@ -703,7 +726,7 @@ pub fn scene(at: &SceneAt, tops: u64) {
     LISTENS.store(true, Relaxed);
     title.given_back(&mut told);
     title.frame += 1;
-    title.bones = if posed() { read::<u64>(at.bones as u64).unwrap_or(0) } else { 0 };
+    title.bones = if posed() || in_parts() { read::<u64>(at.bones as u64).unwrap_or(0) } else { 0 };
     let set = u64::from(read::<u32>(at.set as u64).unwrap_or(0) & 1);
     let count = read::<u32>(at.list as u64 + 4).unwrap_or(0).min(16384);
     let entries = read::<u64>(at.list as u64 + 8).unwrap_or(0);
@@ -738,7 +761,7 @@ pub fn scene(at: &SceneAt, tops: u64) {
         {
             let all = &mut title.heard;
             let may_move = (w[0] >> 32) & 1 != 0 && !prebuilt;
-            if may_move && moving().takes(flags & 15) {
+            if (may_move || (flags & 15 == shape::CROSSED && !prebuilt)) && moving().takes(flags & 15) {
                 title.at_rest(record, flags & 15, names, inputs + INPUTS, &w, &first, &mut told);
                 continue;
             }
@@ -769,16 +792,25 @@ pub fn scene(at: &SceneAt, tops: u64) {
         }
         title.asked.listed(names, inputs + INPUTS, prebuilt, &mut told);
     }
+    if whole::on() {
+        // (Made before anything is listed: it is in no list.)
+        let own = [8, 24].map(|k| read::<u64>(at.own as u64 + k).unwrap_or(0));
+        if own != [0, 0] && own != title.own {
+            title.own = own;
+            title.asked.add(own, Raw::cube(), &mut told);
+        }
+    }
     let array = |i: u64| {
         let record = read::<u64>(read::<u64>(tops)? + 8 * i).filter(|&r| r != 0)?;
         let [kind, _, count, layout] = read::<[u32; 4]>(record + INPUTS)?;
         let at = read::<u64>(record + INPUTS + 16)?;
         (kind == 0 && layout == 0 && count > 0 && at != 0).then_some((at, count.min(1 << 16)))
     };
-    let arrays: Vec<(u64, u32)> = (0..u64::from(read::<u32>(tops + 8).unwrap_or(0).min(16))).filter_map(array).collect();
+    // (Each keeps its place, which says what it is; one that is not there has no instance.)
+    let arrays: Vec<(u64, u32)> = (0..u64::from(read::<u32>(tops + 8).unwrap_or(0).min(16))).map(|i| array(i).unwrap_or_default()).collect();
     let listed = told.iter().filter(|t| matches!(t, Told::Listed(..))).count();
     seen_at(2, listed);
-    seen_at(3, arrays.len());
+    seen_at(3, arrays.iter().filter(|a| a.1 != 0).count());
     let cameras = at.camera.map(|c| read::<V>(c as u64).unwrap_or([f32::NAN; 3]));
     let rooms = crate::swrttitle::on().then(|| rooms_now(at));
     // (After a cut the thread is told so at once, and all panes are asked for in this frame.)
@@ -855,17 +887,30 @@ impl Title {
             if tries == Some(0)
                 && kind == 0
                 && self.bones != 0
+                && posed()
                 && let Some(name) = names.into_iter().find(|&n| n != 0)
                 && (self.frame ^ name >> 10) % POSES_EVERY == 0
             {
                 told.push(Told::Posed(name, shape::poses(entries, w[1] as u32, self.bones).0));
             }
+            if tries == Some(0)
+                && matches!(kind, 6 | 7)
+                && self.bones != 0
+                && in_parts()
+                && let Some((name, parts)) = names.into_iter().filter(|&n| n != 0).find_map(|n| Some((n, lock(&PARTS).get(&n)?.clone())))
+                && let Some(ways) = shape::part_ways(entries, self.bones, &parts)
+            {
+                told.push(Told::Parts(name, ways));
+            }
             return;
         }
         let mut raw = Raw::copied(inputs, false);
         let figure = matches!(kind, 6 | 7);
-        let done = raw.at_rest(entries, figure, if kind == 0 { self.bones } else { 0 });
+        let done = raw.at_rest(entries, figure, if (kind == 0 && posed()) || (figure && in_parts()) { self.bones } else { 0 });
         raw.car = done.is_ok() && kind == 2;
+        if matches!(kind, 3 | 4 | 5 | 9 | shape::CROSSED) {
+            raw.sways(kind == shape::CROSSED);
+        }
         let again = if done.is_err() { tries.unwrap_or(0) + 1 } else { 0 };
         for n in names.into_iter().filter(|&n| n != 0) {
             self.heard.insert(n, Heard { hash, again });
@@ -1029,6 +1074,10 @@ impl Asked {
                 let long = |k: usize| u64::from_le_bytes(std::array::from_fn(|i| d[k + i]));
                 let name = long(56);
                 let Some(&(names, geometries)) = self.of.get(&name) else { continue };
+                // (One without a size is none any more: the title has put its cube's name there, and says nothing of it.)
+                if d[..44].iter().enumerate().all(|(i, b)| i % 16 >= 12 || *b == 0) {
+                    continue;
+                }
                 let first = long(48) >> 32 & 0xFF_FFFF;
                 if first + u64::from(geometries) > count {
                     continue;
@@ -1348,6 +1397,13 @@ struct Known {
     redo: bool,
     /// The round from which that is tried, where there was no room for it.
     redo_from: u64,
+    /// Its tree and box are those it had before it was told anew, or in another pose: they stand until it is read.
+    stale: bool,
+    /// Its vertices were not all there when it was read ([`Read::short`]): how often that was, and the round it is read again in.
+    short: (u8, u64),
+    /// Somebody's parts as their bones have them in this frame, by [`shape::Part`]; none: a plain standing shape.
+    posed_parts: Vec<Way>,
+    parts: Vec<shape::Part>,
     /// The bytes its tree takes, once it has been built.
     size: u64,
     /// Its box, once its vertices have been read.
@@ -1376,7 +1432,7 @@ struct Known {
 impl Known {
     fn new(shape: Shape, (from, round): (u64, u64), held: Option<Arc<Read>>) -> Known {
         let (about, panes) = (None, if plain("panes") { Some(Vec::new()) } else { None });
-        Known { names: 0, shape: Arc::new(shape), said: 0, held, about, panes, wants: None, scale: 1.0, clear: false, redo: false, redo_from: 0, size: 0, bounds: None, run: None, bad: None, tries: 0, why: "", from, came: from.max(round), made: None, print: 0, look: None, posed: 0, wanted: 0 }
+        Known { names: 0, shape: Arc::new(shape), said: 0, held, about, panes, wants: None, scale: 1.0, clear: false, redo: false, redo_from: 0, stale: false, short: (0, 0), posed_parts: Vec::new(), parts: Vec::new(), size: 0, bounds: None, run: None, bad: None, tries: 0, why: "", from, came: from.max(round), made: None, print: 0, look: None, posed: 0, wanted: 0 }
     }
     /// Whether it still has to be built, as far as is known.
     fn lacks(&self, round: u64) -> bool {
@@ -1410,7 +1466,7 @@ impl Known {
             if t.triangles.is_empty() {
                 return Err("no triangle in it");
             }
-            let bounds = self.bounds.unwrap_or_else(|| t.triangles.iter().flatten().fold(Box3::NONE, |mut b, &p| (b.add(p), b).1));
+            let bounds = self.bounds.filter(|_| !self.stale).unwrap_or_else(|| box_of(&t));
             Ok((t, bounds))
         }))
     }
@@ -1421,6 +1477,25 @@ const CAR_GRAIN: f32 = 3.0;
 /// The most vehicles and people in the tree, the nearest; the others are gaps.
 const CARS_MOST: usize = 24;
 const PEOPLE_MOST: usize = 48;
+
+/// What a structure that is told anew stands with until it is built ([`Work::last_shape`]).
+struct Last {
+    made: Option<(u32, (u64, u64), u32)>,
+    print: u64,
+    scale: f32,
+    size: u64,
+    bounds: Option<Box3>,
+    panes: Option<Vec<bool>>,
+    wants: Option<u64>,
+    came: u64,
+    parts: Vec<shape::Part>,
+    posed_parts: Vec<Way>,
+    /// It waited for that already, and until which round.
+    waits: bool,
+    redo_from: u64,
+}
+/// Rounds between two buildings of what is told in every frame.
+const OFTEN: u64 = 20;
 
 /// A structure to be built, and what came of it.
 struct Job {
@@ -1444,17 +1519,23 @@ impl Job {
             None => k.got(round),
         };
         let Some(Ok((read, _))) = &got else { return Built { got, print: 0, through: 0, count: 0, words: None } };
-        let make = || {
-            let panes = k.panes.as_deref().unwrap_or(&[]);
-            let t = read.without(panes);
-            let numbers = if numbered() { read.numbers(panes) } else { Vec::new() };
-            let through = read.triangles.len() - t.len();
-            let (t, numbers) = if k.shape.fine || plain("trim") { (t, numbers) } else { trim::trimmed_of(t, numbers, if k.shape.car { self.scale / CAR_GRAIN } else { self.scale }) };
-            (read.print(), through, t.len() as u32, tree::structure_of(&t, &numbers, !plain("pairs")))
-        };
+        let make = || tree_of(read, &k.shape, k.panes.as_deref().unwrap_or(&[]), self.scale);
         let (print, through, count, words) = if low { aside(make) } else { make() };
         Built { got, print, through, count, words }
     }
+}
+
+/// Of the triangles `read` of `shape`, without the geometries that are `panes`, standing so large: their print, the triangles of panes left out,
+/// those left, and the tree over them; none: nothing stops a ray.
+fn tree_of(read: &Read, shape: &Shape, panes: &[bool], scale: f32) -> (u64, usize, u32, Option<tree::Words>) {
+    let t = read.without(panes);
+    let numbers = if numbered() { read.numbers(panes) } else { Vec::new() };
+    let through = read.triangles.len() - t.len();
+    let (t, numbers) = if shape.fine || plain("trim") { (t, numbers) } else { trim::trimmed_of(t, numbers, if shape.car { scale / CAR_GRAIN } else { scale }) };
+    (read.print(), through, t.len() as u32, tree::structure_of(&t, &numbers, !plain("pairs")))
+}
+fn box_of(read: &Read) -> Box3 {
+    read.triangles.iter().flatten().fold(Box3::NONE, |mut b, &p| (b.add(p), b).1)
 }
 
 /// A structure's tree in the buffer, by where it begins: for each structure made of its triangles, and without any ("on the shelf")
@@ -1542,13 +1623,15 @@ fn gaps() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| larp_core::switch::on_or("LARP_SWRT_GAPS", true))
 }
+/// Rounds until what was read with vertices that were not all there is read once more, each time later.
+const SHORT_AGAIN: [u64; 4] = [20, 60, 200, 600];
 /// So far ahead, in seconds of the way, things are read and built before they are near, and at most so many metres.
 const AHEAD: f32 = 0.6;
 const AHEAD_MOST: f32 = 16.0;
 /// The most boxes of what is missing in the tree. (Those of the nearest things come first.)
 const GAPS_MOST: usize = 1024;
-/// The box of what is missing, and whether it is a vehicle's or somebody's.
-type Gap = (Box3, bool);
+/// The box of what is missing, whether it is a vehicle's or somebody's, and which rays meet it: those that would meet the thing itself.
+type Gap = (Box3, bool, u8);
 /// Leaves the nearest [`GAPS_MOST`] boxes; how far off the nearest of the others is: the tree is whole no farther.
 fn nearest_only(boxes: &mut Vec<Gap>) -> f32 {
     let far = |b: &Gap| b.0.distance([0.0; 3]);
@@ -1884,6 +1967,8 @@ struct Work {
     painted: Vec<u32>,
     /// What stands farther off, and whether its header has been written: none yet.
     ring: ring::Ring,
+    /// All of the title's scene, near and far, in place of what is near and the ring.
+    whole: Option<Box<whole::Whole>>,
     headed: bool,
     round: u64,
     /// The round of the last line on that ([`Work::way_here`]).
@@ -1921,6 +2006,9 @@ struct Work {
     haste: Haste,
     /// The boxes of what is near and not read yet, and how far off the nearest thing is that has none.
     boxes: Vec<Gap>,
+    /// Told anew and standing with their last shape since the last line; read again as their vertices had not been all there.
+    stale: u32,
+    again: u32,
     boxless: f32,
     /// Vehicles and people near.
     bodies: usize,
@@ -1991,7 +2079,16 @@ fn the_last(mut told: Vec<Told>) -> Vec<Told> {
 
 impl Work {
     fn new() -> Work {
-        Work::with(ring::reach())
+        if whole::on() && cfg!(not(test)) { Work::of_all() } else { Work::with(ring::reach()) }
+    }
+    /// With all of the title's scene.
+    fn of_all() -> Work {
+        let mut w = Work::with(0.0);
+        let own = whole::Whole::bytes();
+        let end = pool_bytes() - kept_bytes();
+        w.free = Ranges(BTreeMap::from([(TOP_BYTES, end - TOP_BYTES - own)]));
+        w.whole = Some(Box::new(whole::Whole::new(end - own)));
+        w
     }
     /// With a ring that reaches so far (0: none).
     fn with(ring: f32) -> Work {
@@ -2016,6 +2113,7 @@ impl Work {
             still: Still::default(),
             painted: Vec::new(),
             ring,
+            whole: None,
             headed: false,
             round: 0,
             told_at: 0,
@@ -2041,6 +2139,8 @@ impl Work {
             hurry: false,
             haste: Haste::default(),
             boxes: Vec::new(),
+            stale: 0,
+            again: 0,
             boxless: f32::INFINITY,
             bodies: 0,
             ahead: [0.0; 3],
@@ -2089,6 +2189,7 @@ impl Work {
             for t in the_last(told) {
                 self.told(t);
             }
+            self.parts_told();
             last = None;
             if let Some((tops, n, at)) = tops
                 && self.tree(began)
@@ -2098,7 +2199,8 @@ impl Work {
                 if self.hurry && whole && let Some(spare) = atonce::spare() {
                     self.ring_at_once(spare);
                 }
-                atonce::round(n, whole, self.bodies != 0);
+                // (With all of the scene the places are always those of this frame: a door is no body.)
+                atonce::round(n, whole, self.bodies != 0 || self.whole.is_some());
                 self.ring();
                 last = (self.hurry && !whole).then_some((tops, n, at));
             }
@@ -2112,6 +2214,14 @@ impl Work {
                 atonce::rest(every.saturating_sub(began.elapsed()).max(Duration::from_millis(5)));
             }
         }
+    }
+    /// Tells the title's thread whose bones it is to copy, where that is another list.
+    fn parts_told(&self) {
+        if !PARTS_NEWS.swap(false, Relaxed) {
+            return;
+        }
+        let all = self.by_name.iter().filter_map(|(&n, &i)| self.known[i].as_ref().filter(|k| !k.parts.is_empty()).map(|k| (n, k.parts.clone().into()))).collect();
+        *lock(&PARTS) = all;
     }
     /// Something near is missing in the tree handed over: the next round follows at once.
     fn presses(&self) -> bool {
@@ -2206,6 +2316,11 @@ impl Work {
                 }
             }
             Told::Posed(name, poses) => self.pose(name, &poses),
+            Told::Parts(name, ways) => {
+                if let Some(k) = self.by_name.get(&name).and_then(|&i| self.known[i].as_mut()) {
+                    k.posed_parts = ways;
+                }
+            }
             Told::Mover(names, m) => {
                 for n in names.into_iter().filter(|&n| n != 0) {
                     if self.movers.len() < KNOWN {
@@ -2249,12 +2364,16 @@ impl Work {
             Told::Structure(Named { names, shape }) => {
                 let told_so_often = self.once_more(names);
                 let Some((shape, read)) = self.as_it_was(names, shape) else { return };
+                let last = self.last_shape(names, &shape);
                 // (What had these names is no more, whether or not there is a place for the new.)
                 for n in names.into_iter().filter(|&n| n != 0) {
                     self.forget(n);
                     self.refused.remove(&n);
                 }
                 if self.by_name.len() >= KNOWN {
+                    if let Some((at, ..)) = last.and_then(|l| l.made).map(|m| m.1) {
+                        self.let_go(at, false);
+                    }
                     static SAID: std::sync::Once = std::sync::Once::new();
                     SAID.call_once(|| tracing::warn!(most = KNOWN, "software rays: more structures than are kept: new ones are left out while that is so (said once)"));
                     return;
@@ -2262,7 +2381,9 @@ impl Work {
                 let (laid, read) = self.laid_before(&shape, read);
                 let held = if shape.lasts() || self.held >= HELD { None } else { read.or_else(|| shape.read().ok()).map(Arc::new) };
                 self.held += held.as_ref().map_or(0, |t| t.bytes());
-                let rests = if laid.is_some() { 0 } else { told_so_often.max(if shape.may_move { RESTS } else { 0 }) };
+                // (With all of the scene nothing that the title's rays meet is left out because it is told again and again: it stands as it was.)
+                let often = if self.whole.is_some() { 0 } else { told_so_often };
+                let rests = if laid.is_some() { 0 } else { often.max(if shape.may_move { RESTS } else { 0 }) };
                 let mut known = Known::new(shape, (if rests > 0 { self.round + rests } else { 0 }, self.round), held);
                 if let Some(t) = laid.and_then(|at| self.laid.get_mut(&at)) {
                     t.users += 1;
@@ -2272,6 +2393,17 @@ impl Work {
                     known.wanted = self.round;
                     known.look = known.shape.lasts().then_some(self.round + UNTOLD);
                     self.found += 1;
+                    if let Some((at, ..)) = last.and_then(|l| l.made).map(|m| m.1) {
+                        self.let_go(at, false);
+                    }
+                } else if let Some(l) = last {
+                    // (It stands with the shape it had until it is built again; one that is told in every frame at most every second or so.)
+                    (known.made, known.print, known.scale, known.size, known.bounds) = (l.made, l.print, l.scale, l.size, l.bounds);
+                    (known.panes, known.wants, known.came, known.wanted) = (l.panes, l.wants, l.came, self.round);
+                    (known.stale, known.redo) = (l.made.is_some(), l.made.is_some());
+                    known.redo_from = if l.made.is_none() || told_so_often == 0 { 0 } else if l.waits { l.redo_from } else { self.round + OFTEN };
+                    (known.parts, known.posed_parts) = (l.parts, l.posed_parts);
+                    self.stale += 1;
                 }
                 let i = self.unused.pop().unwrap_or_else(|| {
                     self.known.push(None);
@@ -2288,6 +2420,28 @@ impl Work {
                 }
             }
         }
+    }
+
+    /// What stood under these names, which are told anew as `shape`, for that to stand with until it is built: with [`Whole`] alone, and not where
+    /// it is another kind of thing, or lies where the new one cannot. Its tree has one user more.
+    fn last_shape(&mut self, names: [u64; 2], shape: &Shape) -> Option<Last> {
+        self.whole.as_ref()?;
+        let i = names.into_iter().filter(|&n| n != 0).find_map(|n| self.by_name.get(&n).copied())?;
+        let k = self.known[i].as_ref()?;
+        if shape.may_move || k.shape.may_move || k.shape.figure != shape.figure || k.shape.car != shape.car {
+            return None;
+        }
+        if let (Some(b), Some(now)) = (&k.bounds, shape.about()) {
+            let more = 0.5 + 0.5 * now.longest();
+            if (0..3).any(|a| b.lo[a] < now.lo[a] - more || b.hi[a] > now.hi[a] + more) {
+                return None;
+            }
+        }
+        let out = Last { made: k.made, print: k.print, scale: k.scale, size: k.size, bounds: k.bounds, panes: k.panes.clone().filter(|_| k.shape.count == shape.count), wants: k.wants, came: k.came, parts: k.parts.clone(), posed_parts: k.posed_parts.clone(), waits: k.stale, redo_from: k.redo_from };
+        if let Some((_, range, _)) = out.made {
+            self.laid.get_mut(&range.0)?.users += 1;
+        }
+        Some(out)
     }
 
     /// Whether the structure with these names is the very one listed with the inputs `said` ([`Raw::print`]): its buffers are the
@@ -2371,6 +2525,10 @@ impl Work {
         let Some(k) = self.known[i].as_mut().filter(|k| k.look.is_some_and(|at| round >= at)) else { return };
         k.look = None;
         if k.made.is_some() && k.shape.read().is_ok_and(|t| t.print() != k.print) {
+            if self.whole.is_some() {
+                (k.stale, k.redo) = (true, true);
+                return;
+            }
             k.bounds = None;
             self.unmade(i);
         }
@@ -2434,6 +2592,10 @@ impl Work {
         }
         self.fresh.remove(&i);
         self.ring.gone(i);
+        if let Some(w) = self.whole.as_mut() {
+            w.gone(i);
+        }
+        PARTS_NEWS.store(true, Relaxed);
         self.unused.push(i);
     }
 
@@ -2448,7 +2610,13 @@ impl Work {
         }
         self.posed += 1;
         POSED.fetch_add(1, Relaxed);
-        (k.posed, k.bounds, k.look) = (round.max(1), None, None);
+        let stands = self.whole.is_some() && k.made.is_some();
+        (k.posed, k.look) = (round.max(1), None);
+        if stands {
+            (k.stale, k.redo) = (true, true);
+        } else {
+            k.bounds = None;
+        }
         if let Some(t) = k.held.take() {
             self.held -= t.bytes();
             if let Ok(t) = k.shape.read() {
@@ -2458,6 +2626,16 @@ impl Work {
         }
         self.fresh.remove(&i);
         self.ring.gone(i);
+        if stands {
+            // (Its other pose stands until this one is built.)
+            if let Some(w) = self.whole.as_mut() {
+                w.asks_no_more(i);
+            }
+            return;
+        }
+        if let Some(w) = self.whole.as_mut() {
+            w.gone(i);
+        }
         self.unmade(i);
     }
 
@@ -2499,7 +2677,19 @@ impl Work {
             self.held += t.bytes();
             k.held = Some(t.clone());
         }
+        if std::mem::take(&mut k.stale) {
+            k.bounds = Some(bounds);
+        }
         k.bounds.get_or_insert(bounds);
+        k.short = match k.short {
+            // (Only what is read from the streamed buffers again is another by then.)
+            (n, _) if t.short && n < SHORT_AGAIN.len() as u8 && k.held.is_none() => (n + 1, round + SHORT_AGAIN[usize::from(n)]),
+            (n, _) => (n, 0),
+        };
+        if k.shape.figure && k.parts.len() != t.parts.len() {
+            k.parts = t.parts.clone();
+            PARTS_NEWS.store(true, Relaxed);
+        }
         Some(t)
     }
 
@@ -2623,7 +2813,7 @@ impl Work {
                 }
             } else if k.bad.is_some() && k.tries < TRIES && away <= 150.0 {
                 let about = k.about.get_or_insert_with(|| k.shape.about()).map(|b| b.carried(&way));
-                unfilled.extend(about.filter(|b| least_of(b) <= REACH).map(|b| (b, k.shape.body())));
+                unfilled.extend(about.filter(|b| least_of(b) <= REACH).map(|b| (b, k.shape.body(), tree::EVERY)));
             }
         }
         unread.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -2665,7 +2855,7 @@ impl Work {
                 Some(k) if !k.rests(round) => {
                     unknown.add(of, least, round < k.came + YOUNG);
                     match k.about.flatten() {
-                        Some(b) => self.boxes.push((b.carried(&way), k.shape.body())),
+                        Some(b) => self.boxes.push((b.carried(&way), k.shape.body(), tree::EVERY)),
                         None => self.boxless = self.boxless.min(least),
                     }
                 }
@@ -2678,7 +2868,7 @@ impl Work {
             let Some((which, most)) = self.known[n.of].as_ref().and_then(|k| if k.shape.car { Some((0, CARS_MOST)) } else { k.shape.figure.then_some((1, PEOPLE_MOST)) }) else { return true };
             bodies[which] += 1;
             if bodies[which] > most {
-                self.boxes.push((n.bounds, true));
+                self.boxes.push((n.bounds, true, tree::EVERY));
             }
             bodies[which] <= most
         });
@@ -2859,6 +3049,12 @@ impl Work {
             // (Nothing of the place before is met here: its room is free for this one.)
             self.in_tree.clear();
             self.empty(camera);
+            if let Some(w) = self.whole.as_mut() {
+                w.clear();
+            }
+        }
+        if self.whole.is_some() {
+            return self.scene_whole(tops, began, camera, (pace, speed));
         }
         let (near, mut lack) = self.near(tops, began);
         let mut waiting = 0;
@@ -2943,17 +3139,77 @@ impl Work {
                 a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
             });
         }
+        self.build_these(&queue, (&ranks, &scales), began, (&mut waiting, &mut full, &mut left_out));
+        self.short = if full == 0 { 0 } else { self.short + 1 };
+        self.say_short(&near, &left_out);
+        // How far nothing is missing.
+        let mut have = 0;
+        for n in &near {
+            let Some(k) = self.known[n.of].as_ref().filter(|k| k.wanted == round) else { continue };
+            if k.made.is_some() {
+                have += 1;
+            } else if k.lacks(round) && !left_out.contains(&n.of) {
+                lack.add(n.of, n.distance, round < k.came + YOUNG);
+            }
+        }
+        // (Nearest first: what else was read waits for its turn, unless it is wanted no more.)
+        self.fresh.retain(|&i, _| self.known[i].as_ref().is_some_and(|k| k.wanted == round && k.lacks(round)));
+        let was = self.stand;
+        self.turns.titles = crate::screenprobes::title::able();
+        if gaps() {
+            let gap = |n: &&Near| self.known[n.of].as_ref().is_some_and(|k| k.lacks(round));
+            // (What has no room is as unknown to a ray as what is not built yet.)
+            let more: Vec<Gap> = near.iter().filter(gap).map(|n| (n.bounds, self.known[n.of].as_ref().is_some_and(|k| k.shape.body()), tree::EVERY)).collect();
+            self.boxes.extend(more);
+            self.boxless = self.boxless.min(nearest_only(&mut self.boxes));
+            self.with_gaps += u32::from(!self.boxes.is_empty());
+            self.most_gaps = self.most_gaps.max(self.boxes.len() as u32);
+        } else {
+            self.boxes.clear();
+        }
+        self.stand = if gaps() { self.turns.held_not(was, Stand::with_gaps(have, self.boxless)) } else { self.turns.after(was, have, &lack, pace) };
+        self.speeds.saw(speed, pace);
+        if was.on != self.stand.on {
+            let s = self.began.map_or(0.0, |b| b.elapsed().as_secs_f32());
+            tracing::info!(
+                "software rays: {} {s:.1} s after the first round, with the tree whole to {:.1} m: {have} instances in it, {} missing{}; {} starts and {} stops so far; the camera {}",
+                if self.stand.on { "they start" } else { "they stop" }, self.stand.whole, lack.count, self.missing(&lack), self.turns.starts, self.turns.stops,
+                if pace == Pace::Cut { "was cut to here".to_owned() } else { format!("at {speed:.0} m/s") },
+            );
+        }
+        if self.stand.on {
+            self.without = None;
+        } else if let Some(s) = self.without_for(began) {
+            let wait = if self.turns.wait > 0 { format!(", {} rounds to wait after {} stops", self.turns.wait, self.turns.stops) } else { String::new() };
+            tracing::info!("software rays: none for {s:.0} s now{wait}: {have} instances in the tree, {} missing{}", lack.count, self.missing(&lack));
+        }
+        self.top(&near, camera, waiting, full);
+        if crate::rthold::asked() {
+            crate::rthold::settled(self.stand.on && lack.count == 0 && waiting == 0);
+        }
+        self.way_here();
+        if hurry {
+            self.haste.rounds += 1;
+            self.haste.ms += began.elapsed().as_secs_f32() * 1e3;
+        }
+        lack.count == 0
+    }
+
+    /// Builds the structures of `queue`, as far as the round's time and the room go: those left for later, those without room, and which those are.
+    /// By their numbers: how much each counts, and how large it stands.
+    fn build_these(&mut self, queue: &[usize], (ranks, scales): (&Few<usize, f32>, &Few<usize, f32>), began: Instant, (waiting, full, left_out): (&mut usize, &mut usize, &mut HashSet<usize>)) {
+        let (round, hurry) = (self.round, self.hurry);
         // Several at a time; one by one while something has no room, as each may make room or take it.
         // (All of them too where much is new at once: a district listed late.)
         let hands = atonce::hands(hurry || queue.len() > MANY);
-        let mut rest = &queue[..];
+        let mut rest = queue;
         // Built again for nothing: these stand as they are, and are not tried in every round.
         let mut no_room = Vec::new();
         while !rest.is_empty() {
-            let (some, after) = rest.split_at(rest.len().min(if hands > 1 && self.short == 0 && full == 0 { 3 * hands } else { 1 }));
+            let (some, after) = rest.split_at(rest.len().min(if hands > 1 && self.short == 0 && *full == 0 { 3 * hands } else { 1 }));
             rest = after;
             if began.elapsed() > self.spell() {
-                waiting += some.len();
+                *waiting += some.len();
                 continue;
             }
             let start = Instant::now();
@@ -2965,14 +3221,14 @@ impl Work {
                 let (size, stands) = (k.size, k.made.is_some());
                 let mut none = ranks[&of] < self.awaited;
                 if !none && some.len() == 1 && size != 0 {
-                    ready = self.room_before(size, ranks[&of], &ranks);
+                    ready = self.room_before(size, ranks[&of], ranks);
                     none = ready.is_none();
                 }
                 if none {
                     if stands {
                         no_room.push(of);
                     } else {
-                        full += 1;
+                        *full += 1;
                         left_out.insert(of);
                     }
                     continue;
@@ -3013,11 +3269,11 @@ impl Work {
                 if let Some(r) = ready.take_if(|r| r.1 < bytes) {
                     self.free.give(r);
                 }
-                let Some(range) = ready.or_else(|| self.room_before(bytes, ranks[&of], &ranks)) else {
+                let Some(range) = ready.or_else(|| self.room_before(bytes, ranks[&of], ranks)) else {
                     if self.known[of].as_ref().is_some_and(|k| k.made.is_some()) {
                         no_room.push(of);
                     } else {
-                        full += 1;
+                        *full += 1;
                         left_out.insert(of);
                     }
                     continue;
@@ -3042,59 +3298,6 @@ impl Work {
                 k.redo_from = round + AGAIN;
             }
         }
-        self.short = if full == 0 { 0 } else { self.short + 1 };
-        self.say_short(&near, &left_out);
-        // How far nothing is missing.
-        let mut have = 0;
-        for n in &near {
-            let Some(k) = self.known[n.of].as_ref().filter(|k| k.wanted == round) else { continue };
-            if k.made.is_some() {
-                have += 1;
-            } else if k.lacks(round) && !left_out.contains(&n.of) {
-                lack.add(n.of, n.distance, round < k.came + YOUNG);
-            }
-        }
-        // (Nearest first: what else was read waits for its turn, unless it is wanted no more.)
-        self.fresh.retain(|&i, _| self.known[i].as_ref().is_some_and(|k| k.wanted == round && k.lacks(round)));
-        let was = self.stand;
-        self.turns.titles = crate::screenprobes::title::able();
-        if gaps() {
-            let gap = |n: &&Near| self.known[n.of].as_ref().is_some_and(|k| k.lacks(round));
-            // (What has no room is as unknown to a ray as what is not built yet.)
-            let more: Vec<Gap> = near.iter().filter(gap).map(|n| (n.bounds, self.known[n.of].as_ref().is_some_and(|k| k.shape.body()))).collect();
-            self.boxes.extend(more);
-            self.boxless = self.boxless.min(nearest_only(&mut self.boxes));
-            self.with_gaps += u32::from(!self.boxes.is_empty());
-            self.most_gaps = self.most_gaps.max(self.boxes.len() as u32);
-        } else {
-            self.boxes.clear();
-        }
-        self.stand = if gaps() { self.turns.held_not(was, Stand::with_gaps(have, self.boxless)) } else { self.turns.after(was, have, &lack, pace) };
-        self.speeds.saw(speed, pace);
-        if was.on != self.stand.on {
-            let s = self.began.map_or(0.0, |b| b.elapsed().as_secs_f32());
-            tracing::info!(
-                "software rays: {} {s:.1} s after the first round, with the tree whole to {:.1} m: {have} instances in it, {} missing{}; {} starts and {} stops so far; the camera {}",
-                if self.stand.on { "they start" } else { "they stop" }, self.stand.whole, lack.count, self.missing(&lack), self.turns.starts, self.turns.stops,
-                if pace == Pace::Cut { "was cut to here".to_owned() } else { format!("at {speed:.0} m/s") },
-            );
-        }
-        if self.stand.on {
-            self.without = None;
-        } else if let Some(s) = self.without_for(began) {
-            let wait = if self.turns.wait > 0 { format!(", {} rounds to wait after {} stops", self.turns.wait, self.turns.stops) } else { String::new() };
-            tracing::info!("software rays: none for {s:.0} s now{wait}: {have} instances in the tree, {} missing{}", lack.count, self.missing(&lack));
-        }
-        self.top(&near, camera, waiting, full);
-        if crate::rthold::asked() {
-            crate::rthold::settled(self.stand.on && lack.count == 0 && waiting == 0);
-        }
-        self.way_here();
-        if hurry {
-            self.haste.rounds += 1;
-            self.haste.ms += began.elapsed().as_secs_f32() * 1e3;
-        }
-        lack.count == 0
     }
 
     /// Says, once a minute at most, that something close by has had no room for a second and more.
@@ -3486,7 +3689,7 @@ impl Work {
             for (s, (n, count)) in still.iter().zip(&stands) {
                 let Some(into) = tree::inverse(&n.way) else { continue };
                 triangles = triangles.saturating_add(*count);
-                instances.push(tree::Instance { bounds: n.bounds, into, root: s.is[0], room: s.is[1], run: s.is[2], person: false, car: false });
+                instances.push(tree::Instance { bounds: n.bounds, into, root: s.is[0], room: s.is[1], run: s.is[2], mask: tree::EVERY, person: false, car: false });
             }
             let mut root = None;
             if let Some(mut t) = aside(|| tree::top(&instances)) {
@@ -3511,14 +3714,14 @@ impl Work {
             mix(u64::from(run));
             triangles = triangles.saturating_add(count);
             let (person, car) = self.known[n.of].as_ref().map_or((false, false), |k| (k.shape.figure, k.shape.car));
-            instances.push(tree::Instance { bounds: shifted(&n.bounds), into, root, room: n.room, run, person, car });
+            instances.push(tree::Instance { bounds: shifted(&n.bounds), into, root, room: n.room, run, mask: tree::EVERY, person, car });
         }
-        for (b, body) in &self.boxes {
+        for (b, body, _) in &self.boxes {
             for v in b.lo.iter().chain(&b.hi).zip([0, 1, 2, 0, 1, 2]).map(|(v, k)| f64::from(*v) + f64::from(camera[k])) {
                 mix((v * 512.0).round() as i64 as u64);
             }
             mix(u64::from(*body));
-            instances.push(tree::Instance { bounds: shifted(b), into: [0.0; 12], root: 0, room: 0, run: 0, person: false, car: *body });
+            instances.push(tree::Instance { bounds: shifted(b), into: [0.0; 12], root: 0, room: 0, run: 0, mask: tree::EVERY, person: false, car: *body });
         }
         // (No tree, no rays: an empty top level starts none.)
         let count = self.still.of.len() + instances.len();
@@ -4389,6 +4592,7 @@ mod tests {
         let mut table: Vec<[u32; 29]> = [NO_MATERIAL, 5 << 22, 5 << 22 | 1 << 14, 1 << 16 | 1 << 14, 1 << 8].map(record).to_vec();
         let instance = |first: u32, name: u64| -> [u32; 16] {
             let mut d = [0u32; 16];
+            d[0] = 1f32.to_bits();
             (d[12], d[13], d[14], d[15]) = (0x5800_0000, 0x0300_0000 | first, name as u32, (name >> 32) as u32);
             d
         };
@@ -4435,6 +4639,7 @@ mod tests {
             table.extend([[5 << 22; 29], [5 << 22 | 1 << 14; 29]]);
             let name = 0x9_6000_0100u64;
             let mut d = [0u32; 16];
+            d[0] = 1f32.to_bits();
             (d[12], d[13], d[14], d[15]) = (0x5800_0000, 0x0300_0000 | first, name as u32, (name >> 32) as u32);
             let mut asked = Asked { new: true, ..Asked::default() };
             asked.of.insert(name, ([name, 0], 2));
@@ -4463,6 +4668,7 @@ mod tests {
                         .map(|_| {
                             k += 1;
                             let mut d = [0u32; 16];
+                            d[0] = 1f32.to_bits();
                             (d[13], d[14], d[15]) = (1, name(k) as u32, (name(k) >> 32) as u32);
                             d
                         })
@@ -4514,7 +4720,7 @@ mod tests {
     /// Of more boxes than there is room for the nearest stay, and the tree is whole no farther than the nearest of the others.
     #[test]
     fn a_gap_left_out_ends_what_is_known() {
-        let of = |n: usize| -> Vec<Gap> { (0..n).rev().map(|k| (Box3 { lo: [1.0 + 0.01 * k as f32, -1.0, -1.0], hi: [30.0, 1.0, 1.0] }, false)).collect() };
+        let of = |n: usize| -> Vec<Gap> { (0..n).rev().map(|k| (Box3 { lo: [1.0 + 0.01 * k as f32, -1.0, -1.0], hi: [30.0, 1.0, 1.0] }, false, tree::EVERY)).collect() };
         let (mut all, mut more) = (of(GAPS_MOST), of(GAPS_MOST + 1));
         assert_eq!((nearest_only(&mut all), all.len()), (f32::INFINITY, GAPS_MOST));
         let left = nearest_only(&mut more);
@@ -4945,7 +5151,7 @@ mod tests {
         assert!(k.panes.as_ref().is_some_and(Vec::is_empty));
         let takes = |m: Moving| (0..12).filter(|&k| m.takes(k)).collect::<Vec<u32>>();
         assert_eq!(takes(Moving { cloth: true, ..Moving::default() }), [0, 1]);
-        assert_eq!(takes(Moving { cloth: true, cars: true, people: true }), [0, 1, 2, 6, 7]);
+        assert_eq!(takes(Moving { cloth: true, cars: true, people: true, trees: false }), [0, 1, 2, 6, 7]);
         let other = model;
         buffer[3] = other.as_ptr() as u64;
         std::hint::black_box(&mut buffer);

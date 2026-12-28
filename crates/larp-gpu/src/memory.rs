@@ -62,6 +62,8 @@ const PAGE: u64 = 1 << 16;
 /// size (a large one is one section): a raw view reaches 2^27 dwords at
 /// most, and a directory offset is 32 bits.
 const SECTION: u64 = crate::pieces::LARGE;
+/// `Numbered::used` of the copies of the title's own ray structures (`crate::trees`): never idle.
+const PINNED: u64 = u64::MAX / 2;
 
 struct Memory {
     /// Buffer, its mapping, its GPU address.
@@ -88,6 +90,8 @@ struct Memory {
     frame: u64,
     /// The frame now, for `Numbered::used`.
     now: u64,
+    /// Pages of stand-in addresses handed out so far ([`stand_in`]).
+    stood: u64,
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
 }
@@ -288,6 +292,7 @@ impl Memory {
             heaps: HashMap::new(),
             frame: u64::MAX,
             now: crate::frame::current(),
+            stood: 0,
             refused: Default::default(),
         })
     }
@@ -309,6 +314,9 @@ impl Memory {
             return Ok(());
         }
         let start = page * PAGE;
+        if let Some(copy) = crate::trees::copy_of_page(start) {
+            return self.show_tree(page, copy);
+        }
         // A shader's pointer, or a constant taken for an address, may be
         // anything: only memory the title has.
         if self.refused.contains(&page) {
@@ -328,6 +336,27 @@ impl Memory {
         else {
             return Err("no copy holds the page");
         };
+        let (n, section) = self.numbered(&shadow, start)?;
+        let offset = (start - shadow.span().0) - section.map_or(0, |s| s.0);
+        if self.copy_number(page) == 0 {
+            self.fill(
+                page,
+                CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
+                offset as u32,
+            );
+            if let Some(Some(c)) = self.copies.get_mut(n) {
+                c.pages.push(page as u32);
+            }
+        }
+        if let Some(Some(c)) = self.copies.get(n) {
+            c_used(c, self.now);
+        }
+        Ok(())
+    }
+
+    /// The number (an index) of `shadow`, or of its section around `start`, and that section: the
+    /// one it has, or a new one, whose whole pages then show it.
+    fn numbered(&mut self, shadow: &Arc<Shadow>, start: u64) -> Result<(usize, Option<(u64, u64)>), &'static str> {
         // SAFETY: a live buffer.
         let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
         if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
@@ -339,7 +368,7 @@ impl Memory {
             let at = (start - first) / SECTION * SECTION;
             (at, SECTION.min(len - at))
         });
-        let key = (Arc::as_ptr(&shadow) as usize, section.map_or(u64::MAX, |s| s.0));
+        let key = (Arc::as_ptr(shadow) as usize, section.map_or(u64::MAX, |s| s.0));
         let n = match self.by_shadow.get(&key) {
             Some(&n) => usize::from(n),
             None => {
@@ -391,21 +420,95 @@ impl Memory {
                 n
             }
         };
-        let offset = (start - shadow.span().0) - section.map_or(0, |s| s.0);
-        if self.copy_number(page) == 0 {
-            self.fill(
-                page,
-                CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
-                offset as u32,
-            );
-            if let Some(Some(c)) = self.copies.get_mut(n) {
-                c.pages.push(page as u32);
+        Ok((n, section))
+    }
+
+    /// An address of the layer's for `[at, at + len)` of title memory that `shadow` holds: pages of
+    /// their own in the directory ([`stand_in`]).
+    fn stand(&mut self, base: u64, shadow: &Arc<Shadow>, at: u64, len: u64) -> Result<u64, &'static str> {
+        let (n, section) = self.numbered(shadow, at)?;
+        let c = self.copies[n].as_ref().ok_or("no number left for another copy")?;
+        c_used(c, self.now);
+        let (first, reach) = c.span();
+        let into = at - first;
+        if into + len > reach {
+            return Err("it goes past its section");
+        }
+        debug_assert!(section.is_none_or(|(_, n)| n == reach));
+        // (An address keeps its place in 256 bytes.)
+        let low = into & 0xFF;
+        let pages = (low + len).div_ceil(PAGE);
+        // The page ahead of the first: the builder names a place up to 128 bytes before its vertices.
+        let all = pages + 1;
+        if all > STANDS / 8 {
+            return Err("it is too long");
+        }
+        if self.stood % STANDS + all > STANDS {
+            self.stood = self.stood.next_multiple_of(STANDS);
+        }
+        let place = self.stood % STANDS;
+        self.stood += all;
+        let number = CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES");
+        for k in 0..all {
+            let page = base / PAGE + place + k;
+            ORIGINS[(place + k) as usize].store((at - low + k * PAGE).wrapping_sub(PAGE), std::sync::atomic::Ordering::Release);
+            // Emptied first: no shader sees another copy's number with this one's offset.
+            self.empty(page);
+            if let Some(offset) = (into - low + k * PAGE).checked_sub(PAGE) {
+                self.fill(page, number, offset as u32);
             }
         }
-        if let Some(Some(c)) = self.copies.get(n) {
-            c_used(c, self.now);
-        }
+        Ok(base + (place + 1) * PAGE + low)
+    }
+
+    /// The page of the title's own ray structures (`crate::trees`) shows their copy, whatever it
+    /// showed before: that section of it which holds the page, numbered for good.
+    fn show_tree(&mut self, page: u64, copy: Arc<Shadow>) -> Result<(), &'static str> {
+        let (first, len) = copy.span();
+        let into = page * PAGE - first;
+        let at = into / SECTION * SECTION;
+        let key = (Arc::as_ptr(&copy) as usize, at);
+        let n = match self.by_shadow.get(&key) {
+            Some(&n) => usize::from(n),
+            None => {
+                let Some(n) = self.number() else {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| tracing::error!("title memory by address: no number for the title's ray structures; they read zeros"));
+                    return Err("no number left for another copy");
+                };
+                self.handed += 1;
+                self.by_shadow.insert(key, CopyNumber::try_from(n).expect("copy index is bounded by COPIES"));
+                self.copies[n] = Some(Numbered {
+                    shadow: copy,
+                    id: self.handed,
+                    used: std::cell::Cell::new(PINNED),
+                    pages: Vec::new(),
+                    section: Some((at, SECTION.min(len - at))),
+                });
+                n
+            }
+        };
+        self.fill(page, CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"), (into - at) as u32);
         Ok(())
+    }
+
+    /// Brings the pages of the title's own ray structures up to date: every page one lies in shows
+    /// it before a program can come to it, and one it left shows it no more.
+    fn trees(&mut self) {
+        crate::trees::changed_pages(|start| {
+            let page = start / PAGE;
+            if page >= u64::from(MEMORY_PAGES) - 1 {
+                return;
+            }
+            if let Some(copy) = crate::trees::copy_of_page(start) {
+                let _ = self.show_tree(page, copy);
+                return;
+            }
+            let n = usize::from(self.copy_number(page));
+            if n != 0 && self.copies[n - 1].as_ref().is_some_and(|c| c.used.get() == PINNED) {
+                self.empty(page);
+            }
+        });
     }
 
     /// Copy number for a directory page (0: no copy).
@@ -561,7 +664,10 @@ impl Memory {
             }
         }
         for page in pages {
-            let _ = self.map(u64::from(page) * PAGE);
+            let outcome = self.map(u64::from(page) * PAGE);
+            if larp_shader::emit::lowered_walks() {
+                note_fault(page, outcome.err().unwrap_or("copied now"), self.now);
+            }
         }
     }
 
@@ -569,8 +675,101 @@ impl Memory {
     /// after it.
     fn name(&mut self, address: u64) {
         let _ = self.map(address);
+        // A structure of the title's own is there whole ([`Memory::trees`]): what lies behind is not its.
+        if crate::trees::end_at(address).is_some() {
+            return;
+        }
         let _ = self.map((address & !(CELL - 1)) + CELL);
     }
+}
+
+/// Pages of stand-in addresses: 4 GiB of address space that no memory is behind, used in turn. A
+/// frame takes some hundred, so one comes round long after the lists that name it have run.
+const STANDS: u64 = 1 << 16;
+/// The title's address behind each of them.
+static ORIGINS: [std::sync::atomic::AtomicU64; STANDS as usize] = [const { std::sync::atomic::AtomicU64::new(0) }; STANDS as usize];
+/// Where they begin (0: not taken yet, or none free).
+static STAND_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The stand-in addresses' range, taken from the process below the directory's end on the first call.
+fn stand_base() -> Option<u64> {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        let (len, end) = (STANDS * PAGE, u64::from(MEMORY_PAGES) * PAGE);
+        // Not the last: the directory's last entry stays empty.
+        let base = (1..end / len - 1).rev().map(|i| i * len).find(|&at| {
+            // SAFETY: address space alone, where it is free; never memory.
+            !unsafe { VirtualAlloc(at as *const _, len as usize, MEM_RESERVE, PAGE_READWRITE) }.is_null()
+        });
+        match base {
+            Some(at) => STAND_BASE.store(at, std::sync::atomic::Ordering::Release),
+            None => tracing::error!("title memory by address: no address range for stand-ins; structures updated or unpacked read their triangles by page"),
+        }
+    });
+    Some(STAND_BASE.load(std::sync::atomic::Ordering::Acquire)).filter(|&b| b != 0)
+}
+
+/// An address for `[at, at + len)` of title memory that programs which go by address reach the very
+/// copy of that memory through, brought up to date with `list`.
+///
+/// The directory answers by 64 KiB pages, with a copy that holds the whole page. Memory of a buffer
+/// that begins or ends inside a page is there in the copy of what lies around it: skinned vertices,
+/// a few KB the card itself wrote, are not. Nor is a page there before a shader has missed it once,
+/// or up to date when only pointers have named it for some frames. A range whose address the host
+/// is told before the programs run has none of that: it gets pages of its own, which show the copy
+/// from the range's own place on.
+pub(crate) fn stand_in(list: &HostList, at: u64, len: u64) -> Result<u64, &'static str> {
+    let base = stand_base().ok_or("no address range")?;
+    let copy = crate::shadow::find(at, len).filter(|c| c.offset_in(at).is_some() && c.left(at) >= len).ok_or("no copy holds it")?;
+    copy.refresh(list, at, len, Ask::sized(Who::RtRange, len));
+    let mut guard = memory();
+    if guard.is_none() {
+        *guard = Memory::new();
+    }
+    let m = guard.as_mut().ok_or("no directory")?;
+    m.now = crate::frame::current();
+    m.stand(base, &copy, at, len)
+}
+
+/// The title's address behind a stand-in ([`stand_in`]); any other as it is.
+pub(crate) fn original(at: u64) -> u64 {
+    let base = STAND_BASE.load(std::sync::atomic::Ordering::Acquire);
+    let into = at.wrapping_sub(base);
+    if base == 0 || into >= STANDS * PAGE {
+        return at;
+    }
+    ORIGINS[(into / PAGE) as usize].load(std::sync::atomic::Ordering::Acquire).wrapping_add(into % PAGE)
+}
+
+/// The pages shaders found empty, told every 300 frames in which there were any: how often each
+/// was, by what came of it, for as long as the run goes (the warning at each frame's stops early).
+fn note_fault(page: u32, outcome: &'static str, now: u64) {
+    type Seen = (u64, std::collections::BTreeMap<(&'static str, u32), u32>);
+    static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let (since, pages) = seen.get_or_insert_with(|| (now, Default::default()));
+    *pages.entry((outcome, page)).or_default() += 1;
+    if now < *since + 300 {
+        return;
+    }
+    let mut by: std::collections::BTreeMap<&'static str, Vec<(u32, u32)>> = Default::default();
+    for (&(outcome, page), &n) in pages.iter() {
+        by.entry(outcome).or_default().push((n, page));
+    }
+    for (outcome, mut of) in by {
+        of.sort_unstable_by(|a, b| b.cmp(a));
+        let most: Vec<String> = of.iter().take(12).map(|(n, page)| format!("{:#x} x{n}", u64::from(*page) * PAGE)).collect();
+        tracing::info!(
+            frames = now - *since,
+            pages = of.len(),
+            times = of.iter().map(|&(n, _)| u64::from(n)).sum::<u64>(),
+            most = %most.join(", "),
+            "title memory by address: pages read as zeros: {outcome}"
+        );
+    }
+    *since = now;
+    pages.clear();
 }
 
 /// Notes copy `c` named in frame `now`.
@@ -700,8 +899,12 @@ pub(crate) fn ready(
     let m = guard.as_mut()?;
     let frame = crate::frame::current();
     m.now = frame;
+    m.trees();
     if m.frame != frame {
         m.frame = frame;
+        if larp_shader::emit::lowered_walks() {
+            crate::trees::line();
+        }
         m.refused.clear();
         m.take_faults();
         if orphans_let_go() {
@@ -812,6 +1015,9 @@ pub(crate) fn ready(
                 // its copy through the directory is not a write of it
                 // (counted).
                 crate::bufobj::directory_declared();
+            } else if larp_shader::emit::lowered_walks() && !c.shadow.owned() {
+                // The title's builder stores by address in structures, which are the card's; any
+                // other memory it writes it is given as a root view, declared there.
             } else {
                 c.shadow.gpu_writes(list, start, len);
             }
@@ -822,6 +1028,22 @@ pub(crate) fn ready(
         list.keep(&m.faults.0);
     }
     Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
+}
+
+/// The directory's entries (copy number, offset) of `n` pages from `start`, brought up to date.
+#[cfg(test)]
+pub(crate) fn pages_for_test(start: u64, n: u64) -> Vec<(u16, u32)> {
+    let mut guard = memory();
+    let m = guard.get_or_insert_with(|| Memory::new().expect("the directory"));
+    m.trees();
+    let first = (start / PAGE) as usize;
+    (first..first + n as usize)
+        .map(|p| {
+            // SAFETY: inside the directory's mapping.
+            let offset = unsafe { m.directory.1.add(p * 2 + 1).read_volatile() };
+            (m.copy_number(p as u64), offset)
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -854,5 +1076,45 @@ mod tests {
         // Named in a frame after the one asked about (another thread moved
         // the frame on): not idle.
         assert!(!orphaned(1, used, used - 1));
+    }
+
+    /// A range that begins and ends inside pages, and goes over a page's end, is reached byte for
+    /// byte through its stand-in, as is what lies just ahead of it; the title's address is told back.
+    #[test]
+    fn a_stand_in_reaches_its_range_byte_for_byte() {
+        let Some(host) = crate::host::host() else {
+            assert!(std::env::var_os("LARP_WARP").is_none(), "LARP_WARP is set, and no software device was made");
+            return;
+        };
+        let base = (0x9_0000_0000usize..0xF_0000_0000)
+            .step_by(1 << 28)
+            .find_map(|at| {
+                use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+                // SAFETY: new memory at an address that is free, or none.
+                let got = unsafe { VirtualAlloc(at as *const _, CELL as usize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+                (!got.is_null()).then_some(got as u64)
+            })
+            .expect("memory below 64 GiB");
+        let list = host.new_list().unwrap();
+        for (at, len) in [(base + 0x2_FF44, 0x300u64), (base + 0x1_0000, 12), (base + 0x5_0104, 0x2_0000)] {
+            let stand = stand_in(&list, at, len).expect("a stand-in");
+            assert_ne!(stand, at);
+            assert_eq!((stand & 0xFF, original(at)), (at & 0xFF, at));
+            let copy = crate::shadow::find(at, len).expect("its copy");
+            let mut guard = memory();
+            let m = guard.as_mut().unwrap();
+            for d in [-128i64, -32, 0, 1, len as i64 / 2, len as i64 - 1] {
+                let (a, s) = (at.wrapping_add_signed(d), stand.wrapping_add_signed(d));
+                assert_eq!(original(s), a, "{d} bytes on");
+                let n = m.copy_number(s / PAGE);
+                assert_ne!(n, 0, "{d} bytes on: a page without a copy");
+                let c = m.copies[usize::from(n) - 1].as_ref().unwrap();
+                // SAFETY: inside the directory's mapping.
+                let offset = unsafe { m.directory.1.add((s / PAGE) as usize * 2 + 1).read_volatile() };
+                assert!(Arc::ptr_eq(&c.shadow, &copy));
+                assert_eq!(c.span().0 + u64::from(offset) + s % PAGE, a, "{d} bytes on");
+            }
+        }
+        assert_eq!(original(base), base);
     }
 }

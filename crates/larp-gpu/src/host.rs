@@ -2867,7 +2867,7 @@ fn create() -> windows::core::Result<Host> {
         larp_shader::emit::set_host_ray_queries(ray_queries);
         // The ray-tracing scene pass's `auto` can be decided from here on (`crate::scenepass`).
         crate::scenepass::host_known();
-        if !larp_shader::emit::host_ray_queries() {
+        if !larp_shader::emit::host_ray_queries() && !larp_shader::emit::lowered_walks() {
             tracing::info!(
                 supported = ray_queries,
                 "host device: the ray-query sites of the title's programs miss, and replacements that trace are not used (no ray tracing tier 1.1 on the host, or LARP_RAY_QUERIES=0): no ray-traced shadows, reflections or lighting"
@@ -5595,6 +5595,10 @@ struct Deferred {
     /// For `crate::copyback`: the copies of readback objects recorded
     /// behind the list's submission, landed once it has run.
     readback_backs: Vec<crate::copyback::readbacks::Back>,
+    /// For `crate::trees`: the structures the list has the title's builder unpack, and the copies of
+    /// their headers recorded behind its submission.
+    trees: Vec<(u64, u64)>,
+    tree_backs: Vec<crate::trees::Back>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -5657,6 +5661,8 @@ impl Deferred {
             texture_backs,
             readbacks,
             readback_backs,
+            trees,
+            tree_backs,
             budget_zeroed,
             indirect_used,
             open_uses,
@@ -5686,6 +5692,8 @@ impl Deferred {
         texture_backs.reuse();
         readbacks.reuse();
         readback_backs.reuse();
+        trees.reuse();
+        tree_backs.reuse();
         *budget_zeroed = false;
         *indirect_used = 0;
         open_uses.reuse();
@@ -8485,6 +8493,10 @@ fn read_backs(list: &HostList) {
     if !readback_backs.is_empty() {
         crate::copyback::readbacks::land(readback_backs);
     }
+    let tree_backs = std::mem::take(&mut list.deferred().tree_backs);
+    if !tree_backs.is_empty() {
+        crate::trees::land(tree_backs);
+    }
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
@@ -9482,7 +9494,7 @@ impl Host {
     /// so far go out first here, which holds those of every copy taken (a
     /// piece takes its chunks before its bytes are queued), and the copy
     /// queue goes behind them ([`Host::copies_behind_tiles`]).
-    fn pieces_send(&self, number: u64) {
+    pub(crate) fn pieces_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("pieces_send");
         let mut copies = crate::pieces::take();
         if copies.is_empty() {
@@ -15103,6 +15115,22 @@ impl HostList {
     /// this submission of the list, landed once it has run (`read_backs`).
     pub(crate) fn defer_readback_backs(&self, backs: Vec<crate::copyback::readbacks::Back>) {
         self.deferred().readback_backs.extend(backs);
+    }
+
+    /// For `crate::trees`: the list has these structures unpacked (start, id).
+    pub(crate) fn note_trees(&self, trees: Vec<(u64, u64)>) {
+        self.deferred().trees.extend(trees);
+    }
+
+    /// For `crate::trees`: those of [`HostList::note_trees`] since the list's reset.
+    pub(crate) fn unpacked_trees(&self) -> Vec<(u64, u64)> {
+        self.deferred().trees.clone()
+    }
+
+    /// For `crate::trees`: header copies recorded behind this submission of the list, landed once
+    /// it has run (`read_backs`).
+    pub(crate) fn defer_tree_backs(&self, backs: Vec<crate::trees::Back>) {
+        self.deferred().tree_backs.extend(backs);
     }
 
     #[cfg(test)]

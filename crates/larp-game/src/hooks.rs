@@ -43,6 +43,8 @@ pub struct RtScene {
     pub paint: RtPaint,
     /// Where the address of the table of bones' matrices stands (48 bytes each; 0x144E333C0 gives it).
     pub bones: usize,
+    /// The record of the title's own cube (0x145C0C2B0 fills it, once, at the start).
+    pub own: usize,
 }
 
 /// What the title's materials are made of (`larp_gpu::swrt`, their colours): offsets in the image, read only.
@@ -2847,6 +2849,7 @@ const HOOKS: &[Hooks] = &[Hooks {
                 clock: 0xAB5_CDC0,
             },
             bones: 0x77A_E218,
+            own: 0x840_DB40,
         },
     }),
     hit_loops: Some(HitLoops {

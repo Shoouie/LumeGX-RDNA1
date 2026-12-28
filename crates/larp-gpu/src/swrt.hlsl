@@ -68,13 +68,14 @@ groupshared uint walk_stack[64 * DEEP];
 // A root view has no end: nothing past the tree is read, whatever a word says.
 uint tree_at(uint word) { return min((word >> 3) << 4, tree_bytes - 256); }
 
-void tree_box(uint child, float3 lo, float3 hi, bool3 back, float3 o, float3 inv, float most, out uint key, out uint found) {
-    float3 a = ((back ? hi : lo) - o) * inv, b = ((back ? lo : hi) - o) * inv;
+void tree_box(uint child, float3 a, float3 b, float most, out uint key, out uint found) {
     float enter = max(max(max(a.x, a.y), a.z), 0), leave = min(min(b.x, b.y), b.z);
     bool met = child != 0 && leave >= enter && enter <= most;
     key = met ? asuint(enter) : ~0u;
     found = met ? child : 0;
 }
+// One over the way: along an axis it does not go at all it goes a hair, so that no sum of the boxes' is without a value.
+float3 tree_inverse(float3 way) { return 1 / (abs(way) < 1e-12 ? 1e-12 : way); }
 void tree_order(inout uint ka, inout uint kb, inout uint fa, inout uint fb) {
     bool s = kb < ka;
     uint k = ka, f = fa;
@@ -83,14 +84,17 @@ void tree_order(inout uint ka, inout uint kb, inout uint fa, inout uint fb) {
 }
 // The children the ray meets, the nearest first (0: none), for a walk for any surface too: it ends sooner.
 uint4 tree_boxes(uint at, float3 o, float3 inv, float most) {
-    uint4 q0 = tree.Load4(at), q1 = tree.Load4(at + 16), q2 = tree.Load4(at + 32), q3 = tree.Load4(at + 48);
-    uint4 q4 = tree.Load4(at + 64), q5 = tree.Load4(at + 80), q6 = tree.Load4(at + 96);
+    // (`tree::node_of`: 64 bytes, the four words, the low corner of all, the steps' exponents, and each box's sides in steps, a byte each.)
+    uint4 child = tree.Load4(at), all = tree.Load4(at + 16), q0 = tree.Load4(at + 32);
+    uint2 q1 = tree.Load2(at + 48);
+    float3 step_of = asfloat((uint3(all.w, all.w >> 8, all.w >> 16) & 255) << 23) * inv, first = (asfloat(all.xyz) - o) * inv;
     bool3 back = inv < 0;
+    uint3 low = q0.xyz, high = uint3(q0.w, q1), near = back ? high : low, last = back ? low : high;
     uint4 k, f;
-    tree_box(q0.x, asfloat(q1.xyz), asfloat(uint3(q1.w, q2.xy)), back, o, inv, most, k.x, f.x);
-    tree_box(q0.y, asfloat(uint3(q2.zw, q3.x)), asfloat(q3.yzw), back, o, inv, most, k.y, f.y);
-    tree_box(q0.z, asfloat(q4.xyz), asfloat(uint3(q4.w, q5.xy)), back, o, inv, most, k.z, f.z);
-    tree_box(q0.w, asfloat(uint3(q5.zw, q6.x)), asfloat(q6.yzw), back, o, inv, most, k.w, f.w);
+    tree_box(child.x, first + float3(near & 255) * step_of, first + float3(last & 255) * step_of, most, k.x, f.x);
+    tree_box(child.y, first + float3(near >> 8 & 255) * step_of, first + float3(last >> 8 & 255) * step_of, most, k.y, f.y);
+    tree_box(child.z, first + float3(near >> 16 & 255) * step_of, first + float3(last >> 16 & 255) * step_of, most, k.z, f.z);
+    tree_box(child.w, first + float3(near >> 24) * step_of, first + float3(last >> 24) * step_of, most, k.w, f.w);
     tree_order(k.x, k.z, f.x, f.z); tree_order(k.y, k.w, f.y, f.w); tree_order(k.x, k.y, f.x, f.y);
     tree_order(k.z, k.w, f.z, f.w); tree_order(k.y, k.z, f.y, f.z);
     return f;
@@ -138,6 +142,10 @@ static bool tree_unknown = false;
 // The walk passes by vehicles and people (`tree::CAR`, `tree::PERSON`), and by their boxes where they are not built: for what is kept by its
 // place, where they would stay in the light long after they are gone. It sees what is behind them.
 static bool tree_still = false;
+// Which instances the walk meets: those whose mask (eight bits of their number, `tree::MASK_AT`) has one of these. The title's screen probes
+// ask with DA, its world probes and the rays of its cache with 58.
+static const uint RAYS_SCREEN = 0xda, RAYS_WORLD = 0x58;
+static uint tree_mask = RAYS_SCREEN;
 // The nearest surface the ray meets within `most` (any one with `any_one`): its distance in `most` and its unit normal
 // towards the ray's start. `on`: whether the lane has a ray. The lanes go on through boxes together until more than a
 // quarter of them wait at something else.
@@ -146,19 +154,20 @@ static bool tree_still = false;
 static const uint MET_NONE = 0, MET_GAP = 2;    // (else an instance's place and one, or 4)
 static const uint LEAF_WITHIN = 1u << 29, LEAF_NODE = LEAF_WITHIN - 1;
 bool tree_walk(uint lane, bool on, uint root, float3 from, float3 way, bool any_one, inout float most, out float3 normal) {
-    float3 o = from, d = way, inv = 1 / way;
+    float3 o = from, d = way, inv = tree_inverse(way);
     uint node = on ? root : NODE_NONE, sp = 0, below = ~0u, own = 4, into = MET_NONE, leaf = 0, rounds = 0;
-#define TREE_POP { if (sp == 0) node = NODE_NONE; else { if (sp == below) { o = from; d = way; inv = 1 / way; below = ~0u; } sp--; node = walk_stack[lane * DEEP + sp]; } }
+#define TREE_POP { if (sp == 0) node = NODE_NONE; else { if (sp == below) { o = from; d = way; inv = tree_inverse(way); below = ~0u; } sp--; node = walk_stack[lane * DEEP + sp]; } }
     [loop] while ((node & 7) != NODE_NONE && rounds < ROUNDS) {
         uint alive = WaveActiveCountBits(true);
         [loop] while ((node & 7) == NODE_BOXES && rounds < ROUNDS) {
             rounds++;
             uint4 f = tree_boxes(tree_at(node), o, inv, most);
-            [branch] if (sp + 3 <= DEEP) {
+            // (As many places as there are others: at the end of the stack two may be enough.)
+            [branch] if (sp + 3 <= DEEP || sp + (f.y != 0 ? 1 : 0) + (f.z != 0 ? 1 : 0) + (f.w != 0 ? 1 : 0) <= DEEP) {
                 if (f.w != 0) { walk_stack[lane * DEEP + sp] = f.w; sp++; }
                 if (f.z != 0) { walk_stack[lane * DEEP + sp] = f.z; sp++; }
                 if (f.y != 0) { walk_stack[lane * DEEP + sp] = f.y; sp++; }
-            } else if ((f.y | f.z | f.w) != 0) rounds = 2 * ROUNDS;
+            } else rounds = 2 * ROUNDS;
             if (f.x != 0) node = f.x; else TREE_POP
             if (WaveActiveCountBits((node & 7) == NODE_BOXES) * 4 < alive * 3) break;
         }
@@ -177,7 +186,7 @@ bool tree_walk(uint lane, bool on, uint root, float3 from, float3 way, bool any_
             own = at + 1;
             below = sp;
             uint2 what = tree.Load2(at + 48);
-            bool passed = tree_still && what.y >> 30 != 0;
+            bool passed = (tree_still && what.y >> 30 != 0) || (what.y >> 22 & tree_mask) == 0;
             node = passed ? 0 : what.x;
             [branch] if (node == 0 && !passed) {
                 float3 a = (m0.xyz - from) * inv, b = (m1.xyz - from) * inv;
@@ -196,7 +205,7 @@ bool tree_walk(uint lane, bool on, uint root, float3 from, float3 way, bool any_
             }
             o = float3(dot(m0, float4(from, 1)), dot(m1, float4(from, 1)), dot(m2, float4(from, 1)));
             d = float3(dot(m0.xyz, way), dot(m1.xyz, way), dot(m2.xyz, way));
-            inv = 1 / d;
+            inv = tree_inverse(d);
             if (node == 0 || (tree_of_person && what.y >> 31 != 0 && dot(o.xy, o.xy) < 0.8 * 0.8 && abs(o.z) < 1.4)) TREE_POP
         } else if (kind != NODE_BOXES) node = NODE_NONE;
     }
@@ -248,7 +257,13 @@ bool tree_beyond(uint lane, bool met, float3 from, float3 way, inout float most,
     uint root = tree.Load(RING_AT);
     float3 o = from + asfloat(tree.Load3(16)) - asfloat(tree.Load3(RING_AT + 16));
     // (From a little before the tree's end: what is coarse may stand nearer than it does.)
-    float start = max(most - 0.5, 0), reach = asfloat(tree.Load(RING_AT + 28));
+    float start = max(most - 0.5, 0), reach = asfloat(tree.Load(RING_AT + 28)), ball = asfloat(tree.Load(RING_AT + 12));
+    // The whole scene's (`swrt/whole.rs`): the title's far array, from where the ray leaves a ball about this frame's camera, as its programs go on.
+    if (ball < reach) {
+        float3 seen = from - tree_shift();
+        float along = dot(seen, way), within = ball * ball - dot(seen, seen);
+        start = within > 0 ? sqrt(along * along + within) - along : 0;
+    }
     o += way * start;
     float b = dot(o, way), inside = reach * reach - dot(o, o), far = inside > 0 ? sqrt(b * b + inside) - b : 0;
     bool goes = tree_left(met, most) && root != 0 && far > 0.5;
@@ -532,7 +547,7 @@ void swrt_view(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 }
 
 // For the tests: `count` rays in `words`, 32 bytes each (start, reach, way, 1: any surface will do, 2: it starts on something that moves, 4: it ends where the
-// tree does, 8: vehicles and people are passed by), answered in place
+// tree does, 8: vehicles and people are passed by, 16: it goes on in what stands farther off; bits 8 to 15: its mask, 0 for the screen's), answered in place
 // with the distance (how far the way is known in the last word; -1: nothing met; -2: not known, `tree_unknown`; -3: it left the tree) and the normal.
 [WaveSize(32)]
 [numthreads(64, 1, 1)]
@@ -550,7 +565,9 @@ void swrt_rays(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
     tree_still = (b.w & 8) != 0;
     if ((b.w & 4) != 0) t = min(t, tree_open(a.xyz, asfloat(b.xyz)));
     float most = t;
+    if ((b.w >> 8 & 255) != 0) tree_mask = b.w >> 8 & 255;
     bool met = tree_walk(gi, on && t > 0, tree.Load(0), a.xyz, asfloat(b.xyz), (b.w & 1) != 0, t, face);
+    if ((b.w & 16) != 0) met = tree_beyond(gi, met, a.xyz, asfloat(b.xyz), most, t, face);
     if (on) words.Store4(id.x * 32, asuint(float4(met ? t : tree_unknown || most <= 0 ? -2 : (b.w & 4) != 0 && tree_left(met, most) ? -3 : -1, face)));
     if (on) words.Store(id.x * 32 + 28, asuint(t));
 }

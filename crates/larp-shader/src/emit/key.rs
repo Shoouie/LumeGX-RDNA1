@@ -61,6 +61,8 @@ pub const REVISIONS: &[(&str, u32)] = &[
     // Walks of title memory as walks of an empty structure (`lower::empty_walks`, hosts without
     // ray queries by default).
     ("empty_walks", 1),
+    // The console's structure walks kept (`lower::lowered_walks`, `LARP_RT_LOWERED=1`).
+    ("lowered_walks", 2),
     // Guarded VGPR writes without the old-value pick no lane reads (on unless `LARP_TRIM_GUARDS=0`).
     ("trim_guards", 1),
     // Descriptors joined from loads at one fixed address alike in every lane (on unless `LARP_SAME_LOADS=0`).
@@ -93,6 +95,7 @@ fn takes(name: &str) -> bool {
         "mesh_index_list" => lower::mesh_index_list(),
         "nonuniform_first_lane" => super::shader::ps_nonuniform_first_lane(),
         "empty_walks" => lower::empty_walks(),
+        "lowered_walks" => lower::lowered_walks(),
         "trim_guards" => super::unseen_old::trim_guards(),
         "same_loads" => super::unseen_old::same_loads(),
         "structured_exits" => super::structured_exits(),

@@ -112,6 +112,7 @@ mod asbuffer;
 #[cfg(feature = "diagnostics")]
 pub mod tableslots;
 pub mod bvh;
+mod trees;
 pub mod hitloops;
 pub mod scenepass;
 pub mod swrt;

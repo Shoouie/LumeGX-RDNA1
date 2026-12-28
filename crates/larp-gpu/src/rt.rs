@@ -1547,6 +1547,7 @@ fn ended(at: u64, gone: Option<Structure>) {
 /// [`SLABS`] and the positions' pool as the structures drop), and no lock of this module is held
 /// where the pager's are taken.
 pub(crate) fn released(at: usize, len: usize) {
+    crate::trees::released(at, len);
     crate::swrt::gone(at as u64, len as u64);
     if made().is_none() || len == 0 {
         return;
@@ -2731,7 +2732,7 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
 /// descriptions (count at +0x30, pointer at +0x38; each D3D12's 16 bytes, the destination
 /// then the info type). Asks of another type are counted and not answered (the first of each
 /// type said once).
-fn post_asks(d: u64) -> Vec<u64> {
+pub(crate) fn post_asks(d: u64) -> Vec<u64> {
     let (Some(n), Some(at)) = (read::<u32>(d + 0x30), read::<u64>(d + 0x38)) else { return Vec::new() };
     let mut asks = Vec::new();
     for p in 0..u64::from(n.min(16)) {
@@ -3099,7 +3100,7 @@ fn component(format: u32) -> Option<u64> {
 }
 
 /// The bytes of one vertex of a format [`component`] takes.
-fn vertex_bytes(format: u32) -> u64 {
+pub(crate) fn vertex_bytes(format: u32) -> u64 {
     match format {
         6 => 12,
         16 | 10 | 13 | 11 => 8,
@@ -4593,7 +4594,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 ";
 
 /// Bytes of vertex format 16's header before the vertex buffer ([`POSITIONS`]).
-const HEADER: u64 = 32;
+pub(crate) const HEADER: u64 = 32;
 
 /// [`POSITIONS`] on the CPU, for the report: one vertex (dwords `d0`, `d1`) with its geometry's
 /// header (8 dwords).

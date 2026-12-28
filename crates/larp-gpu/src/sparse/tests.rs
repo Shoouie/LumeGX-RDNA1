@@ -161,7 +161,7 @@ impl Bench {
             let mut made: Option<ID3D12Resource> = None;
             device.CreateReservedResource(&desc(WIDTH, uav), D3D12_RESOURCE_STATE_COMMON, None, &mut made).unwrap();
             let buffer = made.unwrap();
-            let heap = make_zero_heap(&device).unwrap();
+            let heap = make_zero_heap(&device, ZERO_TILES * TILE).unwrap();
             let mut made: Option<ID3D12Resource> = None;
             device.CreatePlacedResource(&heap, 0, &desc(ZERO_TILES * TILE, uav), D3D12_RESOURCE_STATE_COMMON, None, &mut made).unwrap();
             let marks = Arc::new(Marks::new(WIDTH / chunk));
@@ -175,6 +175,7 @@ impl Bench {
                 gpu: buffer.GetGPUVirtualAddress(),
                 marks: marks.clone(),
                 zeros: zeros.then_some(heap),
+                run: None,
             };
             let r = Registry {
                 buffers: BTreeMap::from([(0, entry)]),
@@ -617,4 +618,21 @@ fn one_address_for_all_lanes_reads_zeros_on_the_card() {
     look(&mut b, "ONE ADDRESS FOR ALL, never with memory", SCALAR, 8 * CHUNK, 0);
     look(&mut b, "ONE ADDRESS FOR ALL, its memory taken away", SCALAR, 12 * CHUNK, 0);
     println!("the card stayed");
+}
+
+/// A wide buffer is made to show zeros by runs of the wide heap from its first tile on, each tile once, the last
+/// run cut at the buffer's end; without that heap by the one tile, in one range.
+#[test]
+fn a_wide_buffer_shows_zeros_by_runs() {
+    let Some(host) = crate::host::host() else { return };
+    let mut b = Bench::new(host.device.clone(), true);
+    let e = b.r.buffers.get_mut(&0).unwrap();
+    assert!(matches!(e.without_all()[..], [Op { tile: 0, to: To::Zeros(..), .. }]));
+    let each = (ZERO_RUN / TILE) as u32;
+    e.width = 5 * ZERO_RUN / 2;
+    e.run = Some(make_zero_heap(&host.device, ZERO_RUN).unwrap());
+    let ops = e.without_all();
+    let ranges: Vec<(u32, u32)> = ops.iter().map(|o| (o.tile, o.tiles)).collect();
+    assert_eq!(ranges, [(0, each), (each, each), (2 * each, each / 2)]);
+    assert!(ops.iter().all(|o| matches!(o.to, To::Memory(_, 0))));
 }

@@ -678,7 +678,7 @@ pub(super) fn readback(device: &ID3D12Device, bytes: u64) -> Option<ID3D12Resour
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::swrt::tree::{self, tests as trees};
     use windows::core::s;
@@ -777,6 +777,29 @@ mod tests {
         }
     }
 
+    /// What the card's walk says of rays over a tree's bytes: start, reach, way and how (`swrt_rays` in `swrt.hlsl`); its eight words of each.
+    pub(crate) fn walked_by_the_card(tree_bytes: &[u8], rays: &[([f32; 3], f32, [f32; 3], u32)]) -> Vec<[f32; 8]> {
+        let card = super::super::worldcache::tests::Card::new();
+        let mut asked: Vec<u8> = rays.iter().flat_map(|(o, t, d, how)| [o[0], o[1], o[2], *t, d[0], d[1], d[2]].map(f32::to_bits).into_iter().chain([*how])).flat_map(u32::to_le_bytes).collect();
+        asked.resize(asked.len().next_multiple_of(64 * 32), 0);
+        let (tree_at, words) = (card.buffer(tree_bytes), card.buffer(&asked));
+        let pso = crate::pipeline::ours_compute(&card.device, &card.pass.root, &card.pass.root_bytes, ASKED).expect("the program");
+        let (cpu, table) = card.pass.table(&card.device);
+        let _ = cpu;
+        // SAFETY: an open list; live buffers.
+        unsafe {
+            bind(&card.list, &card.pass, table, &[(P_WORDS, words.GetGPUVirtualAddress()), (worldcache::P_TARGET, tree_at.GetGPUVirtualAddress())]);
+            card.list.SetComputeRoot32BitConstants(P_CONSTANTS, CONSTANTS, [0u32; CONSTANTS as usize].as_ptr().cast(), 0);
+            card.list.SetComputeRoot32BitConstant(P_CONSTANTS, rays.len() as u32, 1);
+            card.list.SetComputeRoot32BitConstant(P_CONSTANTS, tree_bytes.len() as u32, C_BYTES);
+            card.list.SetPipelineState(&pso);
+            card.list.Dispatch(rays.len().div_ceil(64) as u32, 1, 1);
+        }
+        card.run();
+        let got = card.read(&words, 0, rays.len() as u64 * 32);
+        got.chunks_exact(32).map(|r| std::array::from_fn(|k| f32::from_le_bytes([r[4 * k], r[4 * k + 1], r[4 * k + 2], r[4 * k + 3]]))).collect()
+    }
+
     /// The card's walk against the processor's over the same bytes, nearest and any hit.
     #[test]
     #[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored the_card_walks"]
@@ -871,12 +894,10 @@ mod tests {
         while let Some((w, bounds)) = left.pop() {
             let at = (w >> 3) as usize * 4;
             if w & 7 == 5 {
-                left.extend((0..4).filter(|k| words[at + k] != 0).map(|k| {
-                    let v = |i: usize| f(words[at + 4 + 6 * k + i]);
-                    (words[at + k], Some(tree::Box3 { lo: [v(0), v(1), v(2)], hi: [v(3), v(4), v(5)] }))
-                }));
+                let boxes = trees::boxes_of(&words[at..]);
+                left.extend((0..4).filter(|k| words[at + k] != 0).map(|k| (words[at + k], Some(boxes[k]))));
             } else if let (6, Some(bounds)) = (w & 7, bounds) {
-                instances.push(tree::Instance { bounds, into: std::array::from_fn(|k| f(words[at + k])), root: words[at + 12], room: 0, run: 0, person: false, car: false });
+                instances.push(tree::Instance { bounds, into: std::array::from_fn(|k| f(words[at + k])), root: words[at + 12], room: 0, run: 0, mask: tree::EVERY, person: false, car: false });
             }
         }
         let still = instances.len();
@@ -896,7 +917,7 @@ mod tests {
             let (a, r) = (i as f32 * 0.7, 4.0 + 0.3 * i as f32);
             let (c, z) = (a.cos(), a.sin());
             let way = [-z, -c, 0.0, r * c, c, -z, 0.0, r * z, 0.0, 0.0, 1.0, if car { -0.9 } else { -0.8 }];
-            instances.push(tree::Instance { bounds: s.bounds.carried(&way), into: tree::inverse(&way).expect("a way back"), root, room: 0, run: 0, person: !car, car });
+            instances.push(tree::Instance { bounds: s.bounds.carried(&way), into: tree::inverse(&way).expect("a way back"), root, room: 0, run: 0, mask: tree::EVERY, person: !car, car });
             place(s.words, &mut words);
         }
         let mut top = tree::top(&instances).expect("a top");
@@ -918,7 +939,7 @@ mod tests {
     fn every_probes_rays_have_their_price() {
         const TIMES: u32 = 24;
         type Asked = ([f32; 3], f32, [f32; 3]);
-        let bytes = std::fs::read(std::env::var("LARP_BENCH_TREE").expect("LARP_BENCH_TREE")).expect("the tree");
+        let bytes = trees::renewed(&std::fs::read(std::env::var("LARP_BENCH_TREE").expect("LARP_BENCH_TREE")).expect("the tree"));
         let card = super::super::worldcache::tests::Card::new();
         let full_of_life = with_bodies(&bytes);
         let trees_at = [card.buffer(&bytes), card.buffer(&full_of_life)];
@@ -1117,9 +1138,9 @@ mod tests {
         let at = 4096u64;
         let root = built.placed(at);
         let way = [1.0, 0.0, 0.0, 5.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0f32];
-        let stands = tree::Instance { bounds: built.bounds.carried(&way), into: tree::inverse(&way).expect("a way back"), root, room: 0, run: 0, person: false, car: false };
+        let stands = tree::Instance { bounds: built.bounds.carried(&way), into: tree::inverse(&way).expect("a way back"), root, room: 0, run: 0, mask: tree::EVERY, person: false, car: false };
         let boxes = [([2.0f32, -1.0, -1.0], [3.0f32, 1.0, 1.0]), ([7.0, -4.0, -4.0], [8.0, 4.0, 4.0]), ([-9.0, -9.0, -1.0], [-7.0, -7.0, 1.0])];
-        let gap = |(lo, hi): ([f32; 3], [f32; 3])| tree::Instance { bounds: tree::Box3 { lo, hi }, into: [0.0; 12], root: 0, room: 0, run: 0, person: false, car: false };
+        let gap = |(lo, hi): ([f32; 3], [f32; 3])| tree::Instance { bounds: tree::Box3 { lo, hi }, into: [0.0; 12], root: 0, room: 0, run: 0, mask: tree::EVERY, person: false, car: false };
         let mut top = tree::top(&std::iter::once(stands).chain(boxes.map(gap)).collect::<Vec<_>>()).expect("a top");
         let first = top.placed(64);
         let mut all = vec![0u32; at as usize / 4];
@@ -1180,7 +1201,7 @@ mod tests {
         let card = super::super::worldcache::tests::Card::new();
         let pso = crate::pipeline::ours_compute(&card.device, &card.pass.root, &card.pass.root_bytes, ASKED).expect("the program");
         let wall = [[[0.0f32, -4.0, -4.0], [0.0, 4.0, -4.0], [0.0, 4.0, 4.0]], [[0.0, -4.0, -4.0], [0.0, 4.0, 4.0], [0.0, -4.0, 4.0]]];
-        let gap = |x: [f32; 2]| tree::Instance { bounds: tree::Box3 { lo: [x[0], -1.0, -1.0], hi: [x[1], 1.0, 1.0] }, into: [0.0; 12], root: 0, room: 0, run: 0, person: false, car: false };
+        let gap = |x: [f32; 2]| tree::Instance { bounds: tree::Box3 { lo: [x[0], -1.0, -1.0], hi: [x[1], 1.0, 1.0] }, into: [0.0; 12], root: 0, room: 0, run: 0, mask: tree::EVERY, person: false, car: false };
         // What stands on the way along x (`within`: the start in a gap; a wall; a gap from there on), and what is said: the distance or word, the reach.
         for (within, stands, other, want) in [(true, 4.0f32, 2.0f32, (-2.0f32, 0.0f32)), (false, 4.0, 2.0, (-2.0, 2.0)), (false, 2.0, 2.0, (2.0, 2.0)), (false, 2.0, 4.0, (2.0, 2.0)), (true, 2.0, 4.0, (2.0, 2.0)), (false, 22.0, 20.0, (-2.0, 20.0)), (false, 30.0, 23.9999, (-2.0, 24.0))] {
             // (A box a tenth of a millimetre thick, and one that begins just short of the ray's end.)
@@ -1190,7 +1211,7 @@ mod tests {
                 let root = built.placed(4096);
                 let way = [1.0, 0.0, 0.0, stands, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0f32];
                 let first = if within { gap([-1.0, 1.0]) } else { gap([-9.0, -8.0]) };
-                let mut top = tree::top(&[first, tree::Instance { bounds: built.bounds.carried(&way), into: tree::inverse(&way).expect("a way back"), root, room: 0, run: 0, person: false, car: false }, gap([other, other + thick])]).expect("a top");
+                let mut top = tree::top(&[first, tree::Instance { bounds: built.bounds.carried(&way), into: tree::inverse(&way).expect("a way back"), root, room: 0, run: 0, mask: tree::EVERY, person: false, car: false }, gap([other, other + thick])]).expect("a top");
                 let at = top.placed(64);
                 let mut all = vec![0u32; 1024];
                 all[..8].copy_from_slice(&tree::header(at, 2, 3, [0.0; 3], 24.0));
@@ -1207,7 +1228,7 @@ mod tests {
                     let c = (child >> 3) as usize * 4;
                     let which = if all[c + 12] != 0 { 1 } else if f32::from_bits(all[c]) == other { 2 } else { 0 };
                     let rank = order.iter().position(|&o| o == which).expect("one of three") as f32;
-                    all[node + 4 + 6 * k..][..6].copy_from_slice(&[0.1 + 0.1 * rank, -9.0, -9.0, 20.0, 9.0, 9.0].map(f32::to_bits));
+                    trees::rebox(&mut all, node, k, tree::Box3 { lo: [0.1 + 0.1 * rank, -9.0, -9.0], hi: [20.0, 9.0, 9.0] });
                     found += 1;
                 }
                 assert_eq!(found, 3);
@@ -1246,10 +1267,10 @@ mod tests {
         let root = built.placed(at);
         let stands = |x: f32, y: f32, car: bool| {
             let way = [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, y, 0.0, 0.0, 1.0, 0.0f32];
-            tree::Instance { bounds: built.bounds.carried(&way), into: tree::inverse(&way).expect("a way back"), root, room: 0, run: 0, person: false, car }
+            tree::Instance { bounds: built.bounds.carried(&way), into: tree::inverse(&way).expect("a way back"), root, room: 0, run: 0, mask: tree::EVERY, person: false, car }
         };
         // Walls at 5 and 26 m; to the side a vehicle at 5 m before a wall at 10; on the other the box of one that is not built, and a wall.
-        let gap = tree::Instance { bounds: tree::Box3 { lo: [4.0, -21.0, -4.0], hi: [6.0, -11.0, 4.0] }, into: [0.0; 12], root: 0, room: 0, run: 0, person: false, car: true };
+        let gap = tree::Instance { bounds: tree::Box3 { lo: [4.0, -21.0, -4.0], hi: [6.0, -11.0, 4.0] }, into: [0.0; 12], root: 0, room: 0, run: 0, mask: tree::EVERY, person: false, car: true };
         let mut top = tree::top(&[stands(5.0, 0.0, false), stands(26.0, 0.0, false), stands(5.0, 15.0, true), stands(10.0, 15.0, false), gap, stands(10.0, -15.0, false)]).expect("a top");
         let first = top.placed(64);
         let run = |whole: f32, rays: &[([f32; 3], [f32; 3], u32)]| -> Vec<f32> {
@@ -1312,7 +1333,7 @@ mod tests {
         let at = 4096u64;
         let root = built.placed(at);
         let into = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0f32];
-        let mut top = tree::top(&[tree::Instance { bounds: built.bounds, into, root, room: 0, run: 0, person: false, car: true }]).expect("a top");
+        let mut top = tree::top(&[tree::Instance { bounds: built.bounds, into, root, room: 0, run: 0, mask: tree::EVERY, person: false, car: true }]).expect("a top");
         let first = top.placed(64);
         let mut all = vec![0u32; at as usize / 4];
         all[..8].copy_from_slice(&tree::header(first, 12, 1, [0.0; 3], 24.0));
@@ -1795,7 +1816,7 @@ mod tests {
             let at = (n >> 3) as usize * 4;
             match n & 7 {
                 5 => nodes.extend(all[at..at + 4].iter().filter(|&&c| c != 0)),
-                6 => ways[(all[at + 13] & !(tree::PERSON | tree::CAR)) as usize] = Some((std::array::from_fn::<f32, 12, _>(|k| f32::from_bits(all[at + k])), all[at + 13] & tree::PERSON != 0)),
+                6 => ways[(all[at + 13] & ((1 << tree::MASK_AT) - 1)) as usize] = Some((std::array::from_fn::<f32, 12, _>(|k| f32::from_bits(all[at + k])), all[at + 13] & tree::PERSON != 0)),
                 _ => {}
             }
         }
@@ -3233,7 +3254,7 @@ mod tests {
             all.resize(all.len().next_multiple_of(64), 0);
             let root = w.placed(all.len() as u64 * 4);
             let one = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
-            let mut t = tree::top(&[tree::Instance { bounds: w.bounds, into: one, root, room: 0, run: 0, person: false, car: false }]).expect("a top level");
+            let mut t = tree::top(&[tree::Instance { bounds: w.bounds, into: one, root, room: 0, run: 0, mask: tree::EVERY, person: false, car: false }]).expect("a top level");
             let mut head = tree::header(t.placed(crate::swrt::TOP_AT), walls.len() as u32, 1, [99.85, 50.1, 3.1], 24.0);
             head[tree::WHOLE] = whole.to_bits();
             all[..head.len()].copy_from_slice(&head);

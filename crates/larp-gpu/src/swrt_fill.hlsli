@@ -166,6 +166,7 @@ void fill_walk(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     float3 from = at + asfloat(fill_grid.Load3(944)) - asfloat(tree.Load3(16));
     float most = on && root != 0 ? tree_open(from, way) : 0, t = most;
     tree_still = true;
+    tree_mask = RAYS_WORLD;
     bool met = tree_walk(gi, most > 0, root, from, way, false, t, face);
     if (tree_unknown) most = t;
     met = tree_beyond(gi, met, from, way, most, t, face);

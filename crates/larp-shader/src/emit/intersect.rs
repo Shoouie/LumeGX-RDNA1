@@ -8,7 +8,8 @@
 //!
 //! The title's nodes are in title memory, named by address: they are read
 //! through the host's copies of title memory ([`Lower::memory`]), one look
-//! in its directory per node (two for a 128-byte box node).
+//! in its directory per node (two for a 128-byte box node; with
+//! [`super::lowered_walks`] only for one that ends a page).
 //!
 //! Shape of the code, under the instruction's lane guard:
 //!
@@ -17,7 +18,7 @@
 //! box (4, 5):  4 child pointers; 24 box floats (kind 5) or 24 halves widened (kind 4);
 //!              four slab tests; the sorting network
 //! triangle (0-3): the id dword, three vertices at the bytes it names; the watertight test
-//! other (6, 7): a triangle miss
+//! other (6, 7): a triangle miss; with [`super::lowered_walks`] all ones
 //! ```
 //!
 //! Each lane reads only the dwords its node's kind needs: 28 for a 32-bit
@@ -208,9 +209,10 @@ impl<'a> Lower<'a> {
         let triangle_end = self.cur;
         self.s.m.terminate(triangle_end, Term::Br(join));
         self.cur = join;
-        // Kinds 6 and 7 (an instance, a procedural primitive): not known
-        // what the console returns; the title's programs do not read it.
-        let other = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
+        // Kinds 6 and 7 (an instance, a procedural primitive): the title's programs do not
+        // read it. The hardware returns all ones (AMD GPURT IntersectCommon.hlsl, "User defined
+        // node. HW returns -1", as fatality and PengVin have it).
+        let other = bvh::MISS.map(|f| self.s.m.i32(if super::lowered_walks() { bvh::NONE } else { f.to_bits() }));
         let i32t = self.s.t.i32;
         let mut results = Vec::with_capacity(4);
         for k in 0..4 {
@@ -279,6 +281,43 @@ impl<'a> Lower<'a> {
         out
     }
 
+    /// The 12 box dwords in the second 64 bytes of a 128-byte node (its bytes 64 to 111).
+    /// In title memory they lie in the first half's 64 KiB page, so in its copy, unless the
+    /// node begins in the page's last 64 bytes: only then a second look, in a branch of its
+    /// own. (The idea is fatality's `bvh_second_words`.)
+    fn bvh_second_words(&mut self, at: NodeAt) -> Vec<V> {
+        let NodeAt::Memory { handle, byte, low, high } = at else {
+            return self.bvh_node_words(at, None, 64, 12);
+        };
+        let head = self.cur;
+        let last = self.s.m.i32(0xFFC0);
+        let within = self.s.m.bin(head, Bin::And, low, last);
+        let leaves = self.s.m.cmp(head, pred::EQ, within, last);
+        let (far_block, near_block, join) = (self.s.m.new_block(), self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(head, Term::CondBr(leaves, far_block, near_block));
+        self.cur = far_block;
+        let (far_low, far_high) = self.address_plus(low, high, 64);
+        // Every lane in this block runs the instruction.
+        let (far_handle, far_byte) = self.memory(far_low, far_high, None);
+        let far = self.bvh_node_words(NodeAt::Buffer { handle: far_handle, byte: far_byte }, None, 0, 12);
+        let far_end = self.cur;
+        self.s.m.terminate(far_end, Term::Br(join));
+        self.cur = near_block;
+        let near = self.bvh_node_words(NodeAt::Buffer { handle, byte }, None, 64, 12);
+        let near_end = self.cur;
+        self.s.m.terminate(near_end, Term::Br(join));
+        self.cur = join;
+        let i32t = self.s.t.i32;
+        far.into_iter()
+            .zip(near)
+            .map(|(f, n)| {
+                let phi = self.s.m.phi(join, i32t);
+                self.s.m.set_phi(phi, vec![(f, far_end), (n, near_end)]);
+                phi
+            })
+            .collect()
+    }
+
     /// The node's title address: the descriptor's
     /// base (dword 0 and the low byte of dword 1, in 256-byte units) plus
     /// `(pointer >> 3) << 6`.
@@ -317,7 +356,13 @@ impl<'a> Lower<'a> {
         // 32-bit floats: 24 dwords from byte 16.
         self.cur = wide_block;
         let k16 = self.s.m.i32(16);
-        let words = self.bvh_node_words(at, None, 16, 24);
+        let words = if super::lowered_walks() {
+            let mut words = self.bvh_node_words(at, None, 16, 12);
+            words.extend(self.bvh_second_words(at));
+            words
+        } else {
+            self.bvh_node_words(at, None, 16, 24)
+        };
         let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
         // The second half's look ends in a block of its own.
         let wide_end = self.cur;
@@ -397,7 +442,15 @@ impl<'a> Lower<'a> {
             let on = self.s.m.bool(true);
             let on = self.s.m.bin(c, Bin::Xor, off, on);
             let hit = self.s.m.bin(c, Bin::And, through, before);
-            let hit = self.s.m.bin(c, Bin::And, hit, on);
+            let mut hit = self.s.m.bin(c, Bin::And, hit, on);
+            // A child that is not there has inverted infinite bounds (the title's
+            // Box32Rehydration writes them), which every ray enters at minus infinity: it would
+            // sort before the children there are and end the walk (fatality, after
+            // DexNom/VIctory bc3cd4b0).
+            if super::lowered_walks() {
+                let there = self.s.m.cmp(c, pred::NE, children[n], none);
+                hit = self.s.m.bin(c, Bin::And, hit, there);
+            }
             ids[n] = self.s.m.select(c, hit, children[n], none);
             distances[n] = self.s.m.select(c, hit, enter, infinity);
         }

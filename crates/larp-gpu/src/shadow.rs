@@ -4507,6 +4507,10 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     if crate::pieces::holds(address, len) {
         return crate::pieces::answer(address).map(Found::Shared);
     }
+    // The title's own ray-tracing structures (`crate::trees`): the card's.
+    if let Some(copy) = crate::trees::copy_at(address) {
+        return Some(Found::Shared(copy));
+    }
     // An address of the streaming allocator's arena reaching the card with
     // no piece: answered as any title memory, and counted with its asker.
     #[cfg(feature = "diagnostics")]

@@ -96,10 +96,10 @@ fn packed_len(d0: u32, d1: u32, records: Option<&[u8]>) -> u64 {
 /// numbers (`draw.rs` `host_word`) or for the host structure mapped there (`crate::rt`): a
 /// shader resource view of dimension
 /// `D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE` (11), no resource, its `Location`
-/// in the description's dwords 4 and 5. Only with the builder's calls hooked: without them no
-/// structure is built, and a program is given 0.
+/// in the description's dwords 4 and 5. The title builds its own structures when
+/// the translator implements the node tests, so that path needs no builder hook.
 pub(crate) fn structure_view(view: &crate::descriptor::View) -> Option<u64> {
-    if !hooked() {
+    if !hooked() && !larp_shader::emit::lowered_walks() {
         return None;
     }
     let crate::descriptor::View::Shader(_, Some(d)) = view else {
@@ -162,7 +162,15 @@ pub extern "system" fn copy(_this: usize, list: usize, dest: u64, source: u64, m
 /// In place of `xmem_alloc_wc_256_or_break(size)`: a block of structure memory of `size`
 /// bytes, a host buffer's card address (`crate::rt::block`); the title's own function (`title`)
 /// makes it without host ray tracing, or where no buffer could be made.
+///
+/// Where the title's own builder runs, the title's block, and the memory behind it the card's
+/// (`crate::trees`).
 pub fn structure_block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
+    if larp_shader::emit::lowered_walks() {
+        let at = title(size);
+        crate::trees::block(at, size);
+        return at;
+    }
     crate::rt::block(size, title)
 }
 
@@ -171,6 +179,10 @@ pub fn structure_block(size: u64, title: impl FnOnce(u64) -> u64) -> u64 {
 /// handed out goes back to the arena; memory the layer did not make goes where the title sends
 /// it).
 pub fn structure_freed(at: u64) -> bool {
+    if larp_shader::emit::lowered_walks() {
+        crate::trees::freed(at);
+        return true;
+    }
     crate::rt::freed(at)
 }
 
@@ -184,6 +196,158 @@ pub fn now_hooked(console_prebuild: usize) {
         "ray-tracing structure builder: the title's calls into it are hooked (prebuild, build, rehydrate, copy), \
          and its structure memory's two functions (a block, a free); the host answers them while it has ray tracing"
     );
+}
+
+/// The builder's own build, rehydrate and copy, as the title's imports were bound ([`own_build`],
+/// [`own_rehydrate`], [`own_copy`]).
+static OWN: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+/// The three imports go through the functions below, which call these: set before the title runs.
+pub fn own_builder(prebuild: usize, build: usize, rehydrate: usize, copy: usize) {
+    CONSOLE_PREBUILD.store(prebuild, Ordering::Release);
+    for (slot, at) in OWN.iter().zip([build, rehydrate, copy]) {
+        slot.store(at, Ordering::Release);
+    }
+}
+
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE`.
+const UPDATE: u32 = 0x20;
+
+/// The descriptions of a call as the builder is given them, `W` eight-byte words each: the title's,
+/// with the addresses of the triangles its programs read by address stood in for
+/// (`crate::memory::stand_in`). Those are the programs of an update and of an unpacking; a new
+/// structure's get their buffers as root views. The builder copies the descriptions within the call.
+struct Given<const W: usize> {
+    descs: Vec<[u64; W]>,
+    /// What `descs` point to.
+    _geometries: Vec<Vec<[u64; 7]>>,
+}
+
+impl<const W: usize> Given<W> {
+    /// `None`: nothing to stand in for, the title's own are passed on. `takes`: by a build's flags.
+    fn new(list: usize, count: u32, descs: *const u8, takes: impl Fn(u32) -> bool) -> Option<Given<W>> {
+        let mut out: Vec<[u64; W]> = Vec::with_capacity(count.min(4096) as usize);
+        for i in 0..u64::from(count) {
+            let mut d = [0u64; W];
+            for (k, word) in d.iter_mut().enumerate() {
+                *word = read::<u64>(descs as u64 + (i * W as u64 + k as u64) * 8)?;
+            }
+            out.push(d);
+        }
+        let mut geometries = Vec::new();
+        for d in &mut out {
+            // Destination; type and flags; count and layout; the geometries.
+            let (bottom, flags, n, plain) = (d[1] as u32 == 1, (d[1] >> 32) as u32, d[2] as u32, d[2] >> 32 == 0);
+            if !bottom || !plain || !takes(flags) || n == 0 || n > 1 << 16 {
+                continue;
+            }
+            let read_one = |g: u64| -> Option<[u64; 7]> {
+                let mut w = [0u64; 7];
+                for (k, word) in w.iter_mut().enumerate() {
+                    *word = read::<u64>(d[3] + (g * 7 + k as u64) * 8)?;
+                }
+                Some(w)
+            };
+            let Some(mut all) = (0..u64::from(n)).map(read_one).collect::<Option<Vec<_>>>() else { continue };
+            let stood = crate::list::with_recording(list as crate::object::This, |l, _| all.iter_mut().for_each(|g| stand_in(l, g)));
+            if stood.is_some() {
+                d[3] = all.as_ptr() as u64;
+                geometries.push(all);
+            }
+        }
+        (!geometries.is_empty()).then_some(Given { descs: out, _geometries: geometries })
+    }
+}
+
+/// The ranges of title memory a geometry description's triangles are read from: which of its words
+/// has the address, how far before that the range begins, and its bytes.
+fn ranges(g: &[u64; 7]) -> [Option<(usize, u64, u64)>; 3] {
+    if g[0] as u32 != 0 {
+        return [None; 3];
+    }
+    let (index_format, vertex_format) = (g[2] as u32, (g[2] >> 32) as u32);
+    let (indices, vertices) = (g[3] & 0xFFFF_FFFF, g[3] >> 32);
+    let index = match index_format {
+        57 => indices * 2,
+        42 => indices * 4,
+        53 => packed_indices(g[4]),
+        _ => 0,
+    };
+    let before = if vertex_format == 16 { crate::rt::HEADER } else { 0 };
+    let vertex = if vertices == 0 { 0 } else { before + (vertices - 1) * (g[6] & 0x7FFF) + crate::rt::vertex_bytes(vertex_format) };
+    let of = |word: usize, before: u64, len: u64| (g[word] > before && len != 0).then_some((word, before, len));
+    [of(1, 0, 48), of(4, 0, index), of(5, before, vertex)]
+}
+
+fn stand_in(list: &crate::host::HostList, g: &mut [u64; 7]) {
+    for (word, before, len) in ranges(g).into_iter().flatten() {
+        let at = g[word] - before;
+        let got = crate::memory::stand_in(list, at, len);
+        crate::trees::stood(got.is_ok());
+        match got {
+            Ok(stand) => g[word] = stand + before,
+            Err(why) => {
+                static SAID: AtomicUsize = AtomicUsize::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 40 {
+                    let what = ["", "transform", "", "", "indices", "vertices", ""][word];
+                    tracing::warn!(
+                        what, why, len,
+                        at = format_args!("{at:#x}"),
+                        formats = format_args!("{}/{}", g[2] as u32, g[2] >> 32),
+                        "the title's ray structures: the builder reads this by page"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The title has its own builder build structures: counted, as the title asked. Where it asks for
+/// a new one's size, what the builder says is the most such a one takes is noted
+/// (`crate::trees::size_asked`).
+pub extern "system" fn own_build(this: usize, list: usize, count: u32, descs: *const u8) {
+    /// Bytes of one entry of the call's array.
+    const ENTRY: u64 = 80;
+    crate::trees::builds(count);
+    for entry in (0..u64::from(count.min(4096))).map(|i| descs as u64 + i * ENTRY) {
+        let slots = crate::rt::post_asks(entry);
+        if slots.is_empty() {
+            continue;
+        }
+        let mut info = [0u64; 3];
+        // SAFETY: the DLL's function as the title's import was bound, with the inputs the title
+        // passes to the build and no stream description, as the title asks it.
+        unsafe {
+            let sizes: extern "system" fn(usize, *const u8, *const u8, *mut u8) =
+                std::mem::transmute(CONSOLE_PREBUILD.load(Ordering::Acquire));
+            sizes(this, (entry + 8) as *const u8, std::ptr::null(), info.as_mut_ptr().cast());
+        }
+        slots.into_iter().for_each(|slot| crate::trees::size_asked(list, slot, info[0]));
+    }
+    // SAFETY: the DLL's function as the title's import was bound, called as the title calls it.
+    let own: extern "system" fn(usize, usize, u32, *const u8) = unsafe { std::mem::transmute(OWN[0].load(Ordering::Acquire)) };
+    let given = Given::<10>::new(list, count, descs, |flags| flags & UPDATE != 0);
+    own(this, list, count, given.as_ref().map_or(descs, |g| g.descs.as_ptr().cast()));
+}
+
+/// The title has its own builder unpack structures it ships: their bytes go up first, and one
+/// already on its way is left out (`crate::trees`).
+pub extern "system" fn own_rehydrate(this: usize, list: usize, count: u32, descs: *const u8, cpu: *const u64) -> i32 {
+    crate::trees::unpack(list, count, descs, cpu, |count, descs, cpu| {
+        // SAFETY: as in `own_build`; the arrays hold `count` of what the title gave.
+        let own: extern "system" fn(usize, usize, u32, *const u8, *const u64) -> i32 =
+            unsafe { std::mem::transmute(OWN[1].load(Ordering::Acquire)) };
+        let given = Given::<6>::new(list, count, descs, |_| true);
+        own(this, list, count, given.as_ref().map_or(descs, |g| g.descs.as_ptr().cast()), cpu)
+    })
+}
+
+/// The title has its own builder copy a structure: counted, as the title asked.
+pub extern "system" fn own_copy(this: usize, list: usize, dest: u64, source: u64, mode: u32) {
+    crate::trees::copied();
+    // SAFETY: as in `own_build`.
+    let own: extern "system" fn(usize, usize, u64, u64, u32) = unsafe { std::mem::transmute(OWN[2].load(Ordering::Acquire)) };
+    own(this, list, dest, source, mode);
 }
 
 /// The title's global that holds its ray-tracing structure arena (`g_mem_bvh_arena_q`, an
@@ -349,5 +513,20 @@ mod tests {
         assert!(packed_len(5000, 9000, Some(&records)) >= start(5000, 9000) + 2 * (0x1FFFF + 127) + 2);
         assert_eq!(packed_len(2, 3, Some(&records[..32])), start(2, 3) + 260);
         assert_eq!(packed_len(2, 3, None), start(2, 3) + 2 * 0x1FFFF + 260);
+    }
+
+    /// What a geometry's triangles are read from: quantised positions with their header ahead of
+    /// them, indices by their format, a transform if it has one; nothing for one without vertices.
+    #[test]
+    fn a_geometry_names_the_ranges_its_triangles_are_read_from() {
+        let g = |index: u64, vertex: u64, indices: u64, vertices: u64, transform: u64| {
+            [0, transform, index | vertex << 32, indices | vertices << 32, 0x1000, 0x2000, 0x800C]
+        };
+        assert_eq!(ranges(&g(57, 6, 30, 10, 0)), [None, Some((4, 0, 60)), Some((5, 0, 9 * 12 + 12))]);
+        assert_eq!(ranges(&g(42, 16, 30, 10, 0x3000)), [Some((1, 0, 48)), Some((4, 0, 120)), Some((5, 32, 32 + 9 * 12 + 8))]);
+        assert_eq!(ranges(&g(0, 6, 0, 0, 0)), [None; 3]);
+        let mut boxes = g(57, 6, 30, 10, 0);
+        boxes[0] = 1;
+        assert_eq!(ranges(&boxes), [None; 3]);
     }
 }

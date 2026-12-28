@@ -267,6 +267,12 @@ pub(crate) fn meets_window(at: u64, len: u64) -> bool {
     size != 0 && at < base + size && base < at.saturating_add(len.max(1))
 }
 
+/// The arena's start and end, if `at` lies in it.
+pub(crate) fn arena_around(at: usize) -> Option<(usize, usize)> {
+    let (base, size) = (ARENA[0].load(Relaxed), ARENA[1].load(Relaxed));
+    in_arena(at, 1).then_some((base, base + size))
+}
+
 /// Whether `[at, at + len)` lies in the arena (none before [`open`]).
 pub(crate) fn in_arena(at: usize, len: usize) -> bool {
     let (base, size) = (ARENA[0].load(Relaxed), ARENA[1].load(Relaxed));

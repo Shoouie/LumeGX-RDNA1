@@ -181,8 +181,8 @@ const FINE: u32 = 10_000;
 
 /// The poses of a record's `count` geometries, one for each place in the title's table of bones at `table` that they name, and which
 /// each of them has. (The table is the frame's: the title's thread alone may ask.)
-pub(super) fn poses(entries: u64, count: u32, table: u64) -> (Vec<Pose>, Vec<Option<usize>>) {
-    let (mut all, mut places, mut of) = (Vec::new(), Vec::new(), Vec::new());
+pub(super) fn poses(entries: u64, count: u32, table: u64) -> (Vec<Pose>, Vec<Option<usize>>, Vec<u32>) {
+    let (mut all, mut places, mut of, mut named) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut before = u32::MAX;
     for i in 0..u64::from(count.min(GEOMETRIES)) {
         let own = if table == 0 || entries == 0 { u32::MAX } else { read::<u32>(entries + ENTRY * i + 16).unwrap_or(u32::MAX) };
@@ -199,13 +199,61 @@ pub(super) fn poses(entries: u64, count: u32, table: u64) -> (Vec<Pose>, Vec<Opt
                 // (Near the table's end there are fewer: the rest then stays 0, which is no bone.)
                 (read_all(at, &mut rows) || read_all(at, &mut rows[..BONES / 4])).then(|| {
                     places.push(first);
+                    named.push(i as u32);
                     all.push(rows.into());
                     all.len() - 1
                 })
             })
         });
     }
-    (all, of)
+    (all, of, named)
+}
+/// A part of somebody: the geometry whose record names the bones, the bone it goes with, its box as the model stands at rest.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Part {
+    pub(super) names: u32,
+    pub(super) bone: u16,
+    pub(super) b: Box3,
+}
+/// So many somebody has at the most.
+pub(super) const PARTS: usize = 14;
+/// The bones of `parts` as the title's table at `table` has them in this frame; none where one is no bone. (The title's thread alone may ask.)
+pub(super) fn part_ways(entries: u64, table: u64, parts: &[Part]) -> Option<Vec<Way>> {
+    let mut from = (u32::MAX, 0u32);
+    parts
+        .iter()
+        .map(|p| {
+            if from.0 != p.names {
+                from = (p.names, read::<u32>(entries + ENTRY * u64::from(p.names) + 16)?);
+            }
+            (from.1 < 1 << 24).then(|| read::<Way>(table + 48 * (u64::from(from.1) + u64::from(p.bone)))).flatten().filter(is_bone)
+        })
+        .collect()
+}
+/// The boxes of all bones (with how many vertices each has), drawn together to [`PARTS`]: the least goes to the bone it lies nearest to.
+fn parts_of(mut all: Vec<(Part, u32)>) -> Vec<Part> {
+    let mid = |b: &Box3| -> [f32; 3] { std::array::from_fn(|k| 0.5 * (b.lo[k] + b.hi[k])) };
+    let most: u32 = all.iter().map(|p| p.1).sum();
+    all.retain(|p| p.1 >= (most / 2000).max(3));
+    while all.len() > PARTS || (all.len() > 1 && all.iter().any(|p| p.0.b.longest() < 0.12)) {
+        // (By size, so that hands take their fingers and a head its face.)
+        let Some(i) = (0..all.len()).min_by(|&a, &b| all[a].0.b.longest().total_cmp(&all[b].0.b.longest())) else { break };
+        let (p, n) = all.swap_remove(i);
+        let at = mid(&p.b);
+        let Some(to) = all.iter_mut().min_by(|a, b| a.0.b.distance(at).total_cmp(&b.0.b.distance(at))) else { break };
+        (to.0.b.add(p.b.lo), to.0.b.add(p.b.hi));
+        to.1 += n;
+    }
+    // (What lies near each other stands beside each other: `tree::as_they_lie` puts each four in one box.)
+    let mut out: Vec<Part> = Vec::with_capacity(all.len());
+    let mut left: Vec<Part> = all.into_iter().map(|p| p.0).collect();
+    while !left.is_empty() {
+        let first = (0..left.len()).max_by(|&a, &b| mid(&left[a].b)[2].total_cmp(&mid(&left[b].b)[2])).unwrap_or(0);
+        let from = mid(&left[first].b);
+        left.sort_by(|a, b| a.b.distance(from).total_cmp(&b.b.distance(from)));
+        out.extend(left.drain(..left.len().min(4)));
+    }
+    out
 }
 /// Whether a matrix can be a bone's.
 fn is_bone(m: &Way) -> bool {
@@ -278,6 +326,44 @@ impl Skin {
         let _ = self.used.set((named, rest));
         Some(out)
     }
+    /// The boxes of the points `at` by the bone each follows the most, with how many it has; none where they cannot be read.
+    fn parts(&self, points: &[[f32; 3]], names: u32) -> Option<Vec<(Part, u32)>> {
+        let n = points.len();
+        let (at, place, apart) = &self.bones;
+        let size = if self.rigid { if *apart == 2 { 2 } else { 1 } } else if matches!(apart, 8 | 16) { *apart as usize } else { 4 };
+        let numbers = match at {
+            Some(b) => Some(b.read((n - 1) * *apart as usize + size)?),
+            None => None,
+        };
+        let weights = match &self.weights {
+            Some(w) if !self.rigid => Some(w.read((n - 1) * self.apart as usize + 4)?),
+            _ => None,
+        };
+        let mut all: std::collections::BTreeMap<u16, (Box3, u32)> = Default::default();
+        for (v, &p) in points.iter().enumerate() {
+            let bone = match &numbers {
+                None => *place,
+                Some(b) => {
+                    let b = &b[v * *apart as usize..];
+                    let most = weights.as_ref().map_or(0, |w| (0..4).max_by_key(|&k| w[v * self.apart as usize + k]).unwrap_or(0));
+                    match (self.rigid, *apart) {
+                        (true, 2) => u32::from(u16_at(b, 0)),
+                        (true, _) => u32::from(b[0]),
+                        (_, 16) => u32_at(b, 4 * most),
+                        (_, 8) => u32::from(u16_at(b, 2 * most)),
+                        _ => u32::from(b[most]),
+                    }
+                }
+            };
+            if bone >= BONES as u32 || !p.iter().all(|v| v.abs() < 1e3) {
+                continue;
+            }
+            let of = all.entry(bone as u16).or_insert((Box3::NONE, 0));
+            of.0.add(p);
+            of.1 += 1;
+        }
+        Some(all.into_iter().map(|(bone, (b, n))| (Part { names, bone, b }, n)).collect())
+    }
     /// How far the pose `to` moves a corner of the box from where `from` had it, by the bones its vertices name; `None`: not read yet.
     fn off(&self, from: &[Way], to: &[Way]) -> Option<f32> {
         let (used, b) = self.used.get()?;
@@ -302,7 +388,46 @@ pub(super) struct Shape {
     pub(super) car: bool,
     /// Its corners are not to be drawn together ([`FINE`]).
     pub(super) fine: bool,
+    /// Two crossed cards of leaves ([`CROSSED`]).
+    crossed: bool,
     poses: Vec<Pose>,
+    /// Which geometry's record names the place of each of them.
+    named: Vec<u32>,
+}
+
+/// The title's kind of a far tree of two crossed cards, whose corners it makes on the card once (`CSComputeCrossCardTree`): each cell of the
+/// model's own cards is drawn together the more the less of the tree's picture is in it, to nothing where there is none.
+pub(super) const CROSSED: u32 = 10;
+/// What is left of a cell that lies at `x` across a card (-1 to 1) and `z` up it (0 to 1). The picture is the card's alone: this is the outline
+/// of a crown on its stem, open as leaves are.
+fn leaves(x: f32, z: f32) -> f32 {
+    let crown = (x / 0.85).powi(2) + ((z - 0.62) / 0.4).powi(2);
+    if z < 0.3 && x.abs() < 0.09 {
+        1.0
+    } else if crown < 1.0 {
+        0.75 + 0.15 * (1.0 - crown)
+    } else {
+        ((1.35 - crown) / 0.35).clamp(0.0, 1.0) * 0.6
+    }
+}
+/// The triangles `t` of a card, each drawn together to the one of its corners with the most leaves.
+fn crossed(t: &mut Vec<Triangle>) {
+    let b = t.iter().flatten().fold(Box3::NONE, |mut b, &p| (b.add(p), b).1);
+    let (wide, high) = ([b.hi[0] - b.lo[0], b.hi[1] - b.lo[1]], b.hi[2] - b.lo[2]);
+    let (axis, across) = if wide[0] >= wide[1] { (0, wide[0]) } else { (1, wide[1]) };
+    if !(across > 0.0 && high > 0.0) {
+        return;
+    }
+    let of = |p: &[f32; 3]| leaves((p[axis] - b.lo[axis]) / across * 2.0 - 1.0, (p[2] - b.lo[2]) / high);
+    t.retain_mut(|t| {
+        let all = [of(&t[0]), of(&t[1]), of(&t[2])];
+        let most = (0..3).fold(0, |m, k| if all[k] > all[m] { k } else { m });
+        let (to, by) = (t[most], all[most]);
+        for p in t.iter_mut() {
+            *p = std::array::from_fn(|k| to[k] + (p[k] - to[k]) * by);
+        }
+        by > 0.05
+    });
 }
 
 /// Why a structure of the title's is not one of ours.
@@ -325,10 +450,13 @@ pub(super) struct Raw {
     /// A person or an animal, of which only the size is read ([`figure`]).
     figure: bool,
     pub(super) car: bool,
-    /// One the title would have moved, taken from its model.
+    /// One the title would have moved, taken from its model; one that sways, whose detail does not count; and one of crossed cards ([`CROSSED`]).
     model: bool,
+    sways: bool,
+    crossed: bool,
     /// The bones' poses, and by description how its vertices follow them.
     poses: Vec<Pose>,
+    named: Vec<u32>,
     skins: Vec<Option<Bones>>,
     /// The descriptions; none where they could not be read or are none of ours.
     descs: Vec<[u32; 14]>,
@@ -343,7 +471,7 @@ impl Raw {
     pub(super) fn copied(inputs: u64, rebuilt: bool) -> Raw {
         let latest = crate::pieces::latest();
         let kind = read::<[u32; 4]>(inputs).unwrap_or_default();
-        let mut raw = Raw { kind, rebuilt, figure: false, car: false, model: false, poses: Vec::new(), skins: Vec::new(), descs: Vec::new(), ways: Vec::new(), latest };
+        let mut raw = Raw { kind, rebuilt, figure: false, car: false, model: false, sways: false, crossed: false, poses: Vec::new(), named: Vec::new(), skins: Vec::new(), descs: Vec::new(), ways: Vec::new(), latest };
         let [kind, _, count, layout] = kind;
         if kind != 1 || layout != 0 || count == 0 || count > GEOMETRIES {
             return raw;
@@ -380,12 +508,34 @@ impl Raw {
             (d[5], d[10], d[11], d[12]) = (format, at as u32, (at >> 32) as u32, model.stride | d[12] & 0x8000);
         }
         (self.descs, self.rebuilt, self.figure, self.model) = (descs, true, figure, true);
-        if bones != 0 && !figure {
-            let (poses, of) = poses(entries, self.descs.len() as u32, bones);
+        if bones != 0 {
+            let (poses, of, named) = poses(entries, self.descs.len() as u32, bones);
+            self.named = named;
             self.skins = of.into_iter().zip(0u64..).map(|(pose, i)| Bones::read(entries, i, pose?)).collect();
             self.poses = poses;
         }
         Ok(())
+    }
+    /// It is a tree, a cable or a rope; `crossed`: a tree of two cards.
+    pub(super) fn sways(&mut self, crossed: bool) {
+        (self.sways, self.crossed) = (true, crossed);
+    }
+    /// The title's own cube, of a metre about its middle, as its program at the start has its corners and triangles.
+    pub(super) fn cube() -> Raw {
+        static CORNERS: [[f32; 3]; 36] = {
+            const H: f32 = 0.5;
+            const P: [[f32; 3]; 8] = [[-H, -H, -H], [H, -H, -H], [H, H, -H], [-H, H, -H], [-H, -H, H], [H, -H, H], [H, H, H], [-H, H, H]];
+            const I: [usize; 36] = [0, 1, 5, 0, 5, 4, 0, 7, 3, 0, 4, 7, 2, 7, 6, 2, 3, 7, 1, 6, 5, 1, 2, 6, 4, 6, 7, 4, 5, 6, 3, 1, 0, 3, 2, 1];
+            let (mut out, mut k) = ([[0.0; 3]; 36], 0);
+            while k < 36 {
+                out[k] = P[I[k]];
+                k += 1;
+            }
+            out
+        };
+        let at = CORNERS.as_ptr() as u64;
+        let d = [0, 0, 0, 0, 0, 6, 0, 36, 0, 0, at as u32, (at >> 32) as u32, 12, 0];
+        Raw { kind: [1, 0, 1, 0], rebuilt: true, figure: false, car: false, model: false, sways: false, crossed: false, poses: Vec::new(), named: Vec::new(), skins: Vec::new(), descs: vec![d], ways: Vec::new(), latest: 0 }
     }
     /// As of a thing taken at rest, for a bench.
     #[cfg(test)]
@@ -408,7 +558,7 @@ impl Raw {
     /// All of it hashed: with the same, the title named the same triangles in the same places.
     pub(super) fn print(&self) -> u64 {
         let turn = |h: u64, v: u32| (h ^ u64::from(v)).wrapping_mul(0x100000001b3).rotate_left(23);
-        let h = self.kind.iter().chain(self.descs.iter().flatten()).fold(0xcbf29ce484222325 ^ u64::from(self.rebuilt) ^ u64::from(self.figure) << 1 ^ u64::from(!self.poses.is_empty()) << 2, |h, &v| turn(h, v));
+        let h = self.kind.iter().chain(self.descs.iter().flatten()).fold(0xcbf29ce484222325 ^ u64::from(self.rebuilt) ^ u64::from(self.figure) << 1 ^ u64::from(!self.poses.is_empty()) << 2 ^ u64::from(self.crossed) << 3, |h, &v| turn(h, v));
         self.ways.iter().fold(h, |h, w| w.iter().flatten().fold(turn(h, u32::from(w.is_some())), |h, v| turn(h, v.to_bits())))
     }
 
@@ -418,7 +568,7 @@ impl Raw {
         if self.descs.is_empty() {
             return Err(Not::Other);
         }
-        let mut out = Shape { geometries: Vec::new(), count, triangles: 0, may_move: flags & 1 != 0 && !self.rebuilt, figure: self.figure, car: self.car, fine: false, poses: self.poses.clone() };
+        let mut out = Shape { geometries: Vec::new(), count, triangles: 0, may_move: flags & 1 != 0 && !self.rebuilt, figure: self.figure, car: self.car, fine: false, crossed: self.crossed, poses: self.poses.clone(), named: self.named.clone() };
         let mut other = false;
         let mut triangles = 0u64;
         let mut ways = self.ways.iter();
@@ -449,7 +599,7 @@ impl Raw {
             }
         }
         out.triangles = u32::try_from(triangles).unwrap_or(u32::MAX);
-        out.fine = self.model && !self.car && out.triangles <= FINE;
+        out.fine = self.model && !self.car && !self.sways && out.triangles <= FINE;
         if self.figure && triangles != 0 {
             // (However fine the model is: its triangles are never read.)
             out.triangles = FIGURE;
@@ -611,9 +761,17 @@ pub(super) struct Read {
     pub(super) triangles: Vec<Triangle>,
     /// Each geometry's number among the build's, and where its triangles end.
     ends: Vec<(u32, u32)>,
+    /// Its vertices may not all have been there: they fill less than half of the box their header gives, or end in many that are nothing.
+    pub(super) short: bool,
+    /// Of a person or an animal, where its bones are known.
+    pub(super) parts: Vec<Part>,
 }
 
 impl Read {
+    #[cfg(test)]
+    pub(super) fn of(t: &[Triangle]) -> Read {
+        Read { triangles: t.to_vec(), ..Default::default() }
+    }
     pub(super) fn bytes(&self) -> usize {
         std::mem::size_of_val(&self.triangles[..])
     }
@@ -677,7 +835,7 @@ impl Shape {
     pub(super) fn about(&self) -> Option<Box3> {
         let mut all = Box3::NONE;
         for g in &self.geometries {
-            if g.skin.is_some() {
+            if g.skin.is_some() && !self.figure {
                 return None;
             }
             let header = g.header.as_ref()?.read(HEADER as usize)?;
@@ -699,7 +857,7 @@ impl Shape {
     pub(super) fn kind(&self) -> u64 {
         let turn = |h: u64, v: u64| (h ^ v).wrapping_mul(0x100000001b3).rotate_left(23);
         let pair = |a: u32, b: u32| u64::from(a) << 32 | u64::from(b);
-        self.geometries.iter().fold(turn(0xcbf29ce484222325 ^ u64::from(self.figure), pair(self.count, self.triangles)), |h, g| {
+        self.geometries.iter().fold(turn(0xcbf29ce484222325 ^ u64::from(self.figure) ^ u64::from(self.crossed) << 1, pair(self.count, self.triangles)), |h, g| {
             let h = [pair(g.nth, g.vertices), pair(g.corners, g.stride as u32), pair(g.vertex_format, g.index_format), u64::from(g.swap)].into_iter().fold(h, turn);
             g.way.iter().flatten().fold(h, |h, v| turn(h, u64::from(v.to_bits())))
         })
@@ -739,11 +897,34 @@ impl Shape {
         moves
     }
 
+    /// Whether the vertices of `g` are all there, as far as their bytes and their places say: those of format 16 by the box of all places its
+    /// header can name, and none ends in a run of zeros.
+    fn all_there(g: &Geometry, bytes: &[u8], header: &[u8], size: usize, points: &[[f32; 3]]) -> bool {
+        let n = g.vertices as usize;
+        let none = (0..n).rev().take_while(|v| bytes[v * g.stride..][..size].iter().all(|b| *b == 0)).count();
+        if none > 3 && none * 8 >= n {
+            return false;
+        }
+        if g.vertex_format != 16 {
+            return true;
+        }
+        let (mut all, mut own) = (Box3::NONE, Box3::NONE);
+        for c in [[0u8; 8], [0xFF; 8]] {
+            all.add(position(16, &c, header));
+        }
+        points.iter().for_each(|&p| own.add(p));
+        (0..3).all(|k| {
+            let wide = all.hi[k] - all.lo[k];
+            !(wide > 0.02) || own.hi[k] - own.lo[k] >= 0.5 * wide
+        })
+    }
+
     /// Its triangles in its own space, read now; or what could not be.
     pub(super) fn read(&self) -> Result<Read, &'static str> {
         let mut out = Vec::with_capacity(self.triangles as usize);
         let mut ends = Vec::with_capacity(self.geometries.len());
         let mut whole = Box3::NONE;
+        let (mut short, mut parts) = (false, Vec::new());
         for g in &self.geometries {
             let size = vertex_bytes(g.vertex_format).ok_or("format")?;
             let bytes = g.at.read((g.vertices as usize - 1) * g.stride + size).ok_or("vertices")?;
@@ -754,7 +935,11 @@ impl Shape {
             let points: Vec<[f32; 3]> = (0..g.vertices as usize)
                 .map(|v| position(g.vertex_format, &bytes[v * g.stride..][..size], &header))
                 .collect();
-            let posed = g.skin.as_ref().and_then(|s| s.posed(&points, self.poses.get(s.pose)?));
+            short |= !Self::all_there(g, &bytes, &header, size, &points);
+            if self.figure && g.way.is_none() && let Some(s) = &g.skin && let Some(&names) = self.named.get(s.pose) {
+                parts.extend(s.parts(&points, names).into_iter().flatten());
+            }
+            let posed = g.skin.as_ref().filter(|_| !self.figure).and_then(|s| s.posed(&points, self.poses.get(s.pose)?));
             let mut points = posed.unwrap_or(points);
             if let Some(w) = &g.way {
                 points.iter_mut().for_each(|p| *p = carried(w, *p));
@@ -790,14 +975,31 @@ impl Shape {
                     out.push(t);
                 }
             }
+            if self.crossed {
+                let from = ends.last().map_or(0, |e: &(u32, u32)| e.1 as usize);
+                let mut card = out.split_off(from);
+                crossed(&mut card);
+                out.append(&mut card);
+            }
             ends.push((g.nth, out.len() as u32));
+        }
+        // (One bone has of many geometries.)
+        let mut all: Vec<(Part, u32)> = Vec::new();
+        for (p, n) in parts {
+            match all.iter_mut().find(|a| (a.0.names, a.0.bone) == (p.names, p.bone)) {
+                Some(a) => {
+                    (a.0.b.add(p.b.lo), a.0.b.add(p.b.hi));
+                    a.1 += n;
+                }
+                None => all.push((p, n)),
+            }
         }
         if self.figure {
             out = figure(&whole);
             // (Of no geometry of the build's: no panes, and no number.)
             ends.push((GEOMETRIES, out.len() as u32));
         }
-        Ok(Read { triangles: out, ends })
+        Ok(Read { triangles: out, ends, short, parts: parts_of(all) })
     }
 }
 

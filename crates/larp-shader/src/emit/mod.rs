@@ -103,6 +103,9 @@ mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
+/// The ray-tracing node test on a card and on WARP against its reference.
+#[cfg(all(test, windows))]
+mod intersect_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{cascade_point, code_identity, code_key, rules_for, rules_for_code, set_title_light};
 pub mod sites;
@@ -144,7 +147,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::{StaticSampler, lod_bias};
 pub use lower::{
     bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_nonuniform_programs, host_barycentrics, host_max_wave,
-    host_ray_queries, host_uses_wave32, set_host_amd, set_host_barycentrics, set_host_max_wave, set_host_ray_queries,
+    host_ray_queries, host_uses_wave32, lowered_walks, set_host_amd, set_host_barycentrics, set_host_max_wave, set_host_ray_queries,
     set_host_rdna1, set_host_rdna2, set_host_vendor,
 };
 pub use bary::{barycentrics_gs, needs_barycentrics_gs};
@@ -155,8 +158,8 @@ pub use mesh_records::{
 };
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, STRUCTURE_UNIT, SLOT_SHIFTS, SLOT_STRIDES,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_BOX_THREADS, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ROOT_VIEW,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_VIEW_END, VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, ps_nonuniform_first_lane, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -792,7 +795,9 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]), or misses where the
     // host has none ([`host_ray_queries`]); as before if that form does not translate.
-    if let Some(q) = sites::substituted(&c, &native, &p) {
+    // With [`lowered_walks`] every program keeps its walks.
+    let queries = if lowered_walks() { None } else { sites::substituted(&c, &native, &p) };
+    if let Some(q) = queries {
         match translate_built(&c, &native, &q) {
             Ok(shader) => return Ok(shader),
             Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
@@ -1247,8 +1252,19 @@ pub fn lane_reads(container: &[u8]) -> [usize; 3] {
     lower::lane_reads(&p, native.stage, native.wave64)
 }
 
-/// [`translate_built`] of one structurisation.
+/// [`translate_built`] of one program: where it stops at a lane mask read as data, once more with
+/// registers that hold a mask and then a number told apart ([`structure::with_reused_registers`]).
 fn translate_structured(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+    match structured_as_set(c, native, p) {
+        Err(e @ ShaderError::Unsupported { what, .. }) if what == lower::MASK_ELSEWHERE => {
+            structure::with_reused_registers(|| structured_as_set(c, native, p)).map_err(|_| e)
+        }
+        r => r,
+    }
+}
+
+/// [`translate_structured`] of one structurisation.
+fn structured_as_set(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(p);

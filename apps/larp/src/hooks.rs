@@ -2813,6 +2813,7 @@ pub fn rt_scene_pass(blake3_hex: &str, base: usize) {
                 clock: base + s.paint.clock,
             },
             bones: base + s.bones,
+            own: base + s.own,
         });
     }
     // SAFETY: the table is for this exact image (its hash), mapped at `base`, its entry and

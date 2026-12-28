@@ -364,13 +364,23 @@ struct Entry {
     marks: Arc<Marks>,
     /// The heap whose tiles its tiles without memory show; none: NULL.
     zeros: Option<ID3D12Heap>,
+    /// The heap of [`ZERO_RUN`] bytes that all its tiles show at first, if it is a wide one ([`zero_run`]).
+    run: Option<ID3D12Heap>,
 }
 
 impl Entry {
     /// The mapping of all its tiles as it is made. (A chunk written already goes to its own tile in the same [`send`].)
-    fn without_all(&self) -> Op {
+    fn without_all(&self) -> Vec<Op> {
+        let all = (self.width / TILE) as u32;
+        if let Some(run) = &self.run {
+            let each = (ZERO_RUN / TILE) as u32;
+            return (0..all)
+                .step_by(each as usize)
+                .map(|tile| Op { resource: self.resource.clone(), tile, tiles: each.min(all - tile), to: To::Memory(run.clone(), 0) })
+                .collect();
+        }
         let to = self.zeros.clone().map_or(To::Null, |heap| To::Zeros(heap, zero_tile(self.class, false)));
-        Op { resource: self.resource.clone(), tile: 0, tiles: (self.width / TILE) as u32, to }
+        vec![Op { resource: self.resource.clone(), tile: 0, tiles: all, to }]
     }
 
     /// The mapping of chunk `c` without memory.
@@ -552,7 +562,7 @@ fn zero_heap(host: &crate::host::Host) -> Option<&'static ID3D12Heap> {
     ZERO_HEAP.get_or_init(|| {
         let set = std::env::var("LARP_ZERO_TILE").ok();
         let on = zeros_wanted(set.as_deref(), host.caps.amd(), host.caps.amd_generation);
-        let made = on.then(|| make_zero_heap(&host.device));
+        let made = on.then(|| make_zero_heap(&host.device, ZERO_TILES * TILE));
         let says = match &made {
             None => "read nothing, as Direct3D has it".to_owned(),
             Some(Ok(_)) => "show a tile of zeros".to_owned(),
@@ -569,10 +579,30 @@ fn zero_heap(host: &crate::host::Host) -> Option<&'static ID3D12Heap> {
     .as_ref()
 }
 
-/// A heap of [`ZERO_TILES`] tiles. (Not `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`: it starts zeroed.)
-fn make_zero_heap(device: &ID3D12Device) -> windows::core::Result<ID3D12Heap> {
+/// Buffers of this width and more are made to show zeros by runs of [`ZERO_RUN`] bytes: the driver takes about 50
+/// microseconds for each tile that shows one tile again, which held the submitting thread for 3 s over 3.75 GB and
+/// 18 s over 16 GB (R9700).
+const WIDE: u64 = 1 << 30;
+const ZERO_RUN: u64 = 16 << 20;
+
+/// The heap of [`ZERO_RUN`] bytes of zeros, made at the first wide buffer and kept; none: by single tiles.
+fn zero_run(host: &crate::host::Host) -> Option<&'static ID3D12Heap> {
+    static RUN: std::sync::OnceLock<Zeros> = std::sync::OnceLock::new();
+    RUN.get_or_init(|| {
+        let heap = make_zero_heap(&host.device, ZERO_RUN).ok();
+        if let Some(heap) = &heap {
+            crate::hostmem::heap(crate::hostmem::Pool::Geometry, heap);
+        }
+        Zeros(heap)
+    })
+    .0
+    .as_ref()
+}
+
+/// A heap of `bytes`. (Not `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`: it starts zeroed.)
+fn make_zero_heap(device: &ID3D12Device, bytes: u64) -> windows::core::Result<ID3D12Heap> {
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: ZERO_TILES * TILE,
+        SizeInBytes: bytes,
         Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
@@ -744,6 +774,7 @@ impl Sparse {
         crate::host::name_kind(&resource, || format!("reserved buffer, {size} bytes"));
         // (Not under the registry's lock: the first asks for a heap.)
         let zeros = (class != Class::Structures).then(|| zero_heap(host)).flatten().cloned();
+        let run = (zeros.is_some() && width >= WIDE).then(|| zero_run(host)).flatten().cloned();
         let marks = Arc::new(Marks::new(if zeros.is_some() { width / chunk } else { 0 }));
         // SAFETY: a plain query of a live buffer.
         let gpu = unsafe { resource.GetGPUVirtualAddress() };
@@ -767,6 +798,7 @@ impl Sparse {
                     gpu,
                     marks: marks.clone(),
                     zeros,
+                    run,
                 },
             );
             id
@@ -996,7 +1028,7 @@ fn plan(r: &mut Registry, now: u64, stands: u64, rays: Rays) -> Plan {
     back.append(late);
     for id in std::mem::take(made) {
         let Some(e) = buffers.get(&id) else { continue };
-        fresh.push(e.without_all());
+        fresh.extend(e.without_all());
         *geometry |= e.class == Class::Geometry;
     }
     for (id, c) in std::mem::take(to_map) {
@@ -1111,15 +1143,15 @@ pub(crate) fn send(host: &crate::host::Host) {
     // (Ahead of the chunks' own mappings; nothing sent before names the buffer.)
     if !fresh.is_empty() {
         crate::lastchanges::note(crate::lastchanges::Kind::TilesNew, fresh.len() as u64);
-        host.tiles_send(false, |queue| update(queue, &mut fresh));
+        host.tiles_send(false, |queue| timed("new buffers", queue, &mut fresh));
     }
     if !unmaps.is_empty() {
         crate::lastchanges::note(crate::lastchanges::Kind::TilesTaken, unmaps.len() as u64);
-        host.tiles_send(true, |queue| update(queue, &mut unmaps));
+        host.tiles_send(true, |queue| timed("taken out", queue, &mut unmaps));
     }
     if !maps.is_empty() {
         crate::lastchanges::note(crate::lastchanges::Kind::TilesMapped, maps.len() as u64);
-        host.tiles_send(false, |queue| update(queue, &mut maps));
+        host.tiles_send(false, |queue| timed("mapped", queue, &mut maps));
     }
     if geometry {
         host.geometry_tiles_sent();
@@ -1135,6 +1167,17 @@ pub(crate) fn send(host: &crate::host::Host) {
 fn tiles_after_copies() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_TILES_AFTER_COPIES").map_or(true, |v| v.trim() != "0"))
+}
+
+/// [`update`], and a line where the host kept the submitting thread in it for long.
+fn timed(what: &str, queue: &ID3D12CommandQueue, ops: &mut [Op]) {
+    let from = std::time::Instant::now();
+    update(queue, ops);
+    let ms = from.elapsed().as_millis();
+    if ms >= 100 {
+        let tiles: u64 = ops.iter().map(|o| u64::from(o.tiles)).sum();
+        tracing::warn!(ms, what, ranges = ops.len(), mb = tiles * TILE >> 20, "reserved buffers: the host took long over a change of mappings");
+    }
 }
 
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).

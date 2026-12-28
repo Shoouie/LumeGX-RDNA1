@@ -94,6 +94,7 @@ pub(crate) fn is_host_known() -> bool {
 /// made (it says whether the host has ray queries); until then, and without a host device, the
 /// pass runs.
 pub fn left_out() -> bool {
+    if larp_shader::emit::lowered_walks() { return false; }
     static DECIDED: OnceLock<bool> = OnceLock::new();
     if let Some(&out) = DECIDED.get() {
         return out;

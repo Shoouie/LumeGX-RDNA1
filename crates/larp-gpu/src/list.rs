@@ -1696,6 +1696,10 @@ extern "system" fn copy_buffer_region(
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
         && !crate::rt::size_copied(list, to as usize, from as usize, len)
+        && {
+            crate::trees::size_copied(this as usize, to as usize, from as usize, len);
+            true
+        }
         && !copy_owned(list, to as u64, from as u64, len)
     {
         list.defer_copy(to, from, len as usize, crate::host::StepFrom::CopyRegion);

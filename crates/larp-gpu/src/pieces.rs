@@ -979,6 +979,24 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     }
 }
 
+/// `len` bytes of title memory at `system` go up to `at` of `to`, a buffer of `crate::trees`,
+/// with the pieces' own copies: ahead of the next submission's lists and behind the mapping of its
+/// memory. False, and nothing goes, with no upload memory or where they cannot be read.
+pub(crate) fn raise(to: &ID3D12Resource, at: u64, system: usize, len: usize) -> bool {
+    let Some((from, offset, data)) = upload(len as u64) else { return false };
+    // SAFETY: the upload memory cut for these `len` bytes.
+    let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
+    if !crate::host::read_title(system as *const u8, into) {
+        return false;
+    }
+    let mut g = state();
+    let s = g.get_or_insert_with(State::default);
+    s.bytes += len as u64;
+    s.copies.push(crate::host::CopyUp { class: crate::host::CopyClass::Pieces, to: to.clone(), from, offset, at, len: len as u64 });
+    HAS_COPIES.store(true, Ordering::Release);
+    true
+}
+
 /// Fills `into` by `read`; zeros, all of it, if that does not take the whole:
 /// not what the upload memory held before. Whether it did.
 fn fill_upload(into: &mut [u8], read: impl FnOnce(&mut [u8]) -> bool) -> bool {

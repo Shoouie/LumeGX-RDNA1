@@ -125,6 +125,8 @@ pub(crate) mod mirrorroom;
 mod largegrid;
 mod places;
 mod rays;
+#[cfg(test)]
+pub(crate) use rays::tests::walked_by_the_card;
 mod rayweight;
 #[cfg(test)]
 mod rootrun;
@@ -166,7 +168,7 @@ pub(crate) fn fast() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let kept = std::env::var("LARP_SCREEN_PROBES").is_ok_and(|v| v.trim().eq_ignore_ascii_case("title"));
-        let on = !kept && !larp_shader::emit::host_ray_queries();
+        let on = !kept && !larp_shader::emit::host_ray_queries() && !larp_shader::emit::lowered_walks();
         if on {
             tracing::info!(
                 trace = trace(),

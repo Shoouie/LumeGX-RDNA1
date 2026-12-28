@@ -91,7 +91,7 @@ fn grown(s: &Scene, eye: V3) -> Vec<u32> {
         let mut w = tree::structure(part, true).expect("a tree");
         let root = w.placed(out.len() as u64 * 4);
         let moves = k == s.rooms.len() + 1;
-        all.push(tree::Instance { bounds: w.bounds, into: one, root, room: if moves { 0 } else { k as u32 }, run: run as u32, person: moves, car: false });
+        all.push(tree::Instance { bounds: w.bounds, into: one, root, room: if moves { 0 } else { k as u32 }, run: run as u32, mask: tree::EVERY, person: moves, car: false });
         out.extend(w.words);
         triangles += part.len() as u32;
     }

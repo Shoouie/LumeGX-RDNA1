@@ -180,6 +180,10 @@ fn host_values(hash: &mut blake3::Hasher) {
         u8::from(larp_shader::emit::group_fences()),
         u8::from(larp_shader::emit::nest_limit()),
     ]);
+    // (nothing where it is off, so those keys stay as they were)
+    if larp_shader::emit::lowered_walks() {
+        hash.update(b"LARP_RT_LOWERED=1");
+    }
     if larp_shader::emit::legacy_mul_plain() {
         hash.update(b"LARP_LEGACY_MUL_PLAIN=1");
     }

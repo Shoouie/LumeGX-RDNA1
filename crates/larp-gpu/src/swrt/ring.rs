@@ -456,7 +456,7 @@ impl Work {
             let Some(into) = tree::inverse(&way) else { continue };
             let b = r.places[i].bounds.carried(&way);
             // (Its corners were drawn to the middle of a cell.)
-            instances.push(tree::Instance { bounds: b, into, root: s.is[0], room: s.is[1], run: s.is[2], person: false, car: false });
+            instances.push(tree::Instance { bounds: b, into, root: s.is[0], room: s.is[1], run: s.is[2], mask: tree::EVERY, person: false, car: false });
             triangles = triangles.saturating_add(r.by_of.get(&s.of).and_then(|at| r.pieces.get(at)).map_or(0, |p| p.made.2));
         }
         let (mut words, mut root) = (Vec::new(), 0);
@@ -547,7 +547,7 @@ mod tests {
         let all: Vec<tree::Instance> = (0..MOST)
             .map(|i| {
                 let x = 1.5f32.powi(i as i32 % 60) + i as f32;
-                tree::Instance { bounds: Box3 { lo: [x, 0.0, 0.0], hi: [x + 0.1, 1.0, 1.0] }, into: [0.0; 12], root: 0, room: 0, run: 0, person: false, car: false }
+                tree::Instance { bounds: Box3 { lo: [x, 0.0, 0.0], hi: [x + 0.1, 1.0, 1.0] }, into: [0.0; 12], root: 0, room: 0, run: 0, mask: tree::EVERY, person: false, car: false }
             })
             .collect();
         assert!(tree::top(&all).is_some_and(|t| t.words.len() as u64 * 4 <= TOP / 2));

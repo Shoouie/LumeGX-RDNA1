@@ -198,7 +198,7 @@ fn give_up(why: String) {
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !larp_shader::emit::host_ray_queries()
+        !larp_shader::emit::host_ray_queries() && !larp_shader::emit::lowered_walks()
             && !std::env::var("LARP_AMBIENT_FILL").is_ok_and(|v| v.trim().parse::<f32>().is_ok_and(|f| f <= 0.0))
     })
 }
@@ -622,7 +622,7 @@ unsafe fn record_means(l: &ID3D12GraphicsCommandList, list7: &ID3D12GraphicsComm
 fn reflections_cleared() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        !larp_shader::emit::host_ray_queries() && !std::env::var("LARP_RT_RESOLVES").is_ok_and(|v| v.trim() == "1")
+        !larp_shader::emit::host_ray_queries() && !larp_shader::emit::lowered_walks() && !std::env::var("LARP_RT_RESOLVES").is_ok_and(|v| v.trim() == "1")
     })
 }
 

@@ -266,7 +266,11 @@ pub fn run(
     // The title's clzero loops as native code on a host without clzero (an Intel one): no exception a loop.
     // SAFETY: the title's image is mapped and nothing of it runs yet.
     unsafe { larp_loader::clzero::run_zero_loops_natively(image.base()) };
-    bvh_builder(&image, &hash)?;
+    if larp_shader::emit::lowered_walks() {
+        own_builder(&image, &hash)?;
+    } else {
+        bvh_builder(&image, &hash)?;
+    }
     crate::cascadeturns::install(&hash, image.base());
     // SAFETY: the title's image of this hash is mapped and nothing of it runs yet.
     unsafe { larp_gpu::lowhistory::install(&hash, image.base()) };
@@ -378,6 +382,42 @@ pub fn run(
     drop(_title_watchdog);
     larp_core::runlog::ended();
     println!("title exited with {code}");
+    Ok(())
+}
+
+/// `LARP_RT_LOWERED=1`: the title's own structure builder (`XboxBvhBuilder.dll`) builds, unpacks and
+/// copies its structures. Its calls go through `larp_gpu::bvh`, which puts the memory of the
+/// structures on the card (`larp_gpu`'s `trees`) and then makes the title's own call. Without all
+/// of it in place the title's light would read garbage: the start ends here instead.
+fn own_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
+    use larp_hle::bvh;
+    const DLL: &str = "xboxbvhbuilder";
+    let imports = [
+        ("?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@", bvh::own_build as *const () as usize),
+        ("?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@", bvh::own_rehydrate as *const () as usize),
+        ("?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@", bvh::own_copy as *const () as usize),
+    ];
+    let mut own = [0; 3];
+    for ((symbol, _), slot) in imports.iter().zip(&mut own) {
+        *slot = image
+            .bound_import(DLL, symbol)
+            .map(|(_, at)| at)
+            .filter(|&at| at != 0)
+            .ok_or_else(|| anyhow::anyhow!("LARP_RT_LOWERED=1: the title has no bound import {symbol}"))?;
+    }
+    anyhow::ensure!(crate::hooks::bvh_memory(hash, image.base()), "LARP_RT_LOWERED=1: the title's functions for structure memory are not detoured");
+    // Asked for the most a structure can take; the title's own calls stay as they are.
+    const PREBUILD: &str = "?GetRaytracingAccelerationStructurePrebuildInfo@XboxBvhBuilder@@";
+    let prebuild = image
+        .bound_import(DLL, PREBUILD)
+        .map(|(_, at)| at)
+        .filter(|&at| at != 0)
+        .ok_or_else(|| anyhow::anyhow!("LARP_RT_LOWERED=1: the title has no bound import {PREBUILD}"))?;
+    bvh::own_builder(prebuild, own[0], own[1], own[2]);
+    for (symbol, entry) in imports {
+        image.hook_import(DLL, symbol, entry)?;
+    }
+    tracing::info!("LARP_RT_LOWERED=1: the title's own structure builder, scene and shader traversal run; its structures are the card's");
     Ok(())
 }
 

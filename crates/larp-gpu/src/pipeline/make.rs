@@ -4401,7 +4401,7 @@ fn rt_resolve_left_out(shaders: &[Arc<Shader>]) -> bool {
 /// Whether they are left out here, once the host's ray queries are known (`crate::hitloops` too).
 pub(crate) fn hit_shading_left_out() -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
-    !*KEEP.get_or_init(|| std::env::var("LARP_RT_RESOLVES").is_ok_and(|v| v.trim() == "1")) && !larp_shader::emit::host_ray_queries()
+    !*KEEP.get_or_init(|| std::env::var("LARP_RT_RESOLVES").is_ok_and(|v| v.trim() == "1")) && !larp_shader::emit::host_ray_queries() && !larp_shader::emit::lowered_walks()
 }
 
 /// The hit shading of ray-traced reflections, a program for each material.
@@ -4417,7 +4417,7 @@ fn shadow_rays_left_out(shaders: &[Arc<Shader>]) -> bool {
     const SHADOW_RAYS: &str = "559d9f0184e15fe3";
     static KEEP: OnceLock<bool> = OnceLock::new();
     !*KEEP.get_or_init(|| std::env::var("LARP_SHADOW_RAYS").is_ok_and(|v| v.trim() == "1"))
-        && !larp_shader::emit::host_ray_queries()
+        && !larp_shader::emit::host_ray_queries() && !larp_shader::emit::lowered_walks()
         && shaders.iter().any(|s| s.stage == "compute" && s.hash.eq_ignore_ascii_case(SHADOW_RAYS))
 }
 
@@ -4432,7 +4432,7 @@ fn ssr_left_out(shaders: &[Arc<Shader>]) -> bool {
     const SSR: [&str; 2] = ["CS_RayPrePass_Opaque_SSR", "CS_ResolveScreenSpace_GBufferSSR"];
     static KEEP: OnceLock<bool> = OnceLock::new();
     !*KEEP.get_or_init(|| std::env::var("LARP_SSR").map_or(true, |v| !matches!(v.trim(), "0" | "off")))
-        && !larp_shader::emit::host_ray_queries()
+        && !larp_shader::emit::host_ray_queries() && !larp_shader::emit::lowered_walks()
         && shaders.iter().any(|s| {
             s.stage == "compute" && s.name().is_some_and(|n| SSR.iter().any(|p| n.starts_with(p)))
         })
@@ -4451,7 +4451,7 @@ fn fog_volumes_left_out(shaders: &[Arc<Shader>]) -> bool {
     const PROXY: &str = "PS_FogVolumeProxy";
     static KEEP: OnceLock<bool> = OnceLock::new();
     !*KEEP.get_or_init(|| std::env::var("LARP_FOG_VOLUMES").is_ok_and(|v| v.trim() == "1"))
-        && !larp_shader::emit::host_ray_queries()
+        && !larp_shader::emit::host_ray_queries() && !larp_shader::emit::lowered_walks()
         && shaders.iter().any(|s| s.name().is_some_and(|n| n.starts_with(PROXY)))
 }
 

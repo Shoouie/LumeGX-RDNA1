@@ -27,7 +27,7 @@ pub(super) fn grown(s: &Scene, eye: V3, bodies: bool) -> Vec<u32> {
     let begins = (crate::swrt::TOP_AT + crate::swrt::TOP_BYTES).next_multiple_of(256);
     let root = w.placed(begins);
     let one = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
-    let mut t = tree::top(&[tree::Instance { bounds: w.bounds, into: one, root, room: 0, run: 0, person: false, car: false }]).expect("a top level");
+    let mut t = tree::top(&[tree::Instance { bounds: w.bounds, into: one, root, room: 0, run: 0, mask: tree::EVERY, person: false, car: false }]).expect("a top level");
     let head = tree::header(t.placed(crate::swrt::TOP_AT), all.len() as u32, 1, eye, 24.0);
     let mut out = vec![0u32; begins as usize / 4];
     out[..head.len()].copy_from_slice(&head);

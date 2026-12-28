@@ -56,11 +56,13 @@ pub struct Step {
     pub what: &'static str,
 }
 
-/// A fault at `at` means that `file` is missing or cannot be read.
+/// A fault at `at` means that `file` is missing, damaged or cannot be opened (`*.rpf`: the title does not say which),
+/// and `what` it is to the game.
 #[derive(Debug, Clone, Copy)]
 pub struct NoFile {
     pub at: usize,
     pub file: &'static str,
+    pub what: &'static str,
 }
 
 /// An assertion at `at` on a read the title asks of a file: its record of the
@@ -112,10 +114,11 @@ pub fn title_faults(base: usize, places: Places) {
     let _ = PLACES.set((base, places, on));
 }
 
-/// The file of the game a fault at `address` says is missing or damaged.
-pub(crate) fn file_at(address: usize) -> Option<&'static str> {
+/// The file of the game for want of which it stops at `address`. Reads fixed memory alone: asked in a crash. (The places
+/// are of the image that runs, by its hash.)
+pub(crate) fn file_at(address: usize) -> Option<&'static NoFile> {
     let (base, places, _) = PLACES.get()?;
-    places.files.iter().find(|f| base + f.at == address).map(|f| f.file)
+    places.files.iter().find(|f| base + f.at == address)
 }
 
 /// Puts `context` past the fault, if it is one of the places': true to go on.

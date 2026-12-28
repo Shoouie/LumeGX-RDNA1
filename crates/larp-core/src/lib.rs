@@ -7,6 +7,7 @@
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`runlog`]: the marks of a run in its play log, and the logs kept of runs that ended badly.
 //! * [`recording`]: the title's recording threads by the PC's processors.
+//! * [`lastfile`]: the game's archive opened last, for the crash record.
 //! * [`refused`]: memory that did not come back, for the crash record.
 //! * [`boot`]: how long Windows has been up, for the log and the crash record.
 
@@ -17,6 +18,7 @@ pub mod caught;
 pub mod config;
 pub mod displays;
 pub mod i18n;
+pub mod lastfile;
 pub mod logging;
 pub mod logqueue;
 pub mod mfg;

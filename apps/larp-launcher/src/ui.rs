@@ -789,6 +789,7 @@ impl App {
             }
             Then::FilesAnyway(mark) => {
                 self.s.set("files_seen", mark);
+                self.s.set("files_stop", services::stopped_for_a_file(self.root.layer.as_ref()).to_string());
                 self.play(ctx, 1);
             }
             Then::CheckLeave(hash) => self.s.set("check_seen", &hash),
@@ -1122,6 +1123,39 @@ impl App {
                 ),
                 &[&when, file],
             ),
+            // The sizes may name more than the record does.
+            [] if crash.unopened.is_some() => {
+                let bad = crate::gamefiles::bad(self.s.get("game_dir"));
+                let mut names: Vec<String> = bad.iter().map(|b| b.name.to_owned()).collect();
+                match &crash.unopened {
+                    Some(services::Unopened::This(file)) => {
+                        names.retain(|n| !n.eq_ignore_ascii_case(file));
+                        names.insert(0, file.clone());
+                    }
+                    // (What the sizes found says more than what was opened last.)
+                    Some(services::Unopened::Perhaps(file)) if names.is_empty() => names.push(fmt(
+                        self.tr("{0} (el último que se abrió: compruébalo primero)", "{0} (o último aberto: verifique este primeiro)", "{0} (opened last: check this one first)"),
+                        &[file],
+                    )),
+                    _ if names.is_empty() => names.push(
+                        self.tr(
+                            "uno de los archivos .rpf del juego: no se sabe cuál",
+                            "um dos arquivos .rpf do jogo: não se sabe qual",
+                            "one of the game's .rpf archives: which one is not known",
+                        )
+                        .to_owned(),
+                    ),
+                    _ => {}
+                }
+                fmt(
+                    self.tr(
+                        "El juego se cerró el {0} porque un archivo suyo falta, está dañado o no se pudo abrir:\n\n{1}\n\nCompara la carpeta del juego con una copia completa, o deja que el programa con el que la obtuviste compruebe los archivos. Cierra los programas que puedan estar usándolos, como una descarga en curso. LumeGX no cambia nada en los archivos del juego.\n\n¿Informar igualmente?",
+                        "O jogo fechou em {0} porque um arquivo dele falta, está danificado ou não pôde ser aberto:\n\n{1}\n\nCompare a pasta do jogo com uma cópia completa, ou deixe o programa com que você a obteve verificar os arquivos. Feche programas que possam estar usando esses arquivos, como um download em andamento. O LumeGX não muda nada nos arquivos do jogo.\n\nRelatar mesmo assim?",
+                        "The game closed on {0} because a file of its own is missing, damaged or could not be opened:\n\n{1}\n\nCompare the game's folder with a complete copy, or let the program it came with check the files. Close programs that may be using them, such as a download that is still running. LumeGX changes nothing in the game's files.\n\nReport it all the same?",
+                    ),
+                    &[&when, &named_files(&names, self.tr("y {0} más", "e mais {0}", "and {0} more"))],
+                )
+            }
             [] if crash.memory.is_some() => fmt(
                 self.tr(
                     "El juego se cerró con un error el {0}. Poco antes, Windows se quedó sin memoria: en este PC puede repartir {1} GB en total (RAM y archivo de paginación).\n\nEs la causa más probable. Antes de jugar, cierra otros programas, primero los navegadores. Te recomendamos también {2} y reiniciar Windows.\n\n¿Informar igualmente?",
@@ -1695,7 +1729,7 @@ impl App {
         }
         if from == 0 {
             let bad = crate::gamefiles::bad(self.s.get("game_dir"));
-            if crate::gamefiles::asks(&bad, self.s.get("files_seen")) {
+            if crate::gamefiles::asks(&bad, self.s.get("files_seen"), services::stopped_for_a_file(self.root.layer.as_ref()), self.s.get("files_stop")) {
                 self.page = 0;
                 let ask = fmt(
                     self.tr(

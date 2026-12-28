@@ -97,7 +97,11 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Exact Cause:** Package mount failure — `appdata0.rpf` is missing, corrupted, renamed (e.g. `appdata0 (1).rpf`), or `game_scarlett_master.exe` is in a parent folder above the `.rpf` files.
 - **Fix:** Keep `game_scarlett_master.exe` in the exact same directory as `appdata0.rpf` and the other `.rpf` archives, and re-run `configure.cmd`.
 
-### `+0x1ce6e13` or `+0x29defb1` — Crashes During Boot or 1–4 Minutes Into Loading Screen
+### `+0x1ce6e13` — Crashes Within Seconds of the Start (`System Init, Frame 0`)
+- **Exact Cause:** The game opens a list of its archives at its start and stops itself if one of them cannot be used: it is missing, cut short, damaged, or another program (a download that still runs, a virus scanner) holds it. From 1.0.17 the crash record says which archive was opened last (`game archive opened last`) and which one Windows would not open, and why (`game archive not opened`).
+- **Fix:** Compare the game's folder with a complete copy, or let the program it came with check the files, and close programs that may be using them.
+
+### `+0x29defb1` — Crashes 1–4 Minutes Into the Loading Screen
 - **Exact Cause:** A truncated or partially zero-filled `.rpf` archive, often `pack\story000_restofworld\story000_restofworld.rpf` or `levels.rpf`. A file with zero-filled blocks can still have the expected size.
 - **Fix:** Compare the affected archive with a known-good backup of the same game version. Restore the archive if the contents differ.
 

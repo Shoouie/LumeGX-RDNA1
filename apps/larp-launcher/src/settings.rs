@@ -70,6 +70,8 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("mfg_seen", "off"),
     // The game's archives found missing or short that the player chose to start with (see `gamefiles`).
     ("files_seen", ""),
+    // The stop for want of a file (its time) that the player has started the game after all the same.
+    ("files_stop", "0"),
     ("extra", ""),
     // The window minimized while the game runs, back when it ends. (Was `close_on_play`: see `parse`.)
     ("hide_on_play", "on"),

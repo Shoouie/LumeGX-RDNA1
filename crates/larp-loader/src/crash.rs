@@ -452,6 +452,10 @@ fn start_reporter() {
         let (ask, done) = unsafe {
             (CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) as usize, CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) as usize)
         };
+        if ask == 0 || done == 0 {
+            return Handed { ask: 0, done: 0 };
+        }
+        let (ready, is_ready) = std::sync::mpsc::channel::<()>();
         let started = std::thread::Builder::new().name("larp-crash-report".into()).spawn(move || {
             larp_core::stack::commit();
             drop(ready);
@@ -459,13 +463,20 @@ fn start_reporter() {
                 // SAFETY: our events; the pointers are of an exception whose
                 // thread waits in its handler until `done`.
                 unsafe {
-                    WaitForSingleObject(ask as _, INFINITE);
+                    // (Without it nothing was handed over, and there is nothing to report.)
+                    if WaitForSingleObject(ask as _, INFINITE) != 0 {
+                        return;
+                    }
                     let [info, low, high, thread] = HANDED.each_ref().map(|v| v.load(Ordering::Acquire));
                     report("unhandled exception", info as *const EXCEPTION_POINTERS, true, Some((low, high, thread as u32)));
                     SetEvent(done as _);
                 }
             }
         });
+        if started.is_ok() {
+            // (It ends as the thread lets go of its end.)
+            let _ = is_ready.recv_timeout(std::time::Duration::from_secs(2));
+        }
         Handed { ask: if started.is_ok() { ask } else { 0 }, done }
     });
 }

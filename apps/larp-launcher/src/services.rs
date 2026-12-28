@@ -7,6 +7,16 @@ use crate::paths::{Layer, Root};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// The file of its own that the game stopped itself for want of, as far as the record tells.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unopened {
+    /// This one: the stop is about it alone, or Windows did not open it and the game opened none after it.
+    This(String),
+    /// Not known. This one was opened last, so it is the first to look at.
+    Perhaps(String),
+    Unknown,
+}
+
 /// The newest crash `crashes.log` holds (`unix time <n>, process <pid>` and the next line), if
 /// it is under three days old.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -15,6 +25,8 @@ pub struct Crash {
     pub what: String,
     /// The files of the game that were found damaged in that run, as the record names them: the one met last first.
     pub files: Vec<String>,
+    /// The game stopped itself for want of a file of its own.
+    pub unopened: Option<Unopened>,
     /// The most memory Windows could give (RAM and page file, MB), where it refused some shortly before
     /// the end (`larp_core::refused`).
     pub memory: Option<u64>,
@@ -46,6 +58,11 @@ pub fn written_crash(layer: &Layer) -> Option<Crash> {
     newest.reduce(|best, c| if c.when > best.when { c } else { best })
 }
 
+/// When the game last stopped itself for want of a file of its own, if its newest crash was that; else 0.
+pub fn stopped_for_a_file(layer: Option<&Layer>) -> i64 {
+    layer.and_then(written_crash).filter(|c| c.unopened.is_some()).map_or(0, |c| c.when)
+}
+
 /// What a full crash says in place of the error line.
 pub const FULL_CRASH: &str = "Windows went down without shutting down after the game's last log line (no error was written).";
 
@@ -60,7 +77,7 @@ pub fn full_crash(layer: &Layer) -> Option<Crash> {
         return None;
     }
     let tail = log_tail(&layer.home.join("logs").join("play.log"), larp_core::runlog::SESSION_TAIL as u64)?;
-    (!ended(&tail)).then(|| Crash { when: log, what: FULL_CRASH.to_owned(), files: Vec::new(), memory: None, foreign: None, next: None })
+    (!ended(&tail)).then(|| Crash { when: log, what: FULL_CRASH.to_owned(), files: Vec::new(), unopened: None, memory: None, foreign: None, next: None })
 }
 
 /// Whether the end of a `play.log` shows the game closing by itself: the line larp writes when
@@ -197,11 +214,26 @@ fn newest_in(text: &str) -> Option<Crash> {
                     files.push(name.to_owned());
                 }
             }
+            let unopened = said("  game file missing, damaged or not opened: ").map(|l| {
+                use larp_core::lastfile::{NONE_SINCE, OPENED_LINE, REFUSED_LINE};
+                let file = l.split(" (").next().unwrap_or(l);
+                if file != "*.rpf" {
+                    return Unopened::This(file.to_owned());
+                }
+                // Only the game's own: one of a mod's that is not there stops nothing. The name goes up to the last bracket,
+                // without the `.\` the game may write in its paths.
+                let plain = |name: &str| name.split('\\').filter(|part| *part != ".").collect::<Vec<_>>().join("\\");
+                let own = |l: &str| l.rsplit_once(" (").map(|(name, _)| plain(name)).filter(|name| crate::gamefiles::known(name));
+                match said(REFUSED_LINE).filter(|l| l.ends_with(NONE_SINCE)).and_then(own) {
+                    Some(refused) => Unopened::This(refused),
+                    None => said(OPENED_LINE).and_then(own).map_or(Unopened::Unknown, Unopened::Perhaps),
+                }
+            });
             let limit = |l: &str| l.split_once(larp_core::refused::MEMORY_LIMIT)?.1.split(' ').next()?.parse().ok();
             let memory = said(larp_core::refused::MEMORY_LINE).and_then(limit);
             let foreign = said("  another program's file: ").map(str::to_owned);
             let next = said("  next start: ").and_then(|n| n.split_once(':')).map(|(word, _)| word.to_owned());
-            return Some(Crash { when, what: lines.get(i + 1).map_or(String::new(), |l| l.trim().to_owned()), files, memory, foreign, next });
+            return Some(Crash { when, what: lines.get(i + 1).map_or(String::new(), |l| l.trim().to_owned()), files, unopened, memory, foreign, next });
         }
     }
     None
@@ -669,7 +701,7 @@ mod tests {
     #[test]
     fn the_newest_crash_of_a_log() {
         let text = "unix time 100, process 1\nlarp: old\nunix time 200, process 2\nlarp: host GPU failure: device removed\n";
-        assert_eq!(newest_in(text), Some(Crash { when: 200, what: "larp: host GPU failure: device removed".into(), files: Vec::new(), memory: None, foreign: None, next: None }));
+        assert_eq!(newest_in(text), Some(Crash { when: 200, what: "larp: host GPU failure: device removed".into(), files: Vec::new(), unopened: None, memory: None, foreign: None, next: None }));
         let text = "unix time 200, process 2\nlarp: host GPU failure: device removed\n  next start: copies: LumeGX copies another way\n  card marks: x\n";
         assert_eq!(newest_in(text).unwrap().next.as_deref(), Some("copies"));
         let text = "unix time 100, process 1\nlarp: unhandled exception 0x80000003 at x\n  #0  x\n  damaged game file: data\\ttdb\\x (1).ttpf (at 5)\n  damaged game file: b (at 9)\n";
@@ -677,6 +709,24 @@ mod tests {
         // An older record's files are not the newest one's.
         let text = "unix time 100, process 1\nlarp: x\n  damaged game file: a (at 5)\nunix time 200, process 1\nlarp: y\n  damaged game file: b (at 9)\n";
         assert_eq!(newest_in(text).unwrap().files, ["b"]);
+        let stop = "unix time 100, process 1\nlarp: unhandled exception 0x80000003 at x\n  game file missing, damaged or not opened: *.rpf (one of those)\n  the game stopped itself\n";
+        assert_eq!(newest_in(stop).unwrap().unopened, Some(Unopened::Unknown));
+        let refused = format!("{stop}  game archive opened last: levels.rpf (0.1 s before)\n  game archive not opened: Packs.rpf (Windows' error 32: another program holds it; 0.0 s before; none opened since)\n");
+        let this = |file: &str| Some(Unopened::This(file.to_owned()));
+        assert_eq!(newest_in(&refused).unwrap().unopened, this("Packs.rpf"));
+        for (written, file) in [(".\\Packs.rpf", "Packs.rpf"), ("pack\\.\\story000\\story000.rpf", "pack\\story000\\story000.rpf")] {
+            assert_eq!(newest_in(&refused.replace("Packs.rpf", written)).unwrap().unopened, this(file));
+        }
+        // Refused, then another opened: the refused one did not stop the game.
+        let first = Some(Unopened::Perhaps("levels.rpf".to_owned()));
+        assert_eq!(newest_in(&refused.replace("; none opened since", "")).unwrap().unopened, first);
+        // Refused last, but not the game's own; then neither is.
+        let other = refused.replace("Packs.rpf", "mods\\a (1).rpf");
+        assert_eq!(newest_in(&other).unwrap().unopened, first);
+        assert_eq!(newest_in(&other.replace("levels.rpf", "b.rpf")).unwrap().unopened, Some(Unopened::Unknown));
+        assert_eq!(newest_in(&refused.replace("*.rpf", "appdata0.rpf")).unwrap().unopened, this("appdata0.rpf"));
+        // Of another crash the archives' names alone say nothing.
+        assert_eq!(newest_in("unix time 100, process 1\nlarp: x\n  game archive not opened: a.rpf (Windows' error 2; 9.0 s before)\n").unwrap().unopened, None);
         let text = "unix time 100, process 1\nlarp: unhandled exception 0xc0000005 at x (write 0x0)\n  #0  x\n  Windows was out of memory: it refused some 41.4 s before, with 7 MB of commit left; now 89 MB of a limit of 16306 MB (RAM and page file)\n";
         assert_eq!(newest_in(text).unwrap().memory, Some(16_306));
         let text = "unix time 100, process 1\nlarp: unhandled exception 0xc0000005 at x\n  #0  x\n  another program's file: a mod.dll\n";
@@ -684,7 +734,7 @@ mod tests {
         // The short form, of a report that failed itself (`larp_loader`'s `crash::first`).
         let text = "unix time 400, process 9, LumeGX 1.0.15 (commit 0123456789ab), run r\nlarp: unhandled exception 0xc0000005 at larp.exe+0x1f (read 0x18: thread 77)\n  the report of it failed itself: 0xc0000005 at larp.exe+0x2 (read 0x28: thread 77)\n";
         let what = "larp: unhandled exception 0xc0000005 at larp.exe+0x1f (read 0x18: thread 77)".to_owned();
-        assert_eq!(newest_in(text), Some(Crash { when: 400, what, files: Vec::new(), memory: None, foreign: None, next: None }));
+        assert_eq!(newest_in(text), Some(Crash { when: 400, what, files: Vec::new(), unopened: None, memory: None, foreign: None, next: None }));
         assert!(is_gpu_crash("larp: host GPU failure: device removed after 1 submissions"));
         assert!(is_gpu_crash("A instância (0x887A0005)"));
         assert!(!is_gpu_crash("larp: unhandled exception 0xc0000005"));
@@ -746,7 +796,7 @@ mod tests {
 
     #[test]
     fn a_crash_report_fills_the_form() {
-        let c = Crash { when: 0, what: "larp: unhandled exception 0x80000003".into(), files: Vec::new(), memory: None, foreign: None, next: None };
+        let c = Crash { when: 0, what: "larp: unhandled exception 0x80000003".into(), files: Vec::new(), unopened: None, memory: None, foreign: None, next: None };
         let url = report(Some((&c, "08/12/2026 12:00")), "1.5.6", "AMD Radeon RX 7800 XT, 16 GB", "32 GB, Windows 11 24H2 (26100)", "").url;
         assert!(url.starts_with("https://github.com/gabztoo/LumeGX-RDNA1/issues/new?template=bug_report.yml&title=%5BBug%5D%20Crash%3A%20unhandled%20exception%200x80000003&what="));
         assert!(url.contains("%60%60%60%0Alarp%3A%20unhandled%20exception%200x80000003%0A%60%60%60"));
@@ -768,7 +818,7 @@ mod tests {
         let long = "a very long name ".repeat(60);
         for what in [line("The GPU will not respond to more commands"), line(&"ГПУ не отвечает 応答しません ".repeat(80)), "x".repeat(20_000)] {
             assert!(what.len() > 8_000);
-            let c = Crash { when: 0, what, files: Vec::new(), memory: None, foreign: None, next: None };
+            let c = Crash { when: 0, what, files: Vec::new(), unopened: None, memory: None, foreign: None, next: None };
             let url = report(Some((&c, "24/12/2026 19:46")), "1.0.15", "AMD Radeon RX 5600 XT, 6 GB", &long, &long).url;
             assert!(url.len() <= LINK_MOST, "{}", url.len());
             assert!(url.contains("Cut%20here%20for%20the%20link") && url.contains("What%20I%20was%20doing") && url.contains("&version=1.0.15&card="), "{url}");
@@ -776,7 +826,7 @@ mod tests {
         assert_eq!(cut_at_word("one two three", 9), ("one two", true));
         assert_eq!(cut_at_word("one two", 7), ("one two", false));
         // A short one is whole, with no word about a cut.
-        let c = Crash { when: 0, what: "larp: unhandled exception 0xc0000005 at x (read 0x0: nothing mapped there)".into(), files: Vec::new(), memory: None, foreign: None, next: None };
+        let c = Crash { when: 0, what: "larp: unhandled exception 0xc0000005 at x (read 0x0: nothing mapped there)".into(), files: Vec::new(), unopened: None, memory: None, foreign: None, next: None };
         assert!(!report(Some((&c, "now")), "1.0.15", "", "", "").url.contains("Cut%20here"));
     }
 
@@ -784,7 +834,7 @@ mod tests {
     #[test]
     fn a_link_windows_refuses_is_tried_short_and_then_shown() {
         for what in ["larp: host GPU failure: a list stopped at command 66 ".repeat(200), "応答しません ГПУ ".repeat(2_000)] {
-            let c = Crash { when: 0, what, files: Vec::new(), memory: None, foreign: None, next: None };
+            let c = Crash { when: 0, what, files: Vec::new(), unopened: None, memory: None, foreign: None, next: None };
             let wide = "名前".repeat(400);
             let r = report(Some((&c, "24/12/2026 19:46")), "1.0.15", &wide, &wide, &wide);
             assert!(r.short.len() <= SHORT_MOST && r.url.len() <= LINK_MOST && r.short.len() < r.url.len(), "{} {}", r.short.len(), r.url.len());

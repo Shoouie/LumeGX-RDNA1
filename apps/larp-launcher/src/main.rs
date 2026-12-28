@@ -148,7 +148,7 @@ fn play_now(root: &paths::Root) -> Option<i32> {
     play::sync_from_game(&mut s, Some(layer));
     let ready = paths::game_exe(s.get("game_dir")) == paths::GameExe::Ok
         && !paths::graphics_textures_bad(s.get("game_dir"))
-        && !gamefiles::asks(&gamefiles::bad(s.get("game_dir")), s.get("files_seen"))
+        && !gamefiles::asks(&gamefiles::bad(s.get("game_dir")), s.get("files_seen"), services::stopped_for_a_file(Some(layer)), s.get("files_stop"))
         && play::has_agility(Some(layer))
         && std::env::current_exe().is_ok_and(|me| recovery::two_releases(root, &me).is_none())
         && !paths::game_running()

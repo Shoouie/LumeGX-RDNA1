@@ -1704,6 +1704,7 @@ fn start_from(s: &mut Settings, layer: &Layer, extension: bool) -> anyhow::Resul
     let mut err = std::fs::File::create(logs.join("play.log"))?;
     // What was chosen, at the head of the log; the game writes on behind it.
     let _ = std::io::Write::write_fmt(&mut err, format_args!("{}\n", disclosure(s, layer)));
+    let _ = std::io::Write::write_fmt(&mut err, format_args!("{}\n", crate::gamefiles::note(s.get("game_dir"))));
     if let Some(note) = crate::recovery::build_note(&layer.exe) {
         let _ = std::io::Write::write_fmt(&mut err, format_args!("{note}\n"));
     }

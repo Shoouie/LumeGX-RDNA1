@@ -427,6 +427,10 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 /// do not translate and its picture would stay black.
 fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
     use larp_hle::dlss;
+    // Whatever upscales now: the player can go over to the title's own while it runs.
+    if let Some(mode) = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode) {
+        crate::hooks::own_upscaler_mask_kept(image.base(), &mode);
+    }
     let own_upscaler = || {
         if let Some(mode) = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode)
             && crate::hooks::own_upscaler(image.base(), &mode)

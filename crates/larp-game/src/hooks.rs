@@ -941,6 +941,44 @@ pub struct UpscalerMode {
     /// (`SettingsManager::set_slot`), for a change of the restart list, on
     /// whichever thread made the change.
     pub reset_ask: Function,
+    pub own_mask: OwnUpscalerMask,
+}
+
+/// The mask of marked things (what Focus tints) on the way of the title's own upscaler.
+///
+/// Where the render and the output size differ, both upscalers have the mask written at the render
+/// size, into two textures between. The FidelityFX run then calls `spread`, which makes the mask
+/// there, draws it into the output's two mask textures and ends in `plain`, the mask's history. The
+/// title's own run calls `plain` alone: nothing writes the output's mask. (A Series X has both sizes
+/// the same there, so its mask is written straight to the output's.)
+#[derive(Debug, Clone, Copy)]
+pub struct OwnUpscalerMask {
+    /// The call of `plain(run)` in the title's own upscaler's run.
+    pub site: CallSite,
+    pub plain: usize,
+    /// `spread(run)`, whole: its two calls, the second a jump to `plain`.
+    pub spread: Function,
+    /// The render and the output size, two 32-bit numbers each: what the title compares to choose
+    /// the textures between.
+    pub render: usize,
+    pub output: usize,
+    /// In the run's record: whether there is a mask at all (a byte).
+    pub masked: usize,
+}
+impl OwnUpscalerMask {
+    /// Whether the code is what the table says, by `read` of `len` bytes at an offset: the call goes
+    /// to `plain`, and `spread` ends in it.
+    pub fn holds(&self, read: impl Fn(usize, usize) -> Option<Vec<u8>>) -> bool {
+        let names = |end: usize, d: &[u8]| end as i64 + i64::from(i32::from_le_bytes([d[0], d[1], d[2], d[3]]));
+        let (site, entry) = (&self.site.bytes, self.spread.entry);
+        let Some(tail) = entry.len().checked_sub(5) else { return false };
+        read(self.site.rva, 5).as_deref() == Some(&site[..])
+            && read(self.spread.rva, entry.len()).as_deref() == Some(entry)
+            && site[0] == 0xE8
+            && names(self.site.rva + 5, &site[1..]) == self.plain as i64
+            && entry[tail] == 0xE9
+            && names(self.spread.rva + entry.len(), &entry[tail + 1..]) == self.plain as i64
+    }
 }
 
 /// The textures the card writes and the title's CPU reads by address
@@ -2702,6 +2740,23 @@ const HOOKS: &[Hooks] = &[Hooks {
         reset_request: 0x75D_E420,
         // The whole of it but the return: mov byte [rip+...], 1.
         reset_ask: Function { rva: 0x247_3670, entry: &[0xC6, 0x05, 0xA9, 0xAD, 0x16, 0x05, 0x01], rip_relative: &[2] },
+        own_mask: OwnUpscalerMask {
+            site: CallSite { rva: 0x28F_3B30, bytes: [0xE8, 0x2B, 0xD8, 0xFF, 0xFF] },
+            plain: 0x28F_1360,
+            spread: Function {
+                rva: 0x28F_0D50,
+                // The whole of it: push rsi; sub rsp, 20h; mov rsi, rcx; call; mov rcx, rsi;
+                // add rsp, 20h; pop rsi; jmp title+0x28F_1360.
+                entry: &[
+                    0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0xE8, 0x13, 0x00, 0x00, 0x00, 0x48, 0x89, 0xF1, 0x48, 0x83,
+                    0xC4, 0x20, 0x5E, 0xE9, 0xF6, 0x05, 0x00, 0x00,
+                ],
+                rip_relative: &[],
+            },
+            render: 0x99F_ECF8,
+            output: 0x8FD_C558,
+            masked: 96,
+        },
     }),
     // sub rsp, 28h; mov dl, 1.
     bvh_alloc: Some(Function { rva: 0x56A_BF90, entry: &[0x48, 0x83, 0xEC, 0x28, 0xB2, 0x01], rip_relative: &[] }),

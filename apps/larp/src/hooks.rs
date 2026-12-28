@@ -2361,6 +2361,92 @@ pub fn own_upscaler(base: usize, mode: &larp_game::hooks::UpscalerMode) -> bool 
     }
 }
 
+/// Where [`own_upscaler_mask`] finds the title's two functions and its two sizes.
+struct OwnMask {
+    plain: usize,
+    spread: usize,
+    render: usize,
+    output: usize,
+    masked: usize,
+}
+static OWN_MASK: std::sync::OnceLock<OwnMask> = std::sync::OnceLock::new();
+
+/// Whether the mask must be drawn to the output's size: there is one, and it was made at another.
+fn mask_to_spread(masked: bool, render: [u32; 2], output: [u32; 2]) -> bool {
+    masked && render != output
+}
+
+/// In place of the title's own upscaler's call for the mask of marked things
+/// (`larp_game::hooks::OwnUpscalerMask`): where the picture is upscaled, the function the title's
+/// FidelityFX run calls there, which also brings the mask to the output's size; else the title's own.
+extern "system" fn own_upscaler_mask(run: usize) -> usize {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    let m = OWN_MASK.get().expect("set before the call was changed");
+    // SAFETY: the run's record, the title's for this call; its two sizes in its mapped image, which
+    // it compares itself for the same choice.
+    let (masked, render, output) = unsafe {
+        (
+            ((run + m.masked) as *const u8).read() == 1,
+            (m.render as *const [u32; 2]).read_volatile(),
+            (m.output as *const [u32; 2]).read_volatile(),
+        )
+    };
+    let spread = mask_to_spread(masked, render, output);
+    if spread {
+        SAID.call_once(|| {
+            tracing::info!(?render, ?output, "upscaler: the title's own; the mask Focus tints by is brought to the output's size");
+        });
+    }
+    // SAFETY: two functions of this exact image (compared before the call was changed), each taking
+    // the run's record; the second ends in the first.
+    let f: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(if spread { m.spread } else { m.plain }) };
+    f(run)
+}
+
+/// Changes the title's own upscaler's call for the mask of marked things in the image at `base`
+/// ([`own_upscaler_mask`]), for `LARP_OWN_UPSCALER_MASK=1`: without it Focus tints nothing where
+/// that upscaler enlarges the picture, as it does on a Series S. Call before the title runs.
+pub fn own_upscaler_mask_kept(base: usize, mode: &larp_game::hooks::UpscalerMode) {
+    if !std::env::var("LARP_OWN_UPSCALER_MASK").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    let m = &mode.own_mask;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`.
+    let read = |at: usize, len: usize| Some(unsafe { std::slice::from_raw_parts((base + at) as *const u8, len) }.to_vec());
+    if !m.holds(read) {
+        tracing::warn!("hook: the own upscaler's mask call at title+{:#x} is not the code the table names; left alone", m.site.rva);
+        return;
+    }
+    let _ = OWN_MASK.set(OwnMask {
+        plain: base + m.plain,
+        spread: base + m.spread.rva,
+        render: base + m.render,
+        output: base + m.output,
+        masked: m.masked,
+    });
+    // SAFETY: a direct call of this exact image, compared above; the hook has the called function's
+    // signature; no title code runs yet.
+    match unsafe { larp_loader::call_site(base + m.site.rva, &m.site.bytes, own_upscaler_mask as *const () as usize) } {
+        Ok(()) => tracing::debug!("hook: the own upscaler's mask call at title+{:#x} (LARP_OWN_UPSCALER_MASK)", m.site.rva),
+        Err(e) => tracing::warn!("hook: the own upscaler's mask call at title+{:#x} not changed: {e}", m.site.rva),
+    }
+}
+
+#[cfg(test)]
+mod own_mask_tests {
+    use super::*;
+
+    /// The mask is drawn larger only where there is one and the sizes differ, on either side.
+    #[test]
+    fn a_mask_is_spread_only_where_the_picture_is_upscaled() {
+        let (small, full) = ([1280, 720], [1920, 1080]);
+        assert!(mask_to_spread(true, small, full));
+        assert!(mask_to_spread(true, [1920, 720], full) && mask_to_spread(true, [1280, 1080], full));
+        assert!(!mask_to_spread(true, small, small));
+        assert!(!mask_to_spread(false, small, full));
+    }
+}
+
 /// The title's viewport records, as addresses ([`camera_source`]).
 static VIEWPORTS: std::sync::OnceLock<(larp_game::hooks::Viewports, usize, u32)> = std::sync::OnceLock::new();
 

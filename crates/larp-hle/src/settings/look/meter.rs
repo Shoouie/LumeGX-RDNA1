@@ -46,18 +46,11 @@ struct Memory {
 }
 
 fn memory(s: &State, item: &Item) -> Memory {
-    let line = |line| Memory { line: Some(line), ..Memory::default() };
-    let &Item::Opt(o) = item else { return line("look.vram.start") };
+    let &Item::Opt(o) = item else { return Memory::default() };
     let opt = &s.opts[o];
-    if opt.env.is_some() {
-        return Memory::default();
-    }
-    if matches!(opt.when(s.live), When::Start(_)) {
-        return line("look.vram.start");
-    }
     let key = opt.def.key;
-    if vram::streamed(key) {
-        return line("look.vram.streamed");
+    if opt.env.is_some() || matches!(opt.when(s.live), When::Start(_)) || vram::streamed(key) {
+        return Memory::default();
     }
     let context = vram::context(s, key);
     let names: Vec<Option<String>> = picks(opt).iter().map(|&p| vram::name(opt, p)).collect();
@@ -73,12 +66,12 @@ fn memory(s: &State, item: &Item) -> Memory {
         .collect();
     let (measuring, dropped) = vram::under_way(key);
     let any = known.iter().any(Option::is_some);
-    let line = Some(match () {
-        () if measuring => "look.vram.measuring",
-        () if dropped => "look.vram.again",
-        () if any && !slider => "look.vram.known",
-        () => "look.vram.none",
-    });
+    let line = match () {
+        () if measuring => Some("look.vram.measuring"),
+        () if dropped => Some("look.vram.again"),
+        () if any && !slider => Some("look.vram.known"),
+        () => None,
+    };
     if slider {
         let totals = if measuring || dropped { Vec::new() } else { known.iter().map(|f| f.map(vram::text)).collect() };
         return Memory { line, totals, figures: Vec::new() };
@@ -150,12 +143,15 @@ fn arrow(c: &mut Canvas, geo: Geo, x: f32, y: f32, than_default: Ordering) {
 
 /// `text`'s font at `px` of the reference, smaller where `room` asks for it.
 fn font_for(c: &mut Canvas, geo: Geo, text: &str, px: f32, room: f32) -> Font {
-    let font = (BODY_FACE, geo.px(px), 400);
-    let width = c.width(text, font);
-    if width <= room { font } else { (BODY_FACE, ((font.1 as f32 * room / width).floor() as u32).saturating_sub(1).max(8), 400) }
+    c.fit_font(text, (BODY_FACE, geo.px(px), 400), room)
 }
 
 impl Impacts {
+    #[cfg(test)]
+    pub(super) fn has_meter(&self) -> bool {
+        self.picked.is_some()
+    }
+
     /// The mark of the list's line `line` after its name, which ends at `x`, where there is room for it before
     /// `end`. Where the name and its mark end.
     pub(super) fn draw_mark(&self, c: &mut Canvas, geo: Geo, line: usize, x: f32, mid: f32, end: f32) -> f32 {
@@ -203,9 +199,14 @@ impl Impacts {
             Weight::High => "look.impact.high",
         });
         let left = geo.x(x0 + step * 3.0 + 10.0);
-        let strong = (BODY_FACE, geo.px(23.0), 600);
+        let comparison = m.values.get(choosing.unwrap_or(m.now)).copied().flatten();
+        let mut strong = (BODY_FACE, geo.px(23.0), 600);
+        if comparison.is_some() {
+            // Leave half the remaining line for the comparison and its arrow.
+            strong = c.fit_font(word, strong, (geo.x(x1) - left - geo.s(44.0)) / 2.0);
+        }
         c.text(left, mid, word, strong, if m.impact.weight == Weight::Unmeasured { SUB } else { TEXT });
-        if let Some(than) = m.values.get(choosing.unwrap_or(m.now)).copied().flatten() {
+        if let Some(than) = comparison {
             let text = t(match than {
                 Ordering::Less => "look.impact.lighter",
                 Ordering::Greater => "look.impact.heavier",
@@ -222,15 +223,23 @@ impl Impacts {
             c.text(at, mid, text, font, rgb);
             arrow(c, geo, at - geo.s(16.0), mid, than);
         }
-        // The card's memory: what the figures are, or why there are none.
-        let Some(line) = m.memory.line else { return 88.0 };
-        let total = m.memory.totals.get(choosing.unwrap_or(m.now)).and_then(Option::as_ref);
-        let text = total.map_or_else(|| t(line).to_owned(), |mb| larp_core::i18n::format("look.vram.total", &[mb]));
-        let font = (BODY_FACE, geo.px(21.0), 400);
+        // The estimate compares fixed endpoints. Only the next line follows the player's choices.
         let mut high = 78.0;
-        for l in c.wrap(&text, font, geo.s(x1 - x0)) {
-            c.text(geo.x(x0), geo.y(y + high), &l, font, if total.is_some() { TEXT } else { SUB });
+        if let Some((key, figures)) = m.impact.estimate {
+            let args: Vec<&dyn std::fmt::Display> = figures.iter().map(|n| n as &dyn std::fmt::Display).collect();
+            let text = larp_core::i18n::format(key, &args);
+            let font = font_for(c, geo, &text, 21.0, geo.s(x1 - x0));
+            c.text(geo.x(x0), geo.y(y + high), &text, font, SUB);
             high += (27.0 * geo.text).max(28.0);
+        }
+        let total = m.memory.totals.get(choosing.unwrap_or(m.now)).and_then(Option::as_ref);
+        let text = total.map(|mb| larp_core::i18n::format("look.vram.total", &[mb])).or_else(|| m.memory.line.map(|key| t(key).to_owned()));
+        if let Some(text) = text {
+            let font = (BODY_FACE, geo.px(21.0), 400);
+            for l in c.wrap(&text, font, geo.s(x1 - x0)) {
+                c.text(geo.x(x0), geo.y(y + high), &l, font, if total.is_some() { TEXT } else { SUB });
+                high += (27.0 * geo.text).max(28.0);
+            }
         }
         high + 10.0
     }
@@ -262,6 +271,24 @@ impl Impacts {
 mod tests {
     use super::super::tests::{RATES, layout_faults};
     use super::*;
+
+    #[test]
+    fn estimates_have_translations_and_use_every_figure() {
+        let _one = RATES.lock().unwrap_or_else(|e| e.into_inner());
+        for lang in ["en", "de", "es", "fr", "pl", "pt-BR", "tr", "zh-CN", "zh-TW"] {
+            larp_core::i18n::initialize(Some(lang));
+            for x in impact::IMPACTS.iter().chain(impact::START_IMPACTS) {
+                if let Some((key, figures)) = x.estimate {
+                    let template = t(key);
+                    assert_eq!(template.matches('{').count(), figures.len(), "{lang} {key}");
+                    for i in 0..figures.len() {
+                        assert!(template.contains(&format!("{{{i}}}")), "{lang} {key}");
+                    }
+                }
+            }
+        }
+        larp_core::i18n::initialize(Some("en"));
+    }
 
     /// The state with the option `key` at `choice` (none: its default) and its row picked.
     fn picked(key: &str, choice: Option<&str>, text: &str) -> State {
@@ -321,16 +348,32 @@ mod tests {
         for lang in ["en", "de", "es", "fr", "pl", "pt-BR", "tr", "zh-CN", "zh-TW"] {
             larp_core::i18n::initialize(Some(lang));
             for text in ["small", "xlarge"] {
-                for (key, choice) in [("draw_scale", "60%"), ("upscaler_mode", "native"), ("upscaler_sharpening", "2"), ("reflection_quality", "low"), ("field_of_view", "130%"), ("local_shadow_quality", "medium")] {
-                    let mut s = if key == "local_shadow_quality" { measured(text) } else { picked(key, Some(choice), text) };
-                    s.live = true;
-                    for choosing in [None, Some(0)] {
-                        s.menu.look.choosing = choosing;
-                        let v = view(&s);
-                        for (w, h) in [(1024, 768), (1280, 720), (1920, 1080), (3440, 1440)] {
-                            // (The buttons at the foot are not the meter's.)
-                            let foot = |f: &String| v.words.buttons.iter().any(|(word, _)| f.contains(word.as_str()));
-                            faults.extend(layout_faults(&v, w, h).into_iter().filter(|f| !foot(f)).map(|f| format!("{lang} {text} {w}x{h} {key}: {f}")));
+                let mut s = measured(text);
+                let tabs = tabs(&s);
+                for (tab, page) in tabs.iter().enumerate() {
+                    for (at, item) in rows(page).iter().enumerate() {
+                        let Some(impact) = impact_of(&s, item) else { continue };
+                        let key = match *item {
+                            Item::Opt(o) => s.opts[o].def.key,
+                            _ => impact.key,
+                        };
+                        s.menu.look.tab = tab;
+                        s.menu.look.row[tab] = at;
+                        for choosing in [None, Some(0)] {
+                            if choosing.is_some() && impact.order == impact::Order::Unknown {
+                                continue;
+                            }
+                            s.menu.look.choosing = choosing;
+                            let mut v = view(&s);
+                            // The test host defaults to tracing rays. Exercise the logged estimates too.
+                            if let Some(plain) = impact::of(key, false) {
+                                v.impact.picked.as_mut().unwrap().impact = *plain;
+                            }
+                            for (w, h) in [(1024, 768), (1280, 720), (1920, 1080), (3440, 1440)] {
+                                // (The buttons at the foot are not the meter's.)
+                                let foot = |f: &String| v.words.buttons.iter().any(|(word, _)| f.contains(word.as_str()));
+                                faults.extend(layout_faults(&v, w, h).into_iter().filter(|f| !foot(f)).map(|f| format!("{lang} {text} {w}x{h} {key}: {f}")));
+                            }
                         }
                     }
                 }
@@ -350,7 +393,7 @@ mod tests {
         s
     }
 
-    /// Only what was measured has a figure, against the value the option has; the others say why there is none.
+    /// Only what was measured has a figure, against the value the option has; idle rows have no memory line.
     #[test]
     fn the_memory_is_what_was_measured() {
         let memory = |s: &State| view(s).impact.picked.unwrap().memory;
@@ -365,10 +408,10 @@ mod tests {
             assert!(m.figures.iter().all(Option::is_none), "{key}");
             m.line
         };
-        assert_eq!(line("texture_detail", true), Some("look.vram.streamed"));
-        assert_eq!(line("resolution", true), Some("look.vram.start"));
-        assert_eq!(line("water_quality", true), Some("look.vram.none"));
-        assert_eq!(line("water_quality", false), Some("look.vram.start"));
+        assert_eq!(line("texture_detail", true), None);
+        assert_eq!(line("resolution", true), None);
+        assert_eq!(line("water_quality", true), None);
+        assert_eq!(line("water_quality", false), None);
     }
 
     /// Pictures of rows with a meter, as .ppm files in the folder `LARP_MENU_METERS`.

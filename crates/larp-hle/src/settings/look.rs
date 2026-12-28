@@ -1836,6 +1836,14 @@ impl Canvas {
         size.cx as f32
     }
 
+    /// Keep a single line within its column, shrinking only when necessary.
+    fn fit_font(&mut self, text: &str, mut font: Font, room: f32) -> Font {
+        while font.1 > 8 && self.width(text, font) > room {
+            font.1 -= 1;
+        }
+        font
+    }
+
     /// Text at `x` with its middle at `mid`.
     pub(super) fn text(&mut self, x: f32, mid: f32, text: &str, font: Font, (r, g, b): Rgb) {
         if self.audit.is_some() {
@@ -2226,7 +2234,6 @@ fn paint_with(
     let heading_font = (HEAD_FACE, geo.px(35.0), 400);
     let label_font = (BODY_FACE, geo.px(24.0), 400);
     let help_font = (BODY_FACE, geo.px(25.0), 400);
-    let help_strong = (BODY_FACE, geo.px(25.0), 600);
 
     // The title and the tabs.
     c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px_head(37.0), 400), TEXT);
@@ -2434,59 +2441,70 @@ fn paint_with(
     // then the text 39 a line.
     let (hx0, hx1): (f32, f32) = (1182.0, 1869.0);
     let mut hy = top;
-    c.text(geo.x(hx0), geo.y(hy + 35.0), &v.help_title, heading_font, TEXT);
+    let width = geo.s(hx1 - hx0);
+    let title_font = c.fit_font(&v.help_title, heading_font, width);
+    c.text(geo.x(hx0), geo.y(hy + 35.0), &v.help_title, title_font, TEXT);
     c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + line_t, ACCENT, 0.9, true);
     hy += 109.0;
     hy += v.impact.draw_meter(&mut c, geo, (hx0, hx1), hy, v.choosing);
-    let step = 39.0;
-    for l in c.wrap(&v.help_text, help_font, geo.s(hx1 - hx0)) {
-        c.text(geo.x(hx0), geo.y(hy), &l, help_font, TEXT);
+    // Reserve space for every value and note before drawing. Tighten leading first, then
+    // reduce the body font only if long translations would push lines below the panel.
+    let mut body = help_font;
+    let values = if v.options.len() > 1 { v.options.len() + 1 } else { 0 };
+    let (help, notes, step) = loop {
+        let help = c.wrap(&v.help_text, body, width);
+        let mut notes = Vec::new();
+        let warn_font = (BODY_FACE, geo.px(23.0).min(body.1), 400);
+        for note in &v.notes {
+            let (warn, plain) = note.split_once('\t').unwrap_or((note.as_str(), ""));
+            for (part, ink, f) in [(warn, NOTE, warn_font), (plain, TEXT, body)] {
+                notes.extend(c.wrap(part, f, width).into_iter().map(|line| (line, ink, f)));
+            }
+        }
+        let gaps = (help.len() + values + notes.len()).saturating_sub(1).max(1);
+        let step = ((976.0 - hy - 36.0) / gaps as f32).min(39.0);
+        if step * k >= body.1 as f32 * 1.08 || body.1 <= 8 {
+            break (help, notes, step);
+        }
+        body.1 -= 1;
+    };
+    for l in help {
+        c.text(geo.x(hx0), geo.y(hy), &l, body, TEXT);
         hy += step;
     }
-    if v.options.len() > 1 {
+    if values > 0 {
+        let strong = (BODY_FACE, body.1, 600);
         hy += 18.0;
-        c.text(geo.x(hx0), geo.y(hy), &v.words.options, help_strong, TEXT);
-        hy += 40.0;
-        // Many values stand closer together, as far as their letters let them.
-        let gap = ((976.0 - hy) / (v.options.len() - 1) as f32).clamp((26.0 * geo.text).min(38.0), 38.0);
+        c.text(geo.x(hx0), geo.y(hy), &v.words.options, strong, TEXT);
+        hy += step;
+        let gap = step.min(38.0);
         let half = gap / 2.0;
         for (n, (o, current)) in v.options.iter().enumerate() {
-            if hy > 976.5 {
-                break;
-            }
             if v.choosing == Some(n) {
                 c.gradient(geo.x(hx0), geo.y(hy - half), geo.x(hx1), geo.y(hy + half), PICKED_LEFT, PICKED_RIGHT);
                 c.rect(geo.x(hx0), geo.y(hy - half), geo.x(hx0 + 6.0), geo.y(hy + half), ACCENT, 1.0, true);
             }
             v.impact.draw_value(&mut c, geo, n, geo.x(hx0 + 13.0), geo.y(hy));
-            // A long name goes on in the next line, not past the edge.
-            let (f, ink) = if *current { (help_strong, TEXT) } else { (help_font, if v.choosing == Some(n) { TEXT } else { SUB }) };
+            let (f, ink) = if *current { (strong, TEXT) } else { (body, if v.choosing == Some(n) { TEXT } else { SUB }) };
             let from = hy - half;
             let room = v.impact.draw_figure(&mut c, geo, n, hx1, geo.y(hy));
-            for l in c.wrap(o, f, geo.s(hx1 - hx0 - 26.0) - room) {
-                c.text(geo.x(hx0 + 26.0), geo.y(hy), &l, f, ink);
-                hy += gap;
-            }
+            let f = c.fit_font(o, f, geo.s(hx1 - hx0 - 26.0) - room);
+            c.text(geo.x(hx0 + 26.0), geo.y(hy), o, f, ink);
+            hy += gap;
             if v.pressable {
                 c.parts.push(((geo.x(hx0), geo.y(from), geo.x(hx1), geo.y(hy - half)), Hit::Value(n)));
             }
         }
     }
-    if !v.notes.is_empty() {
-        hy += 18.0;
-        for note in &v.notes {
-            // A line after a tab: plain help under the note, in the text's colour.
-            let (warn, plain) = note.split_once('\t').unwrap_or((note.as_str(), ""));
-            for (part, ink, f) in [(warn, NOTE, (BODY_FACE, geo.px(23.0), 400)), (plain, TEXT, help_font)] {
-                for l in c.wrap(part, f, geo.s(hx1 - hx0)) {
-                    if hy > 990.0 {
-                        break;
-                    }
-                    c.text(geo.x(hx0), geo.y(hy), &l, f, ink);
-                    hy += step;
-                }
-            }
-        }
+    hy += 18.0;
+    for (line, ink, f) in notes {
+        c.text(geo.x(hx0), geo.y(hy), &line, f, ink);
+        hy += step;
+    }
+
+    #[cfg(test)]
+    if audit && v.impact.has_meter() {
+        assert!(hy - step <= 996.0, "help runs past the panel: {}", v.help_title);
     }
 
     // The foot: what the menu says, and the buttons.

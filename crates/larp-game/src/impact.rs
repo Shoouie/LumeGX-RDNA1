@@ -16,8 +16,8 @@
 //! Changes put back came out at -0.3 %. It does not see the processor's time, and options that only cost near
 //! water or a mirror are left as not measured.
 //!
-//! No figure is shown to the player. An option of the title's graphics with no line here counts as
-//! not measured ([`UNKNOWN`]).
+//! The meter gives rounded estimates with their comparisons. Omit differences whose range
+//! crosses zero, and keep whole-frame timings distinct from GPU time. Missing options are unmeasured.
 
 use std::cmp::Ordering;
 
@@ -66,10 +66,12 @@ pub struct Impact {
     /// What it mainly loads: `GPU`, `CPU`, `VRAM`.
     pub loads: &'static [&'static str],
     pub order: Order,
+    /// Localized comparison and its figures, independent of the overall weight and the PC's own readings.
+    pub estimate: Option<(&'static str, &'static [&'static str])>,
 }
 
 const fn i(key: &'static str, weight: Weight, loads: &'static [&'static str], order: Order) -> Impact {
-    Impact { key, weight, loads, order }
+    Impact { key, weight, loads, order, estimate: Option::None }
 }
 
 /// A graphics option there is no evidence for.
@@ -95,7 +97,7 @@ pub const IMPACTS: &[Impact] = &[
     // faster"; docs/launcher-profiles.md (what the profiles change first). High for its range, 9 times the pixels
     // from end to end. One step is little where draws are the limit: docs/plano-fps-i3-10105-rx5700xt.md,
     // "Quality e Balanced", 3 to 5 % of a frame at like draw counts, in scenes that were not the same.
-    i("upscaler_mode", High, GPU_VRAM, Listed(&["ultra performance", "performance", "balanced", "quality", "native"])),
+    i("upscaler_mode", High, GPU_VRAM, Listed(&["ultra performance", "performance", "balanced", "quality", "native"])).estimate("look.impact.mode", &["3–5"]),
     // locales, setting.scaling_mode.about: "Lower is faster and softer"; the render size, as above.
     i("scaling_mode", High, GPU, Rising),
     // docs/environment-variables.md, LARP_SHARPENING: above 1 a second pass takes a copy of the picture and "a
@@ -103,7 +105,7 @@ pub const IMPACTS: &[Impact] = &[
     i("upscaler_sharpening", Low, GPU, Above(1.0)),
     // CHANGELOG, "Crowd, traffic and draw distance in F10": on the RX 5700 XT the frame grows some 10 ms
     // per thousand draws "on the CPU and the card alike", so fewer things on screen is "the largest lever left".
-    i("draw_scale", High, CPU_GPU, Rising),
+    i("draw_scale", High, CPU_GPU, Rising).estimate("look.impact.draws", &["10"]),
     // Their `about` ("to reduce AI, skinning, and draw CPU load in busy areas"; "simulation and draw CPU load") and
     // the same CHANGELOG entry. Medium: only where people or cars are, and docs/analise-rx5700xt-interiores.md,
     // "Densidade na copia do save", has no like for like measurement.
@@ -111,22 +113,22 @@ pub const IMPACTS: &[Impact] = &[
     i("traffic_density", Medium, CPU, Rising),
     // Its `about`: a level down takes some three quarters off the nearest textures' memory; docs/faq.md 6;
     // docs/environment-variables.md, LARP_TEXTURE_AUTO (past the card's memory, frames take many times longer).
-    i("texture_detail", High, VRAM, Listed(&["2 levels down", "1 level down", "full"])),
+    i("texture_detail", High, VRAM, Listed(&["2 levels down", "1 level down", "full"])).estimate("look.impact.textures", &["75"]),
     // Its `about` (a limit for the textures' memory). Not offered now.
     i("texture_memory", Unmeasured, VRAM, Unknown),
     // docs/faq.md 6 (off for a full card); crates/larp-gpu/src/dlssfg.rs, `stay_through_reset` (some 200 MB at
     // 1920x1080); CHANGELOG, "Frame generation holds the game up less" (it did cost the game's own frames time).
-    // How two rates compare is not measured.
+    // That 200 MB is for keeping resources across a reset, not for toggling generation or changing rates.
     i("frame_generation", Medium, GPU_VRAM, Least("off")),
     // CHANGELOG, "Simple lighting": in place of the probes' trace and the lighting set. Players' logs: 0.5 % of the
     // card's time (-1.1 to 2.0, 21 PCs).
     i("lighting", Low, GPU, Listed(&["simple", "normal"])),
     // docs/plano-fps-i3-10105-rx5700xt.md, "CompararAntiLag": 0.0025 ms a frame for the call itself; what the driver
     // does besides was not told apart, so no end is called the faster one.
-    i("antilag2", Low, CPU, Unknown),
+    i("antilag2", Low, CPU, Unknown).estimate("look.impact.antilag", &["2.5"]),
     // The distance `draw_scale` scales. docs/plano-fps-i3-10105-rx5700xt.md, "Duas rodadas de LOD": 0.5 to 0.25 took
     // some 380 of 5650 draws and 0.7 ms off, so not high.
-    i("lod_scale", Medium, CPU_GPU, Rising),
+    i("lod_scale", Medium, CPU_GPU, Rising).estimate("look.impact.lod", &["0.7"]),
     // Its `about` and docs/environment-variables.md, LARP_FIELD_OF_VIEW: "A wider view draws more and costs frame
     // rate". Not how much.
     i("field_of_view", Unmeasured, CPU_GPU, Rising),
@@ -142,15 +144,15 @@ pub const IMPACTS: &[Impact] = &[
     i("motion_blur_limit", Unmeasured, &[], Unknown),
     i("motion_blur_scale", Unmeasured, &[], Unknown),
     // Players' logs: off takes some 8 % of the card's time off against FSR (20 PCs) and 14 % against DLSS (11 PCs).
-    i("upscaler", Medium, GPU, Least("off")),
+    i("upscaler", Medium, GPU, Least("off")).estimate("look.impact.upscaler", &["8", "14"]),
     // Players' logs: MVFG against HelixSR 1 % (-5.3 to 3.1, 10 PCs), some 40 MB more for MVFG than for FSR.
-    i("frame_generator", Low, GPU_VRAM, Unknown),
+    i("frame_generator", Low, GPU_VRAM, Unknown).estimate("look.impact.generator", &["40"]),
     // Players' logs, the ultra end against the low one: 7.7 % (1.1 to 16.1, 25 PCs) and 148 MB (65 to 217).
-    i("global_illumination_quality", Medium, GPU_VRAM, Listed(QUALITY)),
+    i("global_illumination_quality", Medium, GPU_VRAM, Listed(QUALITY)).estimate("look.impact.gi", &["8", "150"]),
     // The same: 369 MB (141 to 693, 10 PCs); the card's time 7.2 % but not settled (-0.5 to 26.3, 18 PCs).
-    i("local_shadow_quality", Medium, GPU_VRAM, Listed(QUALITY)),
+    i("local_shadow_quality", Medium, GPU_VRAM, Listed(QUALITY)).estimate("look.impact.shadows", &["370"]),
     // The same: 156 MB (8 to 347, 20 PCs); the card's time 4.1 % but not settled (-0.3 to 13.9, 25 PCs).
-    i("directional_shadow_quality", Medium, GPU_VRAM, Listed(QUALITY)),
+    i("directional_shadow_quality", Medium, GPU_VRAM, Listed(QUALITY)).estimate("look.impact.shadows", &["160"]),
     // Players' logs, low by the rule above; which end is the faster one is within the noise.
     i("taa", Low, GPU, Unknown),
     i("motion_blur", Low, GPU, Unknown),
@@ -164,7 +166,7 @@ pub const IMPACTS: &[Impact] = &[
     i("alpha_transmission", Low, GPU, Unknown),
     i("deepsurface_quality", Low, GPU, Unknown),
     i("tessellation", Low, GPU, Unknown),
-    // Their `about`: "no reader of it was found".
+    // No known reader in the title (also excluded from the modern menu by WITHOUT_READER).
     i("desired_fps", None, &[], Unknown),
     i("graphics_quality_preset", None, &[], Unknown),
     i("texture_quality", None, &[], Unknown),
@@ -180,8 +182,8 @@ pub const START_IMPACTS: &[Impact] = &[
     i("stream_budget", Medium, VRAM, Rising),
     i("card_budget", Unmeasured, VRAM, Rising),
     // docs/environment-variables.md, LARP_FG_PRESENT_QUEUE: 32 MB more at 1080p, about 50 at 4K.
-    i("fg_present_queue", Low, VRAM, Rising),
-    // CHANGELOG, "An open F10 menu costs almost nothing": about 0.1 ms at 4K, the full panel the same way.
+    i("fg_present_queue", Low, VRAM, Rising).estimate("look.impact.queue", &["32", "50"]),
+    // CHANGELOG, "An open F10 menu costs almost nothing": 0.1 ms at 4K was measured for F10, not F9.
     i("perf_overlay", Low, GPU, Least("0")),
 ];
 
@@ -218,6 +220,11 @@ fn number(text: &str) -> Option<f64> {
 }
 
 impl Impact {
+    const fn estimate(mut self, message: &'static str, figures: &'static [&'static str]) -> Self {
+        self.estimate = Some((message, figures));
+        self
+    }
+
     /// How the choice `now` compares with `other`: greater is heavier. None where that is not known.
     pub fn compare(&self, now: &str, other: &str) -> Option<Ordering> {
         if now == other && self.order != Unknown {
@@ -281,6 +288,8 @@ mod tests {
         for (key, plain, traced) in [("lighting", Low, Medium), ("global_illumination_quality", Medium, Unmeasured), ("reflection_quality", Low, Unmeasured), ("upscaler", Medium, Medium)] {
             assert_eq!((of(key, false).unwrap().weight, of(key, true).unwrap().weight), (plain, traced), "{key}");
         }
+        assert!(of("global_illumination_quality", true).unwrap().estimate.is_none());
+        assert!(of("global_illumination_quality", false).unwrap().estimate.is_some());
         assert!(TRACED.iter().all(|x| IMPACTS.iter().any(|y| y.key == x.key)));
     }
 

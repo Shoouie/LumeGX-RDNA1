@@ -1347,7 +1347,9 @@ fn view(s: &State) -> View {
             let mut notes = Vec::new();
             if is_slider(opt) && !larp_gpu::dlssfg::makes_any_rate() {
                 let kind = opt_of(s, "frame_generator").map_or("", |o| menu::setting_label(o.def));
-                notes.push(larp_core::i18n::format("look.slider.needs_mvfg", &[&kind]));
+                let targets = larp_gpu::dlssfg::makes_rate(30.0);
+                let key = if targets { "look.slider.steps_need_mvfg" } else { "look.slider.needs_mvfg" };
+                notes.push(larp_core::i18n::format(key, &[&kind]));
             }
             if super::small_card() {
                 match opt.def.key {

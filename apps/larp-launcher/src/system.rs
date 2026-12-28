@@ -356,6 +356,13 @@ pub fn number_after(card: &str, after: &str) -> Option<u32> {
     (digits.len() == 4).then(|| digits.parse().ok())?
 }
 
+/// Whether AMD's frame generation runs as FSR 4's on this `card`, an RX 9000: `larp-gpu` makes
+/// FSR's Auto from FSR 3's own, which AMD's DLL does not run there.
+pub fn fsr4_frames(card: &str) -> bool {
+    let card = card.to_ascii_uppercase();
+    card.contains("RADEON") && (card.contains("PRO R9") || number_after(&card, "RX ").is_some_and(|n| n >= 9000))
+}
+
 /// What the player is told of a driver before anything fails: that a newer one is strongly recommended.
 pub fn old_words(f: &Found, lang: Lang) -> String {
     let wanted = f.recommended().map_or_else(|| text(lang, "m_card_newest").to_owned(), |v| fmt(text(lang, "m_card_min"), &[&v]));
@@ -1134,6 +1141,16 @@ mod tests {
             let said = too_old_words("AMD FirePro W5100", lang);
             assert!(said.contains("AMD FirePro W5100") && ["RX 400", "RX 500", "RX 5000"].iter().all(|n| said.contains(n)) && !said.contains('{'), "{lang:?}: {said}");
             assert_eq!(said.contains("too old"), lang == Lang::En, "{lang:?} has its own text");
+        }
+    }
+
+    #[test]
+    fn cards_that_run_fsr_4s_frames() {
+        for (card, runs) in [
+            ("AMD Radeon RX 9070", true), ("AMD Radeon RX 9060 XT", true), ("AMD Radeon AI PRO R9700", true),
+            ("AMD Radeon RX 5700 XT", false), ("AMD Radeon RX 7900 XTX", false), ("NVIDIA GeForce RTX 5090", false), ("Intel(R) Arc(TM) B580", false),
+        ] {
+            assert_eq!(fsr4_frames(card), runs, "{card}");
         }
     }
 

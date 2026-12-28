@@ -1756,9 +1756,9 @@ impl App {
         if uses_fsr && (self.s.get("frame_generation") == "off" || self.s.get("frame_generation").starts_with("mvfg ")) {
             let row = slot(ui, 64.);
             self.rate_slider(ui, row);
-            if let Some(fps) = self.s.get("frame_generation").strip_prefix("mvfg auto ").map(str::to_owned) {
-                banner(ui, &fmt(self.t("fg_rate_auto"), &[&fps]), false);
-            }
+        }
+        if uses_fsr && let Some(("mvfg" | "fsr", fps)) = self.s.get("frame_generation").split_once(" auto ") {
+            banner(ui, &fmt(self.t("fg_rate_auto"), &[fps]), false);
         }
         if rdnative::on(&self.s, self.root.layer.as_ref()) {
             banner(ui, self.t("rdn_native"), false);

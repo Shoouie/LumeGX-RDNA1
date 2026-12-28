@@ -920,7 +920,7 @@ mod sampler {
                 Some(crate::dlssfg::Generator::Mvfg) if each > 0 => (format!("MVFG {}", crate::dlssfg::times()), Tone::Rgb(GENERATED)),
                 Some(crate::dlssfg::Generator::Helix) if each > 0 => (format!("HelixSR {}x", each + 1), Tone::Rgb(GENERATED)),
                 Some(crate::dlssfg::Generator::Fsr) if each > 0 => {
-                    (format!("{} {}x", fsr(crate::dlssfg::fsr_version_made()), each + 1), Tone::Rgb(GENERATED))
+                    (format!("{} {}", fsr(crate::dlssfg::fsr_version_made()), crate::dlssfg::times()), Tone::Rgb(GENERATED))
                 }
                 _ => (larp_core::i18n::text("menu.choice.off").to_owned(), Tone::Dim),
             };

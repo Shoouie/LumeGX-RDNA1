@@ -174,7 +174,7 @@ mod tests {
                 drop(pictures);
             }
             let before = now();
-            let fsr = crate::fsrfg::Context::make(size, format, render, 0);
+            let fsr = crate::fsrfg::Context::make(size, format, render, 0, false);
             taken.push(now() - before);
             let told = fsr.as_ref().map(|_| ()).map_err(String::clone);
             drop(fsr);

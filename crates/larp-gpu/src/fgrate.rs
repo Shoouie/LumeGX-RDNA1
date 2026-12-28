@@ -5,8 +5,8 @@
 //! Adding a picture to some frames only would show the motion in uneven steps. So the
 //! pictures lie at even steps of their own over the title's frames: each is made for its
 //! own moment between two of them ([`Phases`]), and shown at that moment. The title's own
-//! picture is shown where one falls on it. Only MVFG makes a picture for any moment
-//! ([`crate::mvfg`]); the others make theirs at even parts of a frame.
+//! picture is shown where one falls on it. MVFG makes a picture for any moment
+//! ([`crate::mvfg`]), and so does FSR 3.1.6 ([`crate::fsrfg`]); the others make theirs at even parts of a frame.
 
 use std::time::Duration;
 

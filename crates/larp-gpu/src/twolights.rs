@@ -9,11 +9,10 @@
 //! put into the environment at the start of the run, before anything reads it ([`choose`]), and another one needs a restart.
 //! A variable the player set stays as it is.
 //!
-//! Where the player chose neither, the card decides: with little memory of its own ([`SMALL`]) it starts with `simple`.
+//! Where the player chose neither, the card decides: with little memory of its own ([`SMALL_MB`]) it starts with `simple`.
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 
-use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::*;
 
@@ -50,12 +49,13 @@ const SET: &str = "LARP_LIGHTING_SET";
 
 /// A card with less memory of its own than this has little: those of 6 GB and less, and graphics inside the processor, which
 /// have a small part of the PC's memory set aside for them. (No card has 7 GB; one of 8 GB tells a little less than that.)
-const SMALL: u64 = 7 << 30;
+const SMALL_MB: u64 = 7 << 10;
 
 /// Whether the card's memory asks for the simple light where nothing was chosen.
 static BY_CARD: AtomicBool = AtomicBool::new(false);
 
-/// Whether the light of a run whose settings choose none is the simple one. Known once [`choose`] ran.
+/// Whether the light of a run whose settings choose none is the simple one, for the menu: also in a run that chooses one. Known
+/// once [`choose`] ran.
 pub fn simple_by_card() -> bool {
     BY_CARD.load(Relaxed)
 }
@@ -63,13 +63,13 @@ pub fn simple_by_card() -> bool {
 /// What is known of the card a run uses, before the run has its device.
 struct Card {
     name: String,
-    memory: u64,
-    adapter: IDXGIAdapter1,
-    ids: (u32, u32),
+    memory_mb: u64,
+    /// Whether it traces rays itself; none: not known.
+    traces: Option<bool>,
 }
 
-fn small(memory: u64) -> bool {
-    memory < SMALL
+fn small(memory_mb: u64) -> bool {
+    memory_mb < SMALL_MB
 }
 
 /// The switches of a light; `traces`: whether the card traces rays itself.
@@ -120,7 +120,7 @@ fn inherited(set: &str, var: impl Fn(&str) -> Option<String>) -> Vec<String> {
 }
 
 /// Whether the light is the simple one, and whether the card said so: by the variable, else the settings `file`'s choice, else
-/// the card's `memory` (none: not known). `LARP_RT_LOWERED=1` by hand asks for the default one as well.
+/// the card's `memory` in MB (none: not known). `LARP_RT_LOWERED=1` by hand asks for the default one as well.
 fn chosen(var: &impl Fn(&str) -> Option<String>, file: Option<bool>, memory: impl FnOnce() -> Option<u64>) -> (bool, bool) {
     use crate::lighting::Light;
     if let Some(v) = said(var, "LARP_SCREEN_PROBES_LIGHT") {
@@ -149,12 +149,14 @@ pub unsafe fn choose(file: Option<bool>, lowers: impl FnOnce() -> bool) -> Strin
         unsafe { std::env::remove_var(SET) };
     }
     let card = std::cell::LazyCell::new(card);
-    let (simple, by_card) = chosen(&var, file, || card.as_ref().map(|c| c.memory));
-    BY_CARD.store(by_card, Relaxed);
+    let (simple, by_card) = chosen(&var, file, || card.as_ref().map(|c| c.memory_mb));
+    // (The menu says what the light is with none chosen, also where one was. For that alone no card is asked.)
+    BY_CARD.store(by_card || cards().first().is_some_and(|c| small(c.memory_mb)), Relaxed);
     if by_card && let Some(c) = &*card {
-        tracing::info!(card = %c.name, memory_mb = c.memory >> 20, "lighting: none chosen, and the card has little memory of its own: simple (lighting = normal in settings.ini, or the F10 menu, for the game's ray light)");
+        tracing::info!(card = %c.name, memory_mb = c.memory_mb, "lighting: none chosen, and the card has little memory of its own: simple (lighting = normal in settings.ini, or the F10 menu, for the game's ray light)");
     }
-    let set = wanted(simple, var, || card.as_ref().is_some_and(card_traces), lowers);
+    // (Of a card nothing is known of, that it traces: nothing is set then.)
+    let set = wanted(simple, var, || card.as_ref().is_none_or(|c| c.traces.unwrap_or(true)), lowers);
     for (name, value) in &set {
         // SAFETY: the caller's.
         unsafe { std::env::set_var(name, value) };
@@ -179,29 +181,107 @@ fn line(simple: bool, by_card: bool, set: &[String]) -> String {
     if set.is_empty() { format!("lighting       {light}") } else { format!("lighting       {light} ({})", set.join(" ")) }
 }
 
-/// The card a run uses, before the run has its device: the first one in the order
-/// `crate::host` takes them. None where Windows names none.
+/// The card a run uses, before the run has its device. None where Windows names none.
+///
+/// The run takes the first card, in Windows' order, that gives a device with all the layer needs (`crate::host`), and only a
+/// device tells that. No device is made here: one made before the run's own would come before what is asked of Direct3D ahead
+/// of the first (`crate::uploadheaps`), and before the mods are loaded. So the PC's only card is taken by what it is, where
+/// that says whether it traces; with more than one, or one that is not known, `larp adapter` says which it is, a process of
+/// its own that chooses as the run does.
 fn card() -> Option<Card> {
+    let cards = cards();
+    let known = match &*cards {
+        [] => return None,
+        [only] => only.traces.is_some(),
+        _ => false,
+    };
+    let (card, asked) = match if known { None } else { ask_aside() } {
+        Some(card) => (card, true),
+        None => (cards.into_iter().next()?, false),
+    };
+    tracing::info!(card = %card.name, memory_mb = card.memory_mb, traces = ?card.traces, asked, "lighting: the card this run uses");
+    if !known && !asked {
+        tracing::warn!("lighting: `larp adapter` did not say which card the run uses; the first one is taken for it");
+    }
+    EXPECTED.store(card.traces.map_or(0, |t| 1 + u8::from(t)), Relaxed);
+    Some(card)
+}
+
+/// The PC's graphics cards in the order the run tries them.
+fn cards() -> Vec<Card> {
     // SAFETY: plain queries.
-    let factory = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok()?;
-    let (adapter, desc) = (0..)
+    let Ok(factory) = (unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) }) else { return Vec::new() };
+    (0..)
         // SAFETY: as above.
         .map_while(|n| unsafe { factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(n, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) }.ok())
         // SAFETY: as above.
-        .filter_map(|adapter| unsafe { adapter.GetDesc1() }.ok().map(|d| (adapter, d)))
-        .find(|(_, d)| d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0)?;
-    let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-    let name = String::from_utf16_lossy(&desc.Description[..end]);
-    Some(Card { name, memory: desc.DedicatedVideoMemory as u64, adapter, ids: crate::amdgen::card_ids(&desc) })
+        .filter_map(|adapter| unsafe { adapter.GetDesc1() }.ok())
+        .filter(|d| d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0)
+        .map(|d| {
+            let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+            let name = String::from_utf16_lossy(&d.Description[..end]);
+            Card { memory_mb: (d.DedicatedVideoMemory >> 20) as u64, traces: known_to_trace(crate::amdgen::card_ids(&d), &name), name }
+        })
+        .collect()
 }
 
-/// Whether it traces rays itself. Most cards say it by what they are; any other is asked with a device of its own, let go at
-/// once.
-fn card_traces(card: &Card) -> bool {
-    let known = known_to_trace(card.ids, &card.name);
-    let traces = known.unwrap_or_else(|| tier_traces(&card.adapter));
-    tracing::info!(card = %card.name, traces, asked = known.is_none(), "lighting: whether the card traces rays itself");
-    traces
+/// How long `larp adapter` may take: it makes a device, which takes well under a second, and longer on a PC just started.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What `larp adapter` says, run beside this process.
+fn ask_aside() -> Option<Card> {
+    use std::io::Read;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const NO_WINDOW: u32 = 0x0800_0000;
+    let mut command = Command::new(std::env::current_exe().ok()?);
+    command.arg("adapter").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).creation_flags(NO_WINDOW);
+    let mut child = command.spawn().ok()?;
+    let mut said = child.stdout.take()?;
+    let (tell, told) = std::sync::mpsc::channel();
+    let reads = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = said.read_to_end(&mut text);
+        let _ = tell.send(text);
+    });
+    let text = told.recv_timeout(PATIENCE);
+    if text.is_err() {
+        let _ = child.kill();
+    }
+    // (It ended, or was made to: its output is closed.)
+    let _ = child.wait();
+    let _ = reads.join();
+    told_card(&String::from_utf8_lossy(&text.ok()?))
+}
+
+/// The line `larp adapter` writes for `card` (`name\tMiB\t0xVVVV\trays` or `no rays`; the launcher reads the first two).
+pub fn adapter_line(card: &crate::HostAdapter, traces: bool) -> String {
+    format!("{}\t{}\t{:#06x}\t{}", card.name, card.memory_mb, card.vendor, if traces { "rays" } else { "no rays" })
+}
+
+/// The card in what `larp adapter` wrote, which may have lines of the log before it.
+fn told_card(text: &str) -> Option<Card> {
+    text.lines().rev().find_map(|line| {
+        let parts: Vec<&str> = line.trim_end().split('\t').collect();
+        let &[name, memory, _, rays] = &parts[..] else { return None };
+        let traces = match rays {
+            "rays" => true,
+            "no rays" => false,
+            _ => return None,
+        };
+        Some(Card { name: name.to_owned(), memory_mb: memory.parse().ok()?, traces: Some(traces) })
+    })
+}
+
+/// What was taken for the run's card: 0 nothing, 1 that it traces no rays, 2 that it does.
+static EXPECTED: AtomicU8 = AtomicU8::new(0);
+
+/// The run has its device, whose card `traces` rays or not: said in the log where that is not what the light was chosen for.
+pub(crate) fn device_is(traces: bool) {
+    let expected = EXPECTED.load(Relaxed);
+    if expected != 0 && (expected == 2) != traces {
+        tracing::warn!(traces, "lighting: the run's card is not the one its light was chosen for; `lighting` in settings.ini or F10 chooses another");
+    }
 }
 
 /// By the card's PCI ids and name, where they say it.
@@ -216,18 +296,12 @@ fn known_to_trace(ids: (u32, u32), name: &str) -> Option<bool> {
     }
 }
 
-/// Ray queries need tier 1.1, as `crate::host` asks of the run's own device.
-fn tier_traces(adapter: &IDXGIAdapter1) -> bool {
-    let mut device: Option<ID3D12Device> = None;
+/// Whether `device`'s card has ray queries, as `crate::caps` finds it for the run's own.
+pub(crate) fn device_traces(device: &ID3D12Device) -> bool {
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
-    // SAFETY: a device of our own, and a query of it that fills in the structure of the size given.
-    unsafe {
-        D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device).is_ok()
-            && device.is_some_and(|d| {
-                d.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut options).cast(), size_of_val(&options) as u32).is_ok()
-            })
-            && options.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0
-    }
+    // SAFETY: a plain query that fills in the structure of the size given.
+    let asked = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut options).cast(), size_of_val(&options) as u32) };
+    asked.is_ok() && options.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0
 }
 
 #[cfg(test)]
@@ -270,14 +344,14 @@ mod tests {
     /// The variable goes before the file, that before the card; only with neither does the card's memory count.
     #[test]
     fn a_card_with_little_memory_starts_simple_unless_a_light_was_chosen() {
-        const GB: u64 = 1 << 30;
-        let by_card = |bytes: u64| chosen(&vars(&[]), None, || Some(bytes));
+        const GB: u64 = 1 << 10;
+        let by_card = |mb: u64| chosen(&vars(&[]), None, || Some(mb));
         // 6 GB, as such a card tells it; 4 GB; a processor's graphics with 512 MB, and with none told.
-        for bytes in [6 * GB, 6 * GB - (200 << 20), 4 * GB, 512 << 20, 0] {
-            assert_eq!(by_card(bytes), (true, true), "{bytes}");
+        for mb in [6 * GB, 6 * GB - 200, 4 * GB, 512, 0] {
+            assert_eq!(by_card(mb), (true, true), "{mb}");
         }
-        for bytes in [8 * GB, 8 * GB - (300 << 20), 32 * GB] {
-            assert_eq!(by_card(bytes), (false, false), "{bytes}");
+        for mb in [8 * GB, 8 * GB - 300, 32 * GB] {
+            assert_eq!(by_card(mb), (false, false), "{mb}");
         }
         assert_eq!(chosen(&vars(&[]), None, || None), (false, false), "a card that is not known");
         let unasked = || panic!("the card is asked");
@@ -306,6 +380,19 @@ mod tests {
         // Asked: a card in the processor, another maker's.
         assert_eq!(known_to_trace((0x1002, 0x15bf), "AMD Radeon 780M Graphics"), None);
         assert_eq!(known_to_trace((0x8086, 0x56a0), "Intel(R) Arc(TM) A770 Graphics"), None);
+    }
+
+    /// The card the run would use comes back from the line of `larp adapter`, whatever the log said before it.
+    #[test]
+    fn the_adapters_line_comes_back_as_the_card() {
+        for (name, memory_mb, vendor, traces) in [("AMD Radeon RX 5700 XT", 8176, 0x1002, false), ("NVIDIA GeForce RTX 2060", 5991, 0x10de, true)] {
+            let line = adapter_line(&crate::HostAdapter { name: name.to_owned(), memory_mb, vendor }, traces);
+            let card = told_card(&format!("INFO\ta line\tof\tthe log\r\n{line}\r\n")).expect("the card");
+            assert_eq!((card.name.as_str(), card.memory_mb, card.traces), (name, memory_mb, Some(traces)));
+        }
+        for none in ["", "Error: the host device has no D3D12 enhanced barriers", "AMD Radeon RX 5700 XT\t8176\t0x1002"] {
+            assert!(told_card(none).is_none(), "{none}");
+        }
     }
 
     #[test]

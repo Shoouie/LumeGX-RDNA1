@@ -2865,6 +2865,7 @@ fn create() -> windows::core::Result<Host> {
         // (`larp_shader::emit::host_ray_queries`), not queries the host refuses.
         let ray_queries = caps.ray_queries();
         larp_shader::emit::set_host_ray_queries(ray_queries);
+        crate::twolights::device_is(ray_queries);
         // The ray-tracing scene pass's `auto` can be decided from here on (`crate::scenepass`).
         crate::scenepass::host_known();
         if !larp_shader::emit::host_ray_queries() && !larp_shader::emit::lowered_walks() {
@@ -3002,9 +3003,11 @@ pub struct HostAdapter {
 }
 
 /// The card [`create_host_device`] picks, by making the device as a run does.
-pub fn host_adapter() -> windows::core::Result<HostAdapter> {
+/// Also whether it has ray queries.
+pub fn host_adapter() -> windows::core::Result<(HostAdapter, bool)> {
     // SAFETY: makes a device and lets it go.
-    unsafe { pick_host_device() }?.1.ok_or_else(windows::core::Error::empty)
+    let (device, card) = unsafe { pick_host_device() }?;
+    Ok((card.ok_or_else(windows::core::Error::empty)?, crate::twolights::device_traces(&device)))
 }
 
 /// Whether the card a run uses is NVIDIA's, asked without making a device: the first card in the

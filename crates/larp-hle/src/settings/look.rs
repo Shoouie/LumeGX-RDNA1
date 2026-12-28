@@ -1653,6 +1653,8 @@ fn picks(opt: &super::Opt) -> Vec<super::Pick> {
     let kept = |i| matches!(opt.def.target, Target::FrameGeneration | Target::FrameGenerator) && opt.wanted == Some(i);
     let all = (0..opt.def.choices.len()).filter(|&i| super::listed(opt, i) || kept(i));
     match default_choice(opt) {
+        // (Its default hangs on the card: what the player picks is written by its name, and holds on any card.)
+        _ if opt.def.target == Target::Lighting => all.map(Some).collect(),
         Some(d) => all.map(|i| (i != d).then_some(i)).collect(),
         None if is_switch(opt) && opt.title.is_some() => all.map(Some).collect(),
         None => std::iter::once(None).chain(all.map(Some)).collect(),
@@ -1676,6 +1678,7 @@ fn picked_of(opt: &super::Opt, picks: &[super::Pick]) -> usize {
 fn is_default(opt: &super::Opt, pick: super::Pick) -> bool {
     match pick {
         None => true,
+        Some(i) if opt.def.target == Target::Lighting => default_choice(opt) == Some(i),
         Some(i) => opt.def.target.layer_default().is_none() && opt.title == Some(opt.def.choices[i].value),
     }
 }
@@ -3337,6 +3340,26 @@ mod tests {
         assert_eq!(picks[picked_of(&s.opts[o], &picks)], four);
     }
 
+    /// The light picked is written by its name, whatever the card and whatever was chosen before: on a card with little memory
+    /// `default` would be the simple one again at the next start.
+    #[test]
+    fn a_light_picked_is_written_by_its_name() {
+        for small in [false, true] {
+            crate::settings::LIGHT_BY_CARD.set(small);
+            for before in [None, Some(0), Some(1)] {
+                let mut s = crate::settings::test_state();
+                let o = at(&s, "lighting");
+                s.opts[o].wanted = before;
+                let now = before.unwrap_or(usize::from(small));
+                assert_eq!(values_of(&s, &Item::Opt(o)), Some((2, now)), "small {small}, {before:?}");
+                set_to(&mut s, Item::Opt(o), 1 - now);
+                let written = s.file.entries().filter(|e| e.key == "lighting").last().map(|e| e.value.to_owned());
+                assert_eq!(written.as_deref(), Some(["normal", "simple"][1 - now]), "small {small}, {before:?}");
+            }
+        }
+        crate::settings::LIGHT_BY_CARD.set(false);
+    }
+
     /// Each value of each option once, by a name of its own, and the one it has found again.
     #[test]
     fn the_values_of_a_row_are_what_can_be_chosen() {
@@ -3358,7 +3381,8 @@ mod tests {
                 // The default written out by its name in the file is the default's row.
                 if let Some(d) = default_choice(&s.opts[o]) {
                     s.opts[o].wanted = Some(d);
-                    assert_eq!(picks[picked_of(&s.opts[o], &picks)], None, "{key}");
+                    let named = key == "lighting";
+                    assert_eq!(picks[picked_of(&s.opts[o], &picks)], named.then_some(d), "{key}");
                 }
                 s.opts[o].wanted = None;
                 assert!(is_default(&s.opts[o], picks[picked_of(&s.opts[o], &picks)]) || s.opts[o].title.is_none(), "{key}");

@@ -1386,7 +1386,8 @@ mod tests {
         assert!(off.len() <= 1 && given > 10 && shaded > 2 && through * 5 <= given);
     }
 
-    /// A probe of the near street by night: half its rays end in a world probe, the others have no answer and keep the trace's light. Its
+    /// A probe of the near street by night: half its rays end in a world probe, the others go all the way and keep the trace's light. (Those
+    /// that stop where the tree is not whole have no answer: the pieces take the others' light alone, and nothing of a look with few.) Its
     /// pieces come in as they are lit, both sizes where both are read; the light fades out from 12 m to 16; by day and past that the
     /// trace's stands, and the trace's own list is not touched.
     #[test]
@@ -1425,12 +1426,16 @@ mod tests {
         }
         let e5 = |v: f32| -> u32 { (v * 64.0) as u32 * (1 | 1 << 9 | 1 << 18) | 18 << 27 };
         let of = |w: u32| (w & 511) as f32 * 2f32.powi((w >> 27) as i32 - 24);
-        let mut hits = vec![0u32; title::BYTES as usize / 4];
-        for i in 0..64 {
-            at(&mut hits, i * 48, &[6.0, 6.0, 6.0]);
-            hits[i * 12 + 9] = if (i % 8 + i / 8) % 2 == 0 { 7 } else { 8 };
-            hits[i * 12 + 10] = 3.464f32.to_bits();
-        }
+        let answers = |of: &dyn Fn(usize) -> u32| -> Vec<u32> {
+            let mut hits = vec![0u32; title::BYTES as usize / 4];
+            for i in 0..64 {
+                at(&mut hits, i * 48, &[6.0, 6.0, 6.0]);
+                hits[i * 12 + 9] = of(i);
+                hits[i * 12 + 10] = 3.464f32.to_bits();
+            }
+            hits
+        };
+        let hits = std::cell::RefCell::new(answers(&|i| if (i % 8 + i / 8) % 2 == 0 { 7 } else { 6 }));
         let lists = (SKY_BYTES - 16 - traced::LISTED * 4) as usize / 4;
         // The probe's light after each of twelve frames, `z` metres off, the camera moving at `speed` metres a second.
         let at_speed = |z: f32, night: f32, speed: f32| -> Vec<f32> {
@@ -1450,7 +1455,7 @@ mod tests {
                 (P_GLOBALS, card.buffer(&bytes(&globals))),
                 (P_SKY, sky.clone()),
                 (worldcache::P_TARGET, card.buffer(&vec![0u8; 12 << 20])),
-                (P_MEANS, card.buffer(&bytes(&hits))),
+                (P_MEANS, card.buffer(&bytes(&hits.borrow()))),
             ];
             (0..12)
                 .map(|_| {
@@ -1503,6 +1508,11 @@ mod tests {
         assert!((at_speed(2.0, 1.0, 7.0)[11] - 4.0).abs() < 0.1, "on foot all of it");
         let car = at_speed(2.0, 1.0, 25.0);
         assert!((car[11] - 2.0).abs() < 0.02 && car.windows(2).all(|w| (w[1] - w[0]).abs() < 0.9), "in a car the trace's light, without a jump: {car:?}");
+        *hits.borrow_mut() = answers(&|i| if (i % 8 + i / 8) % 2 == 0 { 7 } else { 8 });
+        let got = frames(2.0, 1.0);
+        assert!((got[11] - 6.0).abs() < 0.25, "of what has no answer the pieces hold nothing: {got:?}");
+        *hits.borrow_mut() = answers(&|i| if i < 8 { 7 } else { 8 });
+        assert!(frames(2.0, 1.0).iter().all(|v| (v - 2.0).abs() < 0.02), "few answers are none");
     }
 
     /// A drive by night over a wide plain with a lamp's pool of light every 25 m, at the picture of play (1920 x 1088, 8,160 probes): how much of the

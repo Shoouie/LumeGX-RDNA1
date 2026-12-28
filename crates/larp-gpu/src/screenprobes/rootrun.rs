@@ -527,7 +527,7 @@ const SETS: [(&str, &[(&str, &str)]); 9] = [
         ("LARP_LIGHT_RAYS", "0"), ("LARP_SWRT", "1"), ("LARP_SWRT_VIEW", "1"), ("LARP_SWRT_SKY", "1"), ("LARP_PROBE_TERMS_LOG", "1"), ("LARP_PROBE_WORLD_CACHE_LOG", "1"), ("LARP_PROBE_OPENING_LOG", "1"), ("LARP_SIMPLE_STEADY_LOG", "1"), ("LARP_LIGHT_STORE", "0"), ("LARP_SWRT_CATCH", HERE), ("LARP_SWRT_CATCH_FRAMES", "1"),
     ]),
     ("the title's light without the street", &[("LARP_SWRT_STREET", "0"), ("LARP_SWRT_SEEN_AGAIN", "1")]),
-    ("the street without the places in the air and the rays' weight", &[("LARP_SWRT_FIGURE", "own"), ("LARP_SWRT_RAY_WEIGHT", "0")]),
+    ("the street without the places in the air and the rays' weight", &[("LARP_SWRT_FIGURE", "own"), ("LARP_SWRT_RAY_WEIGHT", "0"), ("LARP_PROBE_KEPT_NIGHT", "0")]),
     ("our rays without the title, with the street, the places and the lamps' pictures", &[
         ("LARP_LIGHT_RAYS", "0"), ("LARP_SWRT", "1"), ("LARP_SWRT_STREET", "1"), ("LARP_SWRT_FIGURE", "places"), ("LARP_PROBE_LAMP_PICTURES", "1"), ("LARP_SWRT_VIEW", HERE), ("LARP_SWRT_CATCH", HERE),
         ("LARP_SWRT_CATCH_FRAMES", "1"),

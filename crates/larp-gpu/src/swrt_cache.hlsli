@@ -368,6 +368,9 @@ uint street_take(uint key, uint2 clock) {
 // The light its sums count in: a fixed step too, eight times a room's, for lamps close to the pavement.
 static const float STREET_UNIT = 1.0 / 8;
 // Where a ray's light waits for its piece, by its probe's place in the rays' list.
+// (0: none was left there; STREET_NO_ANSWER: the ray has none, which no light's word is.)
+static const uint STREET_NO_ANSWER = 1;
+static const uint STREET_ANSWERS = 16;
 uint street_ray(uint nth, uint gi) { return STREET_LIGHT + (min(nth - tree.Load(STREET_FIRST), STREET_PROBES - 1) * 64 + gi) * 4; }
 #else
 #define LIST_OF_RAYS LIST_AT
@@ -608,10 +611,11 @@ void cache_add(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 #ifdef STREET_RAYS
     // (`title_take` leaves a street ray's light apart: the ray's own words stay the trace's. Taken once: in a frame the title does not
     // light there is none.)
-    bool none = false;
+    bool none = false, answered = true;
     [branch] if (street) {
         uint from = street_ray(nth, gi), got_light = tree.Load(from);
-        cache_light[gi] = un_e5(~got_light);
+        answered = got_light != STREET_NO_ANSWER;
+        cache_light[gi] = answered ? un_e5(~got_light) : 0;
         none = got_light == 0;
         tree.Store(from, 0);
     }
@@ -620,6 +624,10 @@ void cache_add(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     cache_bright[gi] = dot(cache_light[gi], LUMA);
 #endif
     cache_way[gi] = texel_direction_at(float2(gi & 7, gi >> 3) + ray_offset_of(p, w), n);
+#ifdef STREET_RAYS
+    // (No way at all: it looks to no side.)
+    if (!answered) cache_way[gi] = 0;
+#endif
 #ifdef RAY_WEIGHT
     // (Rooms' rays alone.)
     float counts = 1 / (1 + weight_scale() * max(dot(cache_light[gi], LUMA), 0));
@@ -684,6 +692,10 @@ void cache_add(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 #ifdef STREET_RAYS
     // (Where the first of the two has no place left the second is still lit.)
     if ((cache_into & street_into) == CACHE_NONE || gi > 6) return;
+    // (A look of which few rays have an answer is none: the piece keeps what it has, or stays unlit.)
+    uint answers = 0;
+    for (uint a = 0; a < 64; a++) answers += any(cache_way[a] != 0) ? 1 : 0;
+    if (answers < STREET_ANSWERS) return;
     uint first_into = cache_into != CACHE_NONE ? cache_into : street_into, second_into = cache_into != CACHE_NONE ? street_into : CACHE_NONE;
     uint at = cache_sum(first_into), too = second_into != CACHE_NONE ? cache_sum(second_into) : at, was;
     if (gi == 6 && too != at) tree.InterlockedAdd(too + 72, 1, was);

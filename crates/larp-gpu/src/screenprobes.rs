@@ -2201,9 +2201,9 @@ fn traced_pass(
     }
     if simple::on() {
         simple::steady::after(list, device, pass, list7);
-        simple::after(list, device, pass, list7);
         simple::glare::after(list, device, pass, list7, g4.constants[0] >> 8, cut);
     }
+    simple::after(list, device, pass, list7);
     // The probes' light by term (LARP_PROBE_TERMS_LOG), on the trace that counted: copied back and set to zero.
     if constants[22] != 0 {
         barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);

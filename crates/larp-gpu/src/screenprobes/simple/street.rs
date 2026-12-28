@@ -13,6 +13,7 @@ mod held;
 mod levels;
 mod listed;
 mod nearest;
+mod nights;
 mod normal;
 mod recorded;
 mod rooms;
@@ -416,7 +417,7 @@ impl Bench {
             Way::Glowing => super::mended().to_owned() + &super::text(false, false, false),
             Way::Steady => super::mended().to_owned() + &super::text(true, true, true),
             Way::Trace => source_with(true, false, &["OCC_OWN", "OCC_START", "OCC_THIN", "OCC_NO_BODIES"]),
-            Way::Now => swapped(source_with(true, false, &NOW.into_iter().chain(kept::glow_held().then_some(kept::GLOW_HELD)).chain(kept::trials()).chain(super::solid::TRIED.get().unwrap_or_else(|| std::env::var("LARP_PROBE_SKYWARD").is_ok_and(|v| v.trim() == "1")).then_some(SKYWARD)).chain(NEAREST.get().then_some(PIXEL_NEAREST)).collect::<Vec<_>>())),
+            Way::Now => kept::nights().to_owned() + &swapped(source_with(true, false, &NOW.into_iter().chain(kept::glow_held().then_some(kept::GLOW_HELD)).chain(kept::trials()).chain(super::solid::TRIED.get().unwrap_or_else(|| std::env::var("LARP_PROBE_SKYWARD").is_ok_and(|v| v.trim() == "1")).then_some(SKYWARD)).chain(NEAREST.get().then_some(PIXEL_NEAREST)).collect::<Vec<_>>())),
         };
         let grid = [
             (card.pso(&text, s!("occ_scroll")), [16, 16, 16], true),

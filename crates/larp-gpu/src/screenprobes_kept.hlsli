@@ -1,6 +1,7 @@
 // The light kept (`sky`, past the lamps' level): for each cell of the occupancy grid six slots of 8 bytes, one a side its surface may face
 // (+x, -x, +y, -y, +z, -z), so the two sides of a wall are kept apart. A slot is its light (R9G9B9E5, the scene's units)
-// and which of the cells that share it (each axis' cell / 64, 4 bits) wrote it when (the clock in 8 ticks, 20 bits).
+// and which of the cells that share it (each axis' cell / 64, 4 bits, upwards 3) wrote it when (the clock in 8 ticks, 20 bits), and
+// whether the surface stands in a room (KEPT_INSIDE).
 // reach sky in kept_find, kept_means, kept_groups: SKY_END
 // reach words in kept_groups: 12
 // reach sky in kept_air: SKY_END
@@ -61,17 +62,21 @@ float street_night() { return 1 - saturate(log2(max(cube_level_at(0.5), 1e-9) / 
 
 float kept_night() { return asfloat(sky.Load(KEPT_NIGHT)); }
 
+static const uint KEPT_INSIDE = 0x800;
 uint kept_tag(int3 c) {
-    uint3 w = uint3(c >> 6) & 15;
+    uint3 w = uint3(c >> 6) & uint3(15, 15, 7);
     return w.x | w.y << 4 | w.z << 8;
 }
+// Of the slot read last: whether its surface stands in a room.
+static bool kept_inside = false;
 // Whether slot `s` holds light for cell `c`: the light, and how long ago it was seen.
 bool kept_read(uint s, int3 c, uint2 clock, out float3 light, out uint age) {
     uint2 w = sky.Load2(KEPT_AT + s * 8);
     light = un_e5(w.x);
     uint at = w.y >> 12;
     age = clock.x - at;
-    return at != 0 && (w.y & 0xfff) == kept_tag(c) && at >= clock.y && age <= KEPT_LIFE;
+    kept_inside = (w.y & KEPT_INSIDE) != 0;
+    return at != 0 && (w.y & 0xfff & ~KEPT_INSIDE) == kept_tag(c) && at >= clock.y && age <= KEPT_LIFE;
 }
 // The clock and the time before which nothing is read, in 8 ticks.
 uint2 kept_clock() {
@@ -122,10 +127,12 @@ void kept_find(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
     int3 c = 0;
     uint slot = 0xffffffffu;
     float3 light = 0;
+    bool in_room = false;
     if (gi == 0) { kept_seen = 0; kept_more = 0; }
     if (kept_history != 0 && k > 0 && k < 1e20 && (g4_flags & G4_OCC) != 0 && at.x < int(size.x) && at.y < int(size.y)) {
         float d = depth[at];
         uint s = has_stencil != 0 ? stencil[at].g : 0;
+        in_room = (s & stencil_bits) != 0;
         if (d > 0 && (s & 3) != 1 && (s & 7) != 2) {
             float3x3 r = basis();
             float z = lin_depth(d);
@@ -225,7 +232,7 @@ void kept_find(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
             // Rounded up or down by chance, so that a small step is not lost in the 9 bits.
             float unit = exp2(floor(log2(max(max(now.r, max(now.g, now.b)), 1e-6))) - 8);
             now += (ray_offset(slot).x - 0.5) * unit;
-            sky.Store2(KEPT_AT + slot * 8, uint2(e5(max(now, 0)), kept_tag(c) | clock.x << 12));
+            sky.Store2(KEPT_AT + slot * 8, uint2(e5(max(now, 0)), kept_tag(c) | (in_room ? KEPT_INSIDE : 0) | clock.x << 12));
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -237,6 +244,8 @@ void kept_find(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 
 groupshared float4 kept_out[64];
 groupshared float4 kept_in[64];
+// Bit 0: a room is in view. With SIMPLE_FORGET also how many of the probes stand outside (from bit 1 on) and in rooms (from bit 16 on),
+// whether they know any light or not: after a cut none does, and the street has to be known as one all the same.
 groupshared uint kept_rooms;
 #ifdef SIMPLE_GLARE
 groupshared uint kept_view;
@@ -311,6 +320,9 @@ void kept_means(uint gi : SV_GroupIndex)
     float4 o = 0, s = 0;
     uint rooms = 0;
     if (gi == 0) kept_rooms = 0;
+#ifdef SIMPLE_FORGET
+    uint sides = 0;
+#endif
 #ifdef SIMPLE_GLARE
     if (gi == 0) kept_view = 0;
     uint view = 0;
@@ -327,6 +339,9 @@ void kept_means(uint gi : SV_GroupIndex)
 #ifdef SIMPLE_GLARE
         if ((w.y & TOLD_NEAR) != 0) view += (w.y & 1) + ((w.y & 2) << 15);
         w.y &= 7;
+#endif
+#ifdef SIMPLE_FORGET
+        sides += (w.y & 1) << 1 | (w.y & 2) << 15;
 #endif
         if (w.y == 1) o += float4(un_e5(w.x), 1);
         if (w.y == 2) s += float4(un_e5(w.x), 1);
@@ -346,6 +361,9 @@ void kept_means(uint gi : SV_GroupIndex)
     InterlockedAdd(kept_view, view);
 #endif
     if (rooms != 0) InterlockedOr(kept_rooms, 1);
+#ifdef SIMPLE_FORGET
+    InterlockedAdd(kept_rooms, sides);
+#endif
     kept_out[gi] = o;
     kept_in[gi] = s;
 #ifdef SIMPLE_ROOM
@@ -378,7 +396,7 @@ void kept_means(uint gi : SV_GroupIndex)
     float day = (g4_flags & G4_CUBE) != 0 ? daylight_gate() : 0;
     sky.Store(KEPT_CUBE + 16, asuint(day));
     sky.Store(KEPT_NIGHT, asuint((g4_flags & G4_CUBE) != 0 ? street_night() : 0));
-    sky.Store(KEPT_AIR_ON, kept_rooms != 0 || day < 1 ? 1 : 0);
+    sky.Store(KEPT_AIR_ON, (kept_rooms & 1) != 0 || day < 1 ? 1 : 0);
     for (uint m = 0; m < 2; m++) {
         float4 sum = m == 0 ? kept_out[0] : kept_in[0];
         float4 old = asfloat(sky.Load4(KEPT_HELD + m * 16));
@@ -434,7 +452,9 @@ void kept_means(uint gi : SV_GroupIndex)
     }
     float4 t = asfloat(sky.Load4(KEPT_CLOCK));
 #ifdef SIMPLE_FORGET
-    sky.Store(KEPT_OUTSIDE, kept_out[0].w > kept_in[0].w ? 1 : 0);
+    // (No probe at all: as it was.)
+    uint outside = (kept_rooms & 0xffff) >> 1, inside = kept_rooms >> 16;
+    if (outside + inside != 0) sky.Store(KEPT_OUTSIDE, outside > inside ? 1 : 0);
     // By night, with the street about the camera in view and no room: a room seen earlier, by day perhaps, is taken for no
     // brighter than the street, for the rooms far off and the ways whose end is not known.
     float4 street = asfloat(sky.Load4(KEPT_HELD)), room = asfloat(sky.Load4(KEPT_HELD + 16));
@@ -542,6 +562,8 @@ uint rest_level(float light) { return uint(clamp(round(REST_STEPS * (log2(max(li
 #endif
 int3 air_low(float3 e, int s) { return int3(floor(e / (occ_cell * s))) - AIR_CELLS / 2; }
 
+// Of the way looked at last: 1 where the surface it ends on stands outside, -1 in a room, 0 where none is known.
+static int kept_side = 0;
 // The light kept on the sides of cell `c` that face a ray along `d`, each by how squarely it does. w: 1, less
 // where only sides it grazes hold any (a sill says little of the wall under it). With `wide` (a ray's share of the view
 // is wider than a cell there) the four cells beside it on the surface it meets most squarely count with it: few of a
@@ -557,7 +579,7 @@ float4 kept_place(int cell, int3 c, float3 d, bool wide) {
         uint f = axis * 2 + (d[axis] < 0 ? 0 : 1);
         if (!kept_read(uint(cell / 4) * 6 + f, c, clock, l, age)) continue;
         sum += float4(l, 1) * a[axis];
-        if (a[axis] > squarest) { squarest = a[axis]; face = f; own = l; }
+        if (a[axis] > squarest) { squarest = a[axis]; face = f; own = l; kept_side = kept_inside ? -1 : 1; }
     }
     [branch] if (wide && squarest > 0) {
         int3 origin = occ_origin();
@@ -610,6 +632,10 @@ float4 kept_end(float3 from, float3 d, int3 origin, out uint what) {
 // and w: whether there is one.
 groupshared float4 air_edges[64][4];
 groupshared uint air_near;
+#if defined(SIMPLE_FORGET) || defined(SIMPLE_STEADY)
+// How many of the place's ways end on surfaces outside (low half) and in rooms (high half): which of the two it is, whatever is in view.
+groupshared uint air_side;
+#endif
 groupshared float4 air_ways[64];
 groupshared float3 air_dirs[64];
 groupshared float4 air_mean;
@@ -653,6 +679,9 @@ void kept_air(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     int own = occ_at(c, origin);
     wanted = wanted && own >= 0 && occ.Load(own) == OCC_EMPTY;
     if (gi == 0) air_near = 0;
+#if defined(SIMPLE_FORGET) || defined(SIMPLE_STEADY)
+    if (gi == 0) air_side = 0;
+#endif
     GroupMemoryBarrierWithGroupSync();
     // Only by a surface: a solid cell within two cells.
     if (wanted) {
@@ -676,6 +705,9 @@ void kept_air(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     float level_sky = asfloat(sky.Load(KEPT_CUBE + 12));
     if (wanted) {
         way = kept_end((c + 0.5 + 0.4 * (float3(u, frac(u.x + u.y)) * 2 - 1)) * occ_cell, d, origin, what);
+#if defined(SIMPLE_FORGET) || defined(SIMPLE_STEADY)
+        InterlockedAdd(air_side, kept_side > 0 ? 1 : kept_side < 0 ? 1 << 16 : 0);
+#endif
     }
     // The openings no camera has seen from here: a room whose window has been behind the camera since the start has its
     // light too.
@@ -729,17 +761,19 @@ void kept_air(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         air_mean = float4((sum.rgb + 4 * (all(abs(held.rgb) < 1e30) ? held.rgb : 0)) / (sum.w + 4), sum.w);
 #endif
 #if defined(SIMPLE_FORGET) || defined(SIMPLE_STEADY)
-        // (That is the room's the camera was in last. By night in a street: the street's; and after a cut, which no one can
+        // (That is the room's the camera was in last. By night in a street, before a door too: the street's; and after a cut, which no one can
         // tell from where to where, the others' alone. The cut's flag is a frame late: a jump of the camera is one.)
         float3 jump = eye() - asfloat(sky.Load3(VIEW_AT + 36));
         bool new_place = all_of_them || dot(jump, jump) > 8 * 8;
 #ifdef SIMPLE_STEADY
         bool outside = sky.Load(KEPT_STATE + 112) != 0;            // (PLACE_OUTSIDE)
-        float4 place = asfloat(sky.Load4(KEPT_STATE + 96));        // (PLACE_AT)
+        float4 place = asfloat(sky.Load4(outside ? KEPT_STATE + 96 : KEPT_HELD));   // (PLACE_AT)
 #else
         bool outside = sky.Load(KEPT_OUTSIDE) != 0;
         float4 place = asfloat(sky.Load4(KEPT_HELD));
 #endif
+        // (What is in view says it only of a place that knows no surface; one in a doorway, with as many of both, is outside.)
+        if (air_side != 0) outside = (air_side & 0xffff) >= (air_side >> 16);
 #ifndef SIMPLE_STEADY
         sum.w = mend_on() ? sum.w : 0;
 #endif

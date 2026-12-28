@@ -85,6 +85,22 @@ pub(super) fn trials() -> impl Iterator<Item = &'static str> {
     TRIALS.iter().zip(on).filter_map(|((_, define, _), on)| on.then_some(*define))
 }
 
+/// What the normal light's passes hold as the simple light's do (its `SIMPLE_FORGET` and `SIMPLE_SIGNS`): by night the street takes no
+/// light from a room seen before, nothing kept from before a skipped hour is read, and a sign counts for no more than a lit surface.
+const NIGHTS: &str = "#define SIMPLE_FORGET 1\r\n#define SIMPLE_SIGNS 1\r\n";
+/// Those lines, or none with `LARP_PROBE_KEPT_NIGHT=0`. For the passes that keep the light, not for the trace, whose text is as without.
+pub(super) fn nights() -> &'static str {
+    static ON: PerLight<bool> = PerLight::new();
+    let on = *ON.get_or_init(|| {
+        let on = traced() && asked(std::env::var("LARP_PROBE_KEPT_NIGHT").ok().as_deref());
+        if on {
+            tracing::info!("screen probes, the light kept: by night no room seen before lights the street, a skipped hour leaves none, and what glows outside counts as a lit surface (LARP_PROBE_KEPT_NIGHT=0 leaves it out)");
+        }
+        on
+    });
+    if on { NIGHTS } else { "" }
+}
+
 /// The pass's text with this part at its end.
 pub(super) fn with(text: &mut String) {
     text.push_str(SOURCE);
@@ -149,9 +165,9 @@ pub(super) fn made(device: &ID3D12Device, root: &ID3D12RootSignature, root_bytes
     if !on() {
         return None;
     }
-    // (The simple light's own text, which holds what glows and may hold its mends.)
-    let own = simple::on().then(simple::source);
-    let codes = crate::ours::codes(own.as_deref().unwrap_or(source()), &[ENTRIES[0], ENTRIES[1], ENTRIES[2], ASKS], windows::core::s!("cs_5_1"));
+    // (The simple light's own text, which holds what glows and may hold its mends; the trace's with the same where asked.)
+    let own = if simple::on() { simple::source() } else { format!("{}{}", nights(), source()) };
+    let codes = crate::ours::codes(&own, &[ENTRIES[0], ENTRIES[1], ENTRIES[2], ASKS], windows::core::s!("cs_5_1"));
     codes
         .and_then(|c| {
             let make = |i: usize| crate::pipeline::ours_compute(device, root, root_bytes, &c[i]);
@@ -240,9 +256,11 @@ pub(super) mod tests {
             }
             // What it changes of the light's finding, its means and the air; then with the probes.
             let on = |names: &[&str]| names.iter().map(|n| format!("#define {n} 1\r\n")).collect::<String>() + &text;
-            for (name, changes) in [("KEPT_REST", [false, false, true]), ("KEPT_OWN", [false, false, true])] {
-                let with = on(&[name]);
-                assert_eq!([0, 1, 2].map(|i| code(&with, ENTRIES[i]) != off[i]), changes, "{name}");
+            // (Of the light's finding and its means by the text: the compiler orders them by what else is named in it.)
+            let means = SOURCE.split("// The light in the air (behind").next().expect("the text before the air");
+            assert!(means.contains("void kept_means(") && !means.contains("void kept_air("));
+            for name in ["KEPT_REST", "KEPT_OWN"] {
+                assert!(!means.contains(&format!("#ifdef {name}")) && code(&on(&[name]), ENTRIES[2]) != off[2], "{name}");
             }
             let all = on(&TRIALS.map(|(_, define, _)| define));
             for entry in entries {
@@ -261,6 +279,16 @@ pub(super) mod tests {
         let (off, on) = (of(&[]), of(&[GLOW_HELD]));
         assert_eq!(ENTRIES.map(|e| code(&off, e) != code(&on, e)), [true, false, false]);
         assert!(code(&on, ENTRIES[0]) != code(&format!("#define SIMPLE_SIGNS 1\r\n{on}"), ENTRIES[0]), "the simple light's hold is lost");
+    }
+
+    /// The normal light's passes have both, each where it acts, and `0` alone leaves them out; the trace's text has neither.
+    #[test]
+    fn the_street_by_night_is_mended_for_the_normal_light_too() {
+        let code = |text: &str, entry| crate::host::compile(text, entry, windows::core::s!("cs_5_1")).unwrap_or_else(|e| panic!("{e}"));
+        let off = source_with(true, false, &["WORLD_CACHE", "KEPT_LIGHT", "STREET_LIGHT", GLOW_HELD]);
+        let on = format!("{NIGHTS}{off}");
+        assert_eq!(ENTRIES.map(|e| code(&off, e) != code(&on, e)), [true; 3]);
+        assert!(!source().contains("#define SIMPLE_"));
     }
 
     /// What the sets of ways saw fits its word, whatever it was.

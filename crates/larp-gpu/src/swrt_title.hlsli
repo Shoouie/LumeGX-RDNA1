@@ -176,10 +176,11 @@ void title_take(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     // (No broken value, and none past what the pieces have room for.)
     light = all(abs(light) < 1e20) ? max(light, 0) : 0;
 #ifdef STREET_RAYS
-    // Outdoors a ray that no surface and no world probe has an answer for keeps what the trace had for it.
+    // Outdoors a ray that no surface and no world probe has an answer for keeps what the trace had for it. In the pieces that counts only of
+    // one that went all the way, for what lies farther off; one that stopped where the tree is not whole yet leaves them nothing.
     [branch] if (street) {
         if (!met && !world) light = un_e5(words.Load((p * 64 + gi) * 8));
-        tree.Store(street_ray(nth, gi), ~e5(sun_held(light, 2000 * STREET_UNIT)));
+        tree.Store(street_ray(nth, gi), answer == 8 ? STREET_NO_ANSWER : ~e5(sun_held(light, 2000 * STREET_UNIT)));
     }
     float3 bounded = sun_held(light, street ? 2000 * STREET_UNIT : cache_most());
     if (!street)

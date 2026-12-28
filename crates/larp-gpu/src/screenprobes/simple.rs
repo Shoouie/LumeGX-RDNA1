@@ -116,7 +116,7 @@ fn signs() -> bool {
 
 /// Where the shader counts how often an hour was skipped and what was kept dropped (`KEPT_DROPPED`).
 const DROPPED: u64 = 2048 + 120;
-/// After the probes, where that is forgotten: the count copied back every second or so, and a line when it has grown, at most
+/// After the probes, where that is forgotten (with either light): the count copied back every second or so, and a line when it has grown, at most
 /// one a minute.
 pub(super) fn after(list: &crate::host::HostList, device: &ID3D12Device, pass: &Pass, list7: &ID3D12GraphicsCommandList7) {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -125,7 +125,9 @@ pub(super) fn after(list: &crate::host::HostList, device: &ID3D12Device, pass: &
     static FRAME: AtomicU64 = AtomicU64::new(0);
     static BACK: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
     static SAID: std::sync::Mutex<(u32, Option<std::time::Instant>)> = std::sync::Mutex::new((0, None));
-    if !mended().contains("SIMPLE_FORGET") {
+    /// Which light each of the copies is of: another may be on by the time it is read.
+    static SIMPLE: AtomicU64 = AtomicU64::new(0);
+    if !(if on() { mended() } else { super::kept::nights() }).contains("SIMPLE_FORGET") {
         return;
     }
     let frame = FRAME.fetch_add(1, Relaxed);
@@ -146,12 +148,17 @@ pub(super) fn after(list: &crate::host::HostList, device: &ID3D12Device, pass: &
                 back.Unmap(0, Some(&D3D12_RANGE::default()));
             }
         }
+        let name = if SIMPLE.load(Relaxed) >> (nth % COPIES) & 1 != 0 { "LARP_SIMPLE_FORGET" } else { "LARP_PROBE_KEPT_NIGHT" };
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        // (The count begins anew where the light is changed.)
+        said.0 = said.0.min(count);
         if to_say(count, said.0, said.1.map(|t| t.elapsed())) {
-            tracing::info!(times = count, "screen probes: the hour was skipped at a cut, the light kept from before it is dropped (LARP_SIMPLE_FORGET=0 keeps it)");
+            tracing::info!(times = count, "screen probes: the hour was skipped, the light kept from before it is dropped ({name}=0 keeps it)");
             *said = (count, Some(std::time::Instant::now()));
         }
     }
+    let bit = 1 << (nth % COPIES);
+    if on() { SIMPLE.fetch_or(bit, Relaxed) } else { SIMPLE.fetch_and(!bit, Relaxed) };
     steady::copied_back(list, pass, list7, back, at, DROPPED, 4);
 }
 /// Whether a `count` is said: it has grown since the one said last, over a minute ago or never.

@@ -32,6 +32,8 @@ mod stuck;
 mod stuckjoin;
 mod subrender;
 mod translate;
+mod updatewaits;
+mod title_lock;
 mod wait_pools;
 mod ziplogs;
 

@@ -282,11 +282,13 @@ pub fn run(
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::watchdog(&hash, image.base());
     crate::hooks::tint_lookup(&hash, image.base());
+    crate::title_lock::install(&hash, image.base());
     crate::wait_pools::install(&hash, image.base());
     crate::record_sets::install(&hash, image.base());
     crate::stuck::install(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
     crate::hooks::frame_number(&hash, image.base());
+    crate::updatewaits::place(&hash, image.base());
     crate::hooks::frame_reset_ask(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());

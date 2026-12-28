@@ -422,6 +422,10 @@ pub(crate) struct Lines {
 }
 
 impl Lines {
+    pub(crate) const fn new() -> Lines {
+        Lines { minute: 0, said: 0, left_out: 0 }
+    }
+
     /// Whether a line may still be said in the minute of `at`.
     pub(crate) fn may(&self, at: f64) -> bool {
         (at / 60.0) as u64 != self.minute || self.said < A_MINUTE

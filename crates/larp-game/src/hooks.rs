@@ -774,6 +774,21 @@ pub struct JobJoin {
     pub waits: [usize; 2],
 }
 
+/// The title's own lock, which one thread may take several times (`apps/larp` `title_lock.rs`), and
+/// all the code that takes or gives it. 32 bytes: +0 the word, its high half the thread that has it
+/// (-1: nobody) and its low half how many have or want it; +8 a semaphore; +0x10 how often it was
+/// taken; +0x1C how often to look again before sleeping. `title+0x1CD7940` sets one up. One more
+/// function takes it only when it is free, by one exchange of the whole word (`title+0x54F50F0`).
+#[derive(Debug, Clone, Copy)]
+pub struct TitleLock {
+    /// `take(lock)` and `give(lock)`, each with its first whole instructions.
+    pub take: (usize, &'static [u8]),
+    pub give: (usize, &'static [u8]),
+    /// The same for a lock that may not be set up yet: its word is 0, and nothing is done.
+    pub take_made: (usize, &'static [u8]),
+    pub give_made: (usize, &'static [u8]),
+}
+
 /// The title's pools of job workers, one after the other (0x40 bytes each; four, made by
 /// `job_pools_init`, title+0x221EDC0, and ended at title+0x221C480), and the function
 /// that wakes a pool's workers until so many are busy (`job_wake(pool, busy)`). Its workers mark
@@ -2102,6 +2117,7 @@ pub struct Hooks {
     pub job_join: Option<JobJoin>,
     pub tint_lookup: Option<TintLookup>,
     pub wait_pools: Option<WaitPools>,
+    pub title_lock: Option<TitleLock>,
     pub record_sets: Option<RecordSets>,
     /// `frame_game_state_ingame_tick_q(state)`: one frame of the game in
     /// play, on the title's update thread, called by its state machine
@@ -2121,6 +2137,24 @@ pub struct Hooks {
     /// dither and noise on, for its own anti-aliasing to blend. Without that (the byte at the second address is not 1)
     /// the function gives 0 for every frame and the title counts none.
     pub frame_number: Option<(Function, usize)>,
+    /// `job_group_join_q(group)`: waits until the jobs of a group are done
+    /// (its count at +0x48, its event at +0x50), then calls the group's own
+    /// function at +0x40 of its table. It takes the group alone.
+    pub job_group_join: Option<Function>,
+    /// `sem_render_done_wait()`: the update thread, in each tick, until the
+    /// render thread is done with the frame before. Its one caller is the
+    /// hand-over of the frame.
+    pub render_done_wait: Option<Function>,
+    /// `job_run(job, _, _, _)`: runs a job of the title's on the thread that took it, then those it
+    /// leaves to that thread, one after another. A job: its function at +0x50, its group at +0x80.
+    pub job_run: Option<Function>,
+    /// `job_told(told, job)`: a job is done, its group not yet told (its count goes down after).
+    /// Called by [`Hooks::job_run`] for each job done in it, and by the function that ends a job
+    /// which waited for something else. It stores the job and returns.
+    pub job_told: Option<Function>,
+    /// `part_run(item)`: runs one part of a job that was split over the workers. The item has the job at
+    /// +0x18, and that the parts' function at +0x30. After the last part it goes on with [`Hooks::job_run`].
+    pub part_run: Option<Function>,
     pub fence_wait: Option<FenceWait>,
     pub global_tables: Option<GlobalTables>,
     pub descriptor_tables: Option<DescriptorTables>,
@@ -2481,6 +2515,14 @@ const HOOKS: &[Hooks] = &[Hooks {
             mask: 0x9FE_5F08, first: 0x9FE_5D00, stride: 32, count: 16,
         },
     }),
+    // take: push r15, r14, rsi, rdi. give: mov rax, [rcx]; dec dword [rcx+10h]. take_made: push r14, rsi, rdi,
+    // rbx. give_made: mov rax, [rcx]; test rax, rax.
+    title_lock: Some(TitleLock {
+        take: (0x4B40, &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57]),
+        give: (0x4D9_DAB0, &[0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10]),
+        take_made: (0x1_9BA0, &[0x41, 0x56, 0x56, 0x57, 0x53]),
+        give_made: (0x4DE_B500, &[0x48, 0x8B, 0x01, 0x48, 0x85, 0xC0]),
+    }),
     // `push rsi`, `sub rsp, 30h`; `mov rsi, rcx` and a call follow.
     ingame_tick: Some(Function { rva: 0x81_2620, entry: &[0x56, 0x48, 0x83, 0xEC, 0x30], rip_relative: &[] }),
     // `push rsi`, `sub rsp, 20h`; `cmp cs:g_taa, 1` follows.
@@ -2491,6 +2533,21 @@ const HOOKS: &[Hooks] = &[Hooks {
         entry: &[0x48, 0x83, 0xEC, 0x58, 0x48, 0x8B, 0x05, 0x2D, 0x9E, 0x86, 0x04],
         rip_relative: &[7],
     }),
+    // `push rsi`, `sub rsp, 20h`; `mov eax, [rcx+48h]` follows. The one
+    // branch back goes to offset 12.
+    job_group_join: Some(Function { rva: 0x509_8940, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] }),
+    // `mov rcx, cs:g_render_done`; `mov edx, 1` and a jump follow.
+    render_done_wait: Some(Function {
+        rva: 0x23C_EEB0,
+        entry: &[0x48, 0x8B, 0x0D, 0x41, 0x1E, 0xE4, 0x07],
+        rip_relative: &[3],
+    }),
+    // `push r15`, `push r14`, `push r13`; its loop goes back past the prologue.
+    job_run: Some(Function { rva: 0x6_3CD0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] }),
+    // `mov [rcx+0A88h], rdx`; the return follows.
+    job_told: Some(Function { rva: 0x55A_D980, entry: &[0x48, 0x89, 0x91, 0x88, 0x0A, 0x00, 0x00], rip_relative: &[] }),
+    // `push r14`, `push rsi`, `push rdi`, `push rbx`.
+    part_run: Some(Function { rva: 0x257_0310, entry: &[0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] }),
     render_phases: Some(RenderPhases {
         // Two loads from the record (`mov edx, [rcx+18h]`, `mov rax,
         // [rcx+8]`); a third and a jump follow.
@@ -3646,6 +3703,18 @@ mod tests {
             let (size, at, raw, file) = (dword(s + 8), dword(s + 12), dword(s + 16), dword(s + 20));
             (at <= rva && rva + len <= at + size.max(raw)).then(|| image[file + rva - at..file + rva - at + len].to_vec())
         })
+    }
+
+    /// The update's two waits and the title's run of a job begin as the table says, in the executable `LARP_TITLE_EXE` names.
+    #[test]
+    fn the_updates_waits_hold() {
+        let Some(image) = std::env::var("LARP_TITLE_EXE").ok().and_then(|p| std::fs::read(p).ok()) else {
+            eprintln!("LARP_TITLE_EXE names no executable: the entries are not compared");
+            return;
+        };
+        for f in [HOOKS[0].job_group_join, HOOKS[0].render_done_wait, HOOKS[0].job_run, HOOKS[0].job_told].map(Option::unwrap) {
+            assert_eq!(image_bytes(&image, f.rva, f.entry.len()).as_deref(), Some(f.entry), "{:#x}", f.rva);
+        }
     }
 
     /// The ray-tracing scene pass's entry and both calls of it, against the executable `LARP_TITLE_EXE`

@@ -72,6 +72,12 @@ fn rest(value: impl Fn(&str) -> Option<String>) -> String {
 /// The hygiene bit of the mends at work (the shader's `mend_on`), read only with `LARP_SIMPLE_MEND_KEY=1`.
 const HY_MEND: u32 = 1 << 29;
 const KEY: i32 = 0x71; // F2
+
+/// Whether it lights the picture and a room has a settled level of its own (`LARP_SIMPLE_ROOM`).
+pub(super) fn settles_rooms() -> bool {
+    on() && room::own().is_some()
+}
+
 /// For a look at both in play (`LARP_SIMPLE_MEND_KEY=1`): F2 turns the mends asked for off and on again, once a press (F5 to
 /// F10 are the layer's own). Asked once a frame.
 pub(super) fn mend_bit() -> u32 {
@@ -153,6 +159,10 @@ fn to_say(count: u32, said: u32, ago: Option<std::time::Duration>) -> bool {
     count > said && ago.is_none_or(|t| t.as_secs() >= 60)
 }
 
+/// The level of rooms, and how the street looks at the sky.
+fn levels(left: bool) -> String {
+    room::define(room::own(), left) + solid::text()
+}
 /// The simple light's text, that of the light it keeps by place among it.
 pub(super) fn source() -> String {
     format!("{}{}{}{}", mended(), glare::define(glare::on()), levels(room::left()), text(signs(), steady::on(), steady::log()))
@@ -184,6 +194,7 @@ pub(super) fn pipe(device: &ID3D12Device, pass: &Pass) -> Option<&'static ID3D12
 
 pub(super) mod glare;
 mod room;
+pub(super) mod solid;
 pub(super) mod steady;
 
 #[cfg(test)]

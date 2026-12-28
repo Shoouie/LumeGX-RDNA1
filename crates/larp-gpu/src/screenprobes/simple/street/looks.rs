@@ -32,7 +32,7 @@ fn through_house(cloth: bool) -> Scene {
 
 /// The title's exposure (stops) for a picture of the scene's light: a grey card's for the middle three fifths, and the start
 /// house's curve.
-fn asked_for(mut lights: Vec<f32>) -> f32 {
+pub(super) fn asked_for(mut lights: Vec<f32>) -> f32 {
     lights.sort_by(f32::total_cmp);
     let mid = &lights[lights.len() / 5..lights.len() * 4 / 5];
     let ev = (0.18 / (mid.iter().sum::<f32>() / mid.len() as f32).max(1e-6)).log2();
@@ -96,6 +96,7 @@ fn to_and_fro(cloth: bool, looks: usize, dwell: u32) -> Vec<[[f32; 6]; 2]> {
         }
         all.push(both);
     }
+    println!("curtain {cloth}, the ways {}", told(&b));
     all
 }
 
@@ -161,4 +162,81 @@ fn looks_from_window_to_window_do_not_add_up() {
     for (cloth, side, by, eye) in grown {
         assert!(by.iter().all(|v| if cloth { (0.9..1.1).contains(v) } else { (0.8..1.2).contains(v) }) && eye.abs() < 0.2, "curtain {cloth}, side {side}: {by:.2?}, the eye {eye:.2}");
     }
+}
+
+/// The house with a doorway from the room with the window to the one without.
+pub(super) fn joined_house() -> Scene {
+    let mut s = house();
+    let wall = s.solids.iter().position(|w| w.0[0] == 6.2 && w.1[0] < 6.4).expect("the wall between the rooms");
+    let Solid(lo, hi, rho) = s.solids[wall];
+    s.solids[wall] = Solid(lo, [hi[0], -2.6, hi[2]], rho);
+    s.solids.push(Solid([lo[0], -1.6, lo[2]], hi, rho));
+    s.solids.push(Solid([lo[0], -2.6, 2.1], [hi[0], -1.6, hi[2]], rho));
+    s
+}
+/// The room's level, and what each way the camera faced holds of it: as seen, and without our own light brought back to the whole.
+fn told(b: &Bench) -> String {
+    let w = b.card.read(&b.sky, 2048 + 256, 8 * 48);
+    let at = |i: usize| f32::from_le_bytes(w[i * 4..i * 4 + 4].try_into().unwrap());
+    let level = b.card.read(&b.sky, 2048 + 20, 4);
+    let of: Vec<String> = (0..8).map(|k| k * 12).map(|k| format!("{:.2}/{:.2}", at(k + 1), at(k + 7) * 4.0)).collect();
+    format!("{:.2} of {}", f32::from_le_bytes(level.try_into().unwrap()), of.join(" "))
+}
+/// The mean light of the probes on what is seen of the room without a window.
+fn in_the_dark_room(seen: &Seen, lights: impl Fn(usize) -> Option<f32>) -> f32 {
+    let of = |i: usize| seen.at[i].filter(|(p, _)| p[0] > 6.4 && p[0] < 10.35 && p[1] < 5.1).and_then(|_| lights(i));
+    let on: Vec<f32> = (0..seen.at.len()).filter_map(of).collect();
+    on.iter().sum::<f32>() / on.len().max(1) as f32 * K
+}
+
+/// From a room with the sun in it, looked at all round, through the doorway into a dark one, at a walk: a second after the
+/// camera stands there the dark room has no more than 1.5 times the light it has when a cut leads there. And the first frame that
+/// looks a way not looked before does not have the last room's level: it is no brighter than those after it, by a tenth.
+#[test]
+#[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored simple::street"]
+fn a_dark_room_walked_into_is_not_lit_by_the_last() {
+    const FROM: V3 = [4.6, -2.1, 1.6];
+    const TO: V3 = [7.7, -2.1, 1.6];
+    // (1.4 m a second, 30 frames.)
+    const STEPS: u32 = 66;
+    let start = |b: &mut Bench| {
+        for yaw in [90.0, 135.0, 180.0, -90.0, -45.0, 0.0] {
+            let seen = b.look(FROM, yaw);
+            (0..30).for_each(|_| b.go(&seen, false));
+        }
+    };
+    let dark = |b: &Bench, seen: &Seen| in_the_dark_room(seen, |i| Some(b.means[i]));
+    let mut b = Bench::of(Way::Simple, 1.0, joined_house());
+    b.openings = vec![WINDOW];
+    start(&mut b);
+    let mut on_the_way = Vec::new();
+    for i in 1..=STEPS {
+        let seen = b.look(along(FROM, std::array::from_fn(|k| TO[k] - FROM[k]), i as f32 / STEPS as f32), 0.0);
+        b.go(&seen, false);
+        if i % 11 == 0 {
+            on_the_way.push(dark(&b, &seen));
+            println!("after {i} steps the ways {}", told(&b));
+        }
+    }
+    let (ahead, aside) = (b.look(TO, 0.0), b.look(TO, 60.0));
+    let mut stay = |b: &mut Bench, seen: &Seen| [30, 60, 90].map(|n| ((0..n).for_each(|_| b.go(seen, false)), dark(b, seen)).1);
+    let there = stay(&mut b, &ahead);
+    let level = |b: &Bench| f32::from_le_bytes(b.card.read(&b.sky, 2048 + 20, 4).try_into().unwrap()) * K;
+    let first: Vec<[f32; 2]> = (0..8).map(|_| (b.go(&aside, false), [level(&b), dark(&b, &aside)]).1).collect();
+    let walked = [there, stay(&mut b, &aside)];
+    println!("the first frames that look aside (the level, the light) {first:.3?}, at last {:.3?}", [level(&b), walked[1][2]]);
+    println!("there the ways {}", told(&b));
+    let mut c = Bench::of(Way::Simple, 1.0, joined_house());
+    c.openings = vec![WINDOW];
+    start(&mut c);
+    c.go(&ahead, false);
+    c.go(&ahead, true);
+    let cut = [stay(&mut c, &ahead), stay(&mut c, &aside)];
+    let truth = [&ahead, &aside].map(|s| in_the_dark_room(s, |i| (i % 8 == 0).then(|| s.at[i].map_or(0.0, |(p, n)| b.scene.truth(p, n, 1.0)))));
+    println!("walking in {on_the_way:.2?}; there, after 1, 3 and 6 s, ahead and aside {walked:.2?}; by a cut {cut:.2?}; should be {truth:.2?}");
+    for (w, c) in walked.iter().zip(&cut) {
+        assert!(w[0] < 1.5 * c[2], "{walked:.2?} against {cut:.2?}");
+    }
+    let after = |k: usize| first[1..].iter().map(|f| f[k]).fold(0.0, f32::max);
+    assert!((0..2).all(|k| first[0][k] < 1.1 * after(k)), "one bright frame: {first:.3?}");
 }

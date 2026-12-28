@@ -7,7 +7,8 @@
 //! within a factor of two of it (`room_settled`, `screenprobes_kept.hlsli`): a window or a lamp counts as one bright wall. It
 //! stands in the place of the held mean of rooms, so a way whose end nobody has seen takes it too. The title's own cones
 //! shade the corners, behind the probes. It is the same whichever way the camera looks: each of eight ways it faces keeps the
-//! level seen there, and the room's is their mean (`ROOM_WAYS`), or a lit curtain in view would turn the whole room up. Outside nothing changes. A room is flatter with it. By day what is bright in a room
+//! level seen there, and the room's is their mean (`ROOM_WAYS`), or a lit curtain in view would turn the whole room up. Into a
+//! darker room the last one's light does not come along (`ROOM_LEFT`). Outside nothing changes. A room is flatter with it. By day what is bright in a room
 //! also keeps its light however small or patterned it is (`kept_find`), as a curtain of leaves before the window.
 //!
 //! The idea of one room level that windows and lamps cannot pull is the Ravana project's
@@ -40,9 +41,18 @@ pub(super) fn own() -> Option<f32> {
         own
     })
 }
+/// What holds where `LARP_SIMPLE_ROOM_LEFT` is not set.
+const LEFT_DEFAULT: bool = false;
+/// Whether a brighter room's level is left behind on the way into a darker one, and an old one goes (`LARP_SIMPLE_ROOM_LEFT=1`;
+/// off: both stay).
+pub(super) fn left() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on_or("LARP_SIMPLE_ROOM_LEFT", LEFT_DEFAULT))
+}
 /// What stands before the simple light's text.
-pub(super) fn define(own: Option<f32>) -> String {
-    own.map_or(String::new(), |own| format!("#define SIMPLE_ROOM 1\r\n#define SIMPLE_ROOM_OWN {own:.4}\r\n"))
+pub(super) fn define(own: Option<f32>, left: bool) -> String {
+    let left = if left { "#define SIMPLE_ROOM_LEFT 1\r\n" } else { "" };
+    own.map_or(String::new(), |own| format!("#define SIMPLE_ROOM 1\r\n#define SIMPLE_ROOM_OWN {own:.4}\r\n{left}"))
 }
 
 #[cfg(test)]
@@ -55,7 +65,7 @@ mod tests {
     fn it_is_on_unless_turned_off() {
         assert!([None, Some(""), Some(" 1 "), Some("2"), Some("-1"), Some("on"), Some("NaN")].into_iter().all(|v| asked(v) == Some(OWN)));
         assert_eq!([Some(" 0 "), Some("off"), Some("flat"), Some("0.2")].map(asked), [None, None, Some(0.0), Some(0.2)]);
-        assert_eq!((define(None), define(Some(0.0))), (String::new(), "#define SIMPLE_ROOM 1\r\n#define SIMPLE_ROOM_OWN 0.0000\r\n".to_string()));
+        assert_eq!((define(None, true), define(Some(0.0), false)), (String::new(), "#define SIMPLE_ROOM 1\r\n#define SIMPLE_ROOM_OWN 0.0000\r\n".to_string()));
     }
 
     /// It compiles with every other part of the simple light; it changes the pass that settles the level, the one
@@ -68,14 +78,16 @@ mod tests {
         let text = simple::text(true, false, false);
         let off = code(&text);
         for own in [OWN, 0.0] {
-            let on = code(&format!("{}{text}", define(Some(own))));
+            let on = code(&format!("{}{text}", define(Some(own), true)));
             assert_eq!(std::array::from_fn::<bool, 4, _>(|i| on[i] != off[i]), [true, true, false, true], "{own}");
         }
         // (In play the air knows its own room, `KEPT_OWN`: without a level, after a cut, it then takes the ways it knows alone.)
         let text = format!("#define KEPT_OWN 1\r\n{text}");
-        let (off, on) = (code(&text), code(&format!("{}{text}", define(Some(OWN)))));
+        let (off, on) = (code(&text), code(&format!("{}{text}", define(Some(OWN), true))));
         assert_eq!(std::array::from_fn::<bool, 4, _>(|i| on[i] != off[i]), [true, true, true, true]);
-        code(&format!("{}{}{}{}", simple::mended(), simple::glare::define(true), define(Some(OWN)), simple::text(true, true, true)));
+        let levels = |left| crate::host::compile(&format!("{}{text}", define(Some(OWN), left)), s!("kept_means"), s!("cs_5_1")).expect("compiles");
+        assert!(levels(true) != levels(false), "what is left behind is the levels' pass's");
+        code(&format!("{}{}{}{}", simple::mended(), simple::glare::define(true), define(Some(OWN), true), simple::text(true, true, true)));
         assert!(!crate::screenprobes::source().contains("#define SIMPLE_ROOM"));
     }
 

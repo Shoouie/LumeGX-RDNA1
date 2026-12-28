@@ -20,7 +20,7 @@ fn with_a_man(mut s: Scene) -> Scene {
 }
 /// A shop open to the street over its whole front, a sunlit house front across, no sun inside: a counter, shelves along
 /// the walls. (The street's surfaces have about half the light of the title's distant ground, as in the game.)
-fn shop() -> Scene {
+pub(super) fn shop() -> Scene {
     let solids = vec![
         Solid([-300.0, -300.0, -1.0], [300.0, 300.0, 0.1], 0.3),
         Solid([-20.0, -14.0, 0.0], [26.0, -12.8, 14.0], 0.5),
@@ -35,8 +35,8 @@ fn shop() -> Scene {
     Scene { solids, rooms: vec![([0.13, 0.13, 0.1], [6.2, 9.07, 2.86])], ground: 6000.0, ..Default::default() }
 }
 /// Its front as the title's opening.
-const FRONT: [V3; 4] = [[0.13, 0.13, 0.1], [6.2, 0.13, 0.1], [6.2, 0.13, 2.6], [0.13, 0.13, 2.6]];
-const SHOP: [(&str, V3, f32); 4] =
+pub(super) const FRONT: [V3; 4] = [[0.13, 0.13, 0.1], [6.2, 0.13, 0.1], [6.2, 0.13, 2.6], [0.13, 0.13, 2.6]];
+pub(super) const SHOP: [(&str, V3, f32); 4] =
     [("at the front from the back", [2.6, 8.4, 1.6], -90.0), ("at the front from the middle", [2.6, 4.4, 1.6], -90.0), ("along the shelves", [3.2, 1.2, 1.6], 125.0), ("away from the front", [2.6, 0.9, 1.6], 90.0)];
 
 /// Round the room from its middle, and from its far end: at the window, along the walls, away from the window.

@@ -12,7 +12,7 @@ use super::*;
 
 const SOURCE: &str = include_str!("../screenprobes_lamppics.hlsl");
 /// 32 bytes a lamp, from [`SKY_BYTES`] on (the shader's `PICTURES_AT`).
-const BYTES: u64 = LAMPS_MOST as u64 * 32;
+pub(super) const BYTES: u64 = LAMPS_MOST as u64 * 32;
 
 fn asked(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")

@@ -129,7 +129,7 @@ to 26 MB of graphics memory.
   difference from it only a third (as a power). The level is where the light about all probes in rooms settles, each held
   within a factor of two, kept for eight ways the camera faces, so a window or a lamp in view hardly moves it. It stands in
   for the mean of the places above. Known: the ways are let go by distance only, so a dark room entered from a bright one
-  can be too bright for its first metres.
+  can be too bright for its first metres (`LARP_SIMPLE_ROOM_LEFT=1`, on trial, is against that).
 - **A lamp switched off (or on)**: where most of the surfaces in view change clearly from one frame to the next (by a fifth
   on the mean, of which each counts for 30 % at most), and stay so for four ticks of 1/30 s, what is kept off screen from
   before is no longer read. A light on a part of the view (a car's headlights, a sign on a wall) is no switch, and of

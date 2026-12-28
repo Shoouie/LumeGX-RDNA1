@@ -12,12 +12,12 @@ const AWAY: (V3, f32) = ([4.0, 4.6, 1.6], -90.0);
 const DARK: (V3, f32) = ([8.3, 4.6, 1.6], -90.0);
 const STREET: [(V3, f32); 2] = [([1.0, 9.5, 1.7], -20.0), ([4.0, 11.5, 1.7], -90.0)];
 
-type Box3 = (V3, V3, V3);
+pub(super) type Box3 = (V3, V3, V3);
 /// The places: a box about the surface and its normal.
-const LIT_ROOM: [Box3; 2] = [([3.0, -1.0, 0.0], [5.0, 0.6, 0.2], [0.0, 0.0, 1.0]), ([6.1, -0.5, 0.4], [6.3, 1.5, 1.9], [-1.0, 0.0, 0.0])];
-const DARK_ROOM: [Box3; 2] = [([7.0, -1.5, 0.0], [9.8, 1.5, 0.2], [0.0, 0.0, 1.0]), ([10.2, -1.5, 0.4], [10.4, 1.5, 1.9], [-1.0, 0.0, 0.0])];
+pub(super) const LIT_ROOM: [Box3; 2] = [([3.0, -1.0, 0.0], [5.0, 0.6, 0.2], [0.0, 0.0, 1.0]), ([6.1, -0.5, 0.4], [6.3, 1.5, 1.9], [-1.0, 0.0, 0.0])];
+pub(super) const DARK_ROOM: [Box3; 2] = [([7.0, -1.5, 0.0], [9.8, 1.5, 0.2], [0.0, 0.0, 1.0]), ([10.2, -1.5, 0.4], [10.4, 1.5, 1.9], [-1.0, 0.0, 0.0])];
 
-fn mean_at(seen: &Seen, means: &[f32], (lo, hi, m): Box3) -> f32 {
+pub(super) fn mean_at(seen: &Seen, means: &[f32], (lo, hi, m): Box3) -> f32 {
     let on: Vec<f32> = seen
         .at
         .iter()
@@ -27,10 +27,10 @@ fn mean_at(seen: &Seen, means: &[f32], (lo, hi, m): Box3) -> f32 {
     assert!(on.len() >= 3, "{} probes at {lo:?}", on.len());
     on.iter().sum::<f32>() / on.len() as f32
 }
-fn at(b: [Box3; 2]) -> impl Fn(&Seen, &[f32]) -> [f32; 2] + Copy {
+pub(super) fn at(b: [Box3; 2]) -> impl Fn(&Seen, &[f32]) -> [f32; 2] + Copy {
     move |seen, means| b.map(|b| mean_at(seen, means, b))
 }
-fn far(a: f32, b: f32) -> f32 {
+pub(super) fn far(a: f32, b: f32) -> f32 {
     (a / b).max(b / a)
 }
 /// What each place should get: the mean over a few points of it.
@@ -85,7 +85,7 @@ fn turning(b: &Bench, f: f32) -> Seen {
 
 /// The house by day, a dim lamp in the room with the window (the trace holds a hit under what is lit about the probe, and
 /// so gives a black room nothing).
-fn day_house() -> Scene {
+pub(super) fn day_house() -> Scene {
     let mut s = house();
     s.lamp = Some(([3.2, 1.0, 2.5], 60.0));
     s
@@ -244,6 +244,14 @@ fn a_lamp_switched_off_fades() {
     [Way::Simple, Way::Now].into_iter().for_each(switched_off);
 }
 fn switched_off(way: Way) {
+    for (what, left) in left_of_a_lamp(way) {
+        for i in 0..2 {
+            assert!(left[1][i] < 0.3 && left[3][i] < 0.1, "{way:?}, {what}, {}: {left:.3?}", PLACES[i]);
+        }
+    }
+}
+/// The share of its light left at both places 0.5, 1, 1.5 and 2 s after it is switched off, faced and not.
+pub(super) fn left_of_a_lamp(way: Way) -> Vec<(&'static str, Vec<[f32; 2]>)> {
     let mut worst = Vec::new();
     for (what, (e, y), (e2, y2)) in [("facing it", FACING, AWAY), ("facing away", AWAY, FACING)] {
         let mut b = Bench::of(way, NIGHT, lamp_house(LAMP));
@@ -263,37 +271,35 @@ fn switched_off(way: Way) {
         println!("{way:?}, {what}: on {on:.3?}, the share left after 0.5, 1, 1.5 and 2 s {left:.3?}");
         worst.push((what, left));
     }
-    for (what, left) in worst {
-        for i in 0..2 {
-            assert!(left[1][i] < 0.3 && left[3][i] < 0.1, "{way:?}, {what}, {}: {left:.3?}", PLACES[i]);
-        }
-    }
+    worst
 }
 
+/// The lit room with a sign of a few pixels in it, a thousand times brighter than its walls.
+fn speck() -> Scene {
+    let mut s = lamp_house(LAMP);
+    s.glow.push((s.solids.len(), 100_000.0));
+    s.solids.push(Solid([0.12, 2.0, 1.5], [0.16, 2.03, 1.53], 0.5));
+    s
+}
+/// The light at both places, the camera still, and the 95th of 100 of its changes from frame to frame (a share of it).
+fn steady(way: Way, scene: Scene, look: (V3, f32)) -> [(f32, f32); 2] {
+    let mut b = Bench::of(way, NIGHT, scene);
+    let seen = b.look(look.0, look.1);
+    b.stay_at(&seen, 80, at(LIT_ROOM));
+    let runs: Vec<[f32; 2]> = (0..101).map(|_| (b.go(&seen, false), at(LIT_ROOM)(&seen, &b.means)).1).collect();
+    std::array::from_fn(|i| {
+        let mean = runs.iter().map(|r| r[i]).sum::<f32>() / runs.len() as f32;
+        let mut change: Vec<f32> = runs.windows(2).map(|w| (w[1][i] - w[0][i]).abs() / mean).collect();
+        change.sort_by(f32::total_cmp);
+        (mean, change[95])
+    })
+}
 /// The lit room's light from one frame to the next, the camera still, with a sign of a few pixels a thousand times
 /// brighter than the walls in it: the 95th of 100 changes is 4.5 % or less at each place (the normal light: printed).
 /// The player's figure, bright, changes the light by under a tenth.
 #[test]
 #[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored simple::street"]
 fn a_bright_speck_does_not_flash_and_the_figure_is_not_kept() {
-    let speck = || {
-        let mut s = lamp_house(LAMP);
-        s.glow.push((s.solids.len(), 100_000.0));
-        s.solids.push(Solid([0.12, 2.0, 1.5], [0.16, 2.03, 1.53], 0.5));
-        s
-    };
-    let steady = |way: Way, scene: Scene, look: (V3, f32)| {
-        let mut b = Bench::of(way, NIGHT, scene);
-        let seen = b.look(look.0, look.1);
-        b.stay_at(&seen, 80, at(LIT_ROOM));
-        let runs: Vec<[f32; 2]> = (0..101).map(|_| (b.go(&seen, false), at(LIT_ROOM)(&seen, &b.means)).1).collect();
-        std::array::from_fn::<(f32, f32), 2, _>(|i| {
-            let mean = runs.iter().map(|r| r[i]).sum::<f32>() / runs.len() as f32;
-            let mut change: Vec<f32> = runs.windows(2).map(|w| (w[1][i] - w[0][i]).abs() / mean).collect();
-            change.sort_by(f32::total_cmp);
-            (mean, change[95])
-        })
-    };
     let now = steady(Way::Now, speck(), FACING);
     let (plain, simple, trace) = (steady(Way::Simple, lamp_house(LAMP), FACING), steady(Way::Simple, speck(), FACING), steady(Way::Trace, speck(), FACING));
     println!("(mean, p95 change): simple without the speck {plain:.4?}, with it {simple:.4?}, the normal light with it {now:.4?}, its trace alone {trace:.4?}");

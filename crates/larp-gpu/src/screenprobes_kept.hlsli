@@ -257,7 +257,8 @@ static const float ROOM_FEWEST = 8;
 // A room has one level whichever way it is seen; what is in view has not (towards a lit curtain two stops more than away from
 // it), and a level that followed the view would turn the room up and down with each look. So each of eight ways the camera faces
 // keeps the level seen there, and where the camera stood, and the room's is the mean of theirs: those from more than some
-// steps away count less and then not at all, none after a cut or once a light was switched.
+// steps away count less and then not at all, as do those seen a minute or two ago (the day goes), and none after a cut or once a
+// light was switched. (`ROOM_BYTES` a way: the level, the place, the level less our own light, when it was seen.)
 static const uint ROOM_WAYS_AT = KEPT_STATE + 256;
 static const uint ROOM_WAYS = 8;
 // The level a way sees holds our own light too: walls lit by the room's level give it back, and would add to it with each look to
@@ -265,6 +266,12 @@ static const uint ROOM_WAYS = 8;
 // back to the whole: seen one way only it is the level seen there, as without this.
 static const float ROOM_ROUND = 0.75;
 static const float2 ROOM_STEPS = float2(1.5, 4);
+static const float2 ROOM_AGE = float2(1800, 3600);
+static const uint ROOM_BYTES = 48;
+// Into a darker room the last one's light does not come along: past so many metres a way that is so many stops brighter than
+// what is in view counts no more. (Not on the spot: there the other side of a room may well be that much brighter.)
+static const float2 ROOM_LEFT = float2(0.7, 1.5);
+static const float2 ROOM_BRIGHTER = float2(0.5, 1.5);
 uint room_way() {
     float2 f = mul(basis(), float3(0, 0, 1)).xy;
     return uint(floor(atan2(f.y, f.x) / 6.2831853 * ROOM_WAYS + ROOM_WAYS + 0.5)) % ROOM_WAYS;
@@ -283,6 +290,10 @@ float4 room_settled(float4 old, float4 n, float4 past, float3 hue) {
         : n.w > ROOM_MOST_PAST * n.x ? eased(ROOM_FALLS) * past.y / n.w : eased(ROOM_SETTLES) * n.y / n.x;
     return float4(lerp(colour, now, eased(ROOM_SETTLES)) * exp2(was + moved), 1);
 }
+// What a way sees (`s`) less the share of the room's level it gives back.
+float room_first(float s, float4 level) {
+    return level.w > 0 ? clamp(s - ROOM_ROUND * dot(level.rgb, LUMA), 0.4 * (1 - ROOM_ROUND) * s, 2 * (1 - ROOM_ROUND) * s) : (1 - ROOM_ROUND) * s;
+}
 #endif
 
 // Once a frame, for every probe: the held means from what the probes' ways ended on last frame, the sky cube's levels,
@@ -300,7 +311,7 @@ void kept_means(uint gi : SV_GroupIndex)
     uint view = 0;
 #endif
 #ifdef SIMPLE_ROOM
-    uint room_word = ROOM_WAYS_AT + room_way() * 32;
+    uint room_word = ROOM_WAYS_AT + room_way() * ROOM_BYTES;
     float4 room_old = asfloat(sky.Load4(room_word));
     float room_at = room_old.w > 0 ? log2(max(dot(room_old.rgb, LUMA), 1e-12)) : 0;
     float4 room_n = 0, room_far = 0, room_colour = 0;
@@ -354,6 +365,9 @@ void kept_means(uint gi : SV_GroupIndex)
 #ifdef SIMPLE_GLARE
     sky.Store(KEPT_VIEW, kept_view);
 #endif
+#ifdef SKYWARD
+    skyward_settled((hygiene & HY_RESET) != 0);
+#endif
     CubeLevels cube = cube_levels();
     sky.Store4(KEPT_CUBE, asuint(float4(cube.ground, cube.sky)));
     float day = (g4_flags & G4_CUBE) != 0 ? daylight_gate() : 0;
@@ -368,23 +382,40 @@ void kept_means(uint gi : SV_GroupIndex)
             // (At a cut the probes are of the view before; one that is kept on screen while a light is switched goes by itself.)
             bool none = (hygiene & HY_RESET) != 0, switched = abs(asfloat(sky.Load(KEPT_CLOCK + 8))) >= 4;
             float4 mean = 0;
-            float levels_of = 0;
+            float levels_of = 0, in_view = asfloat(sky.Load(room_word + 28));
+#ifdef SIMPLE_ROOM_LEFT
+            // (A way not seen since the last cut has no level yet: what is seen now is, or the last room's would all count for one frame.)
+            bool viewed = room_old.w > 0;
+            if (!viewed && sum.w > 0) {
+                float s = dot(room_settled(room_old, room_held[0], room_past[0], room_hue[0].rgb).rgb, LUMA);
+                in_view = room_first(s, old);
+                viewed = s > 0;
+            }
+#endif
             for (uint way = 0; way < ROOM_WAYS; way++) {
-                uint word = ROOM_WAYS_AT + way * 32;
+                uint word = ROOM_WAYS_AT + way * ROOM_BYTES;
                 bool here = word == room_word;
                 if (none || (switched && !here)) sky.Store4(word, uint4(0, 0, 0, 0));
                 else if (here && sum.w > 0) {
                     float4 seen = room_settled(room_old, room_held[0], room_past[0], room_hue[0].rgb);
-                    float s = dot(seen.rgb, LUMA), given = dot(old.rgb, LUMA), had = asfloat(sky.Load(word + 28));
-                    float first = old.w > 0 ? clamp(s - ROOM_ROUND * given, 0.4 * (1 - ROOM_ROUND) * s, 2 * (1 - ROOM_ROUND) * s) : (1 - ROOM_ROUND) * s;
+                    float s = dot(seen.rgb, LUMA), had = asfloat(sky.Load(word + 28)), first = room_first(s, old);
                     sky.Store(word + 28, asuint(room_old.w > 0 ? lerp(had, first, eased(0.2)) : first));
                     sky.Store4(word, asuint(seen));
                     sky.Store3(word + 16, asuint(eye()));
+                    sky.Store(word + 32, sky.Load(KEPT_CLOCK));
                 }
                 float4 l = asfloat(sky.Load4(word));
                 float3 stood = asfloat(sky.Load3(word + 16));
-                float most = dot(l.rgb, LUMA), counts = l.w > 0 && most > 1e-9 && most < 1e20 ? 1 - smoothstep(ROOM_STEPS.x, ROOM_STEPS.y, distance(eye(), stood)) : 0;
-                if (counts > 0) mean += float4(l.rgb / most, 1) * counts, levels_of += log2(max(asfloat(sky.Load(word + 28)) / (1 - ROOM_ROUND), 1e-9)) * counts;
+                float most = dot(l.rgb, LUMA), less = max(asfloat(sky.Load(word + 28)), 1e-9), counts = 0;
+                if (l.w > 0 && most > 1e-9 && most < 1e20) {
+                    float off = distance(eye(), stood), age = asfloat(sky.Load(KEPT_CLOCK)) - asfloat(sky.Load(word + 32));
+                    counts = 1 - smoothstep(ROOM_STEPS.x, ROOM_STEPS.y, off);
+#ifdef SIMPLE_ROOM_LEFT
+                    counts *= 1 - smoothstep(ROOM_AGE.x, ROOM_AGE.y, age);
+                    if (!here && viewed) counts *= 1 - smoothstep(ROOM_LEFT.x, ROOM_LEFT.y, off) * smoothstep(ROOM_BRIGHTER.x, ROOM_BRIGHTER.y, log2(less / max(in_view, 1e-9)));
+#endif
+                }
+                if (counts > 0) mean += float4(l.rgb / most, 1) * counts, levels_of += log2(max(less / (1 - ROOM_ROUND), 1e-9)) * counts;
             }
             if (none) sky.Store4(KEPT_HELD + 16, uint4(0, 0, 0, 0));
             else if (sum.w > 0 && mean.w > 0) sky.Store4(KEPT_HELD + 16, asuint(float4(mean.rgb / mean.w * exp2(levels_of / mean.w), 1)));
@@ -420,7 +451,7 @@ void kept_means(uint gi : SV_GroupIndex)
             sky.Store4(KEPT_HELD, uint4(0, 0, 0, 0));
             sky.Store4(KEPT_HELD + 16, uint4(0, 0, 0, 0));
 #ifdef SIMPLE_ROOM
-            for (uint gone = 0; gone < ROOM_WAYS; gone++) sky.Store4(ROOM_WAYS_AT + gone * 32, uint4(0, 0, 0, 0));
+            for (uint gone = 0; gone < ROOM_WAYS; gone++) sky.Store4(ROOM_WAYS_AT + gone * ROOM_BYTES, uint4(0, 0, 0, 0));
 #endif
             sky.Store(KEPT_DROPPED, sky.Load(KEPT_DROPPED) + 1);
         }

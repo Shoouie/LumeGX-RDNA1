@@ -915,6 +915,9 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     logs[gi] = float4((hit || capped_exit) ? float2(log2(max(lum, 1e-4)), 1) : 0, local_on ? float2(local_log, 1) : 0);
     if (inside) openings_begin(gi);
     if (gi == 0) probe_albedo = active && !inside && (g4_flags & G4_SKY) != 0 ? local_albedo(pixel) : 0;
+#ifdef SKYWARD
+    if (gi == 0) up_room = active && !inside && by_a_room(pixel, z, size) ? 1 : 0;
+#endif
     GroupMemoryBarrierWithGroupSync();
     for (uint a = 32; a > 0; a >>= 1) {
         if (active && gi < a) logs[gi] += logs[gi + a];
@@ -954,6 +957,9 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     uint way = active && !inside && !hit ? occ_way(origin, n, dir) : OCC_WAY_BLOCKED;
     ways[gi] = active && !inside ? float2(!hit && !rejected && way == OCC_WAY_OPEN ? 1 : 0, hit || rejected || way == OCC_WAY_BLOCKED ? 1 : 0) : 0;
 #endif
+#ifdef SKYWARD
+    up_way(gi, active && !inside && up_room == 0, ways[gi], dir.z, up_clear);
+#endif
     GroupMemoryBarrierWithGroupSync();
     for (uint b = 32; b > 0; b >>= 1) {
         if (active && gi < b) {
@@ -965,6 +971,10 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     float4 own = hits[0];
     float settled = ways[0].x + ways[0].y;
     float p_open = settled > 0 ? ways[0].x / settled : 0.5;
+#ifdef SKYWARD
+    if (gi == 0 && active && !inside && up_tells(p) && (hygiene & HY_HOLD) == 0) skyward_told();
+    [branch] if (active && !inside && way == OCC_WAY_UNSEEN && up_room == 0 && dir.z > 0) p_open = skyward(dir.z, 8);
+#endif
     float3 hit_mean = own.w > 0 ? own.rgb / own.w : 0;
     // HY_REJECT_FILL: a rejected hit, and outside a hit with no kept colour, takes the brighter of the probe's valid
     // hits' mean and the surface's colour times its level.

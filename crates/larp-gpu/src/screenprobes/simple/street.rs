@@ -7,6 +7,8 @@ use super::super::worldcache::tests::{CELLS, Card, bytes32, consts, half_bits};
 use super::super::*;
 
 mod cost;
+mod daylight;
+mod films;
 mod held;
 mod levels;
 mod normal;
@@ -15,7 +17,10 @@ mod rooms;
 mod signs;
 mod skips;
 mod steady;
+mod trims;
+mod turns;
 mod looks;
+mod solid;
 
 const W: u32 = 1920;
 const H: u32 = 1072;
@@ -344,6 +349,8 @@ struct Bench {
     took: f64,
     /// The steps of a ray on screen.
     steps: u32,
+    /// The time a frame takes, in 30ths of a second.
+    ticks: f32,
     /// Asked for: what the trace writes for the filter, each texel's light and its ray's length (its means are not
     /// written then).
     texels: Option<Vec<u8>>,
@@ -357,7 +364,25 @@ fn tried(mut text: String) -> String {
             text = text.replace(now, &std::fs::read_to_string(f).expect(name));
         }
     }
+    swapped(text)
+}
+/// The text with what stands in [`SWAPS`].
+fn swapped(mut text: String) -> String {
+    SWAPS.with_borrow(|swaps| {
+        if !swaps.is_empty() {
+            text = text.replace("\r\n", "\n");
+        }
+        for (was, is) in swaps {
+            assert_eq!(text.matches(was).count(), 1, "{was}");
+            text = text.replace(was, is);
+        }
+    });
     text
+}
+
+/// A light as the probes' means hold it, by channel.
+fn colour_of(w: u32) -> V3 {
+    std::array::from_fn(|c| (w >> (9 * c) & 511) as f32 * 2f32.powi((w >> 27) as i32 - 24))
 }
 
 impl Bench {
@@ -370,12 +395,13 @@ impl Bench {
         Bench::on(card, way, day, scene)
     }
     fn on(card: Card, way: Way, day: f32, scene: Scene) -> Bench {
+        // (A room's level that is left behind, `room::left`: the bench has it where its switch is not set.)
         let text = match way {
-            Way::Simple => tried(super::mended().to_owned() + super::glare::define(true) + &super::room::define(super::room::own()) + &super::text(true, false, false)),
+            Way::Simple => tried(super::mended().to_owned() + super::glare::define(true) + &super::levels(super::room::left() || std::env::var_os("LARP_SIMPLE_ROOM_LEFT").is_none()) + &super::text(true, false, false)),
             Way::Glowing => super::mended().to_owned() + &super::text(false, false, false),
             Way::Steady => super::mended().to_owned() + &super::text(true, true, true),
             Way::Trace => source_with(true, false, &["OCC_OWN", "OCC_START", "OCC_THIN", "OCC_NO_BODIES"]),
-            Way::Now => source_with(true, false, &NOW.into_iter().chain(kept::glow_held().then_some(kept::GLOW_HELD)).chain(kept::trials()).collect::<Vec<_>>()),
+            Way::Now => swapped(source_with(true, false, &NOW.into_iter().chain(kept::glow_held().then_some(kept::GLOW_HELD)).chain(kept::trials()).chain(super::solid::TRIED.get().unwrap_or_else(|| std::env::var("LARP_PROBE_SKYWARD").is_ok_and(|v| v.trim() == "1")).then_some(SKYWARD)).chain(NEAREST.get().then_some(PIXEL_NEAREST)).collect::<Vec<_>>())),
         };
         let grid = [
             (card.pso(&text, s!("occ_scroll")), [16, 16, 16], true),
@@ -509,19 +535,24 @@ impl Bench {
         let have_history = u32::from(had.is_some());
         let tint = self.tint_before.replace(seen.tint.clone().unwrap_or_default());
         let tint = if have_history == 1 { tint.unwrap_or_default() } else { seen.tint.clone().unwrap_or_default() };
-        let lit: Vec<u8> = had
-            .unwrap_or_else(|| seen.lit.clone())
-            .iter()
-            .enumerate()
-            .flat_map(|(i, &(own, rho, probe, z))| {
-                let l: [[u8; 2]; 3] = match tint.get(i) {
-                    None => [half_bits(own / K + rho * self.means[probe as usize]).to_le_bytes(); 3],
-                    Some(t) => std::array::from_fn(|c| half_bits(t[c] * (own / K + rho * self.colour(probe as usize)[c])).to_le_bytes()),
-                };
-                let z = half_bits(z).to_le_bytes();
-                [l[0][0], l[0][1], l[1][0], l[1][1], l[2][0], l[2][1], z[0], z[1]]
-            })
-            .collect();
+        let had = had.unwrap_or_else(|| seen.lit.clone());
+        let (had, tint, me): (&[(f32, f32, u32, f32)], &[V3], _) = (&had, &tint, (&self.means, &self.words));
+        let texel = |i: usize| {
+            let (own, rho, probe, z) = had[i];
+            let l: [[u8; 2]; 3] = match tint.get(i) {
+                None => [half_bits(own / K + rho * me.0[probe as usize]).to_le_bytes(); 3],
+                Some(t) => {
+                    let of = colour_of(me.1[probe as usize]);
+                    std::array::from_fn(|c| half_bits(t[c] * (own / K + rho * of[c])).to_le_bytes())
+                }
+            };
+            let z = half_bits(z).to_le_bytes();
+            [l[0][0], l[0][1], l[1][0], l[1][1], l[2][0], l[2][1], z[0], z[1]]
+        };
+        let lit: Vec<u8> = std::thread::scope(|s| {
+            let parts: Vec<_> = (0..8).map(|t| s.spawn(move || (t * had.len() / 8..(t + 1) * had.len() / 8).flat_map(texel).collect::<Vec<u8>>())).collect();
+            parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
+        });
         let lit = card.texture(W / 2, H / 2, DXGI_FORMAT_R16G16B16A16_FLOAT, 8, &lit, true);
         let image = card.texture(2048, 256, DXGI_FORMAT_R32_UINT, 4, &vec![0u8; 2048 * 256 * 4], true);
         let k = card.input(&bytes32(&[K.to_bits(), (1.0 / K).to_bits(), 0, 0]));
@@ -548,7 +579,7 @@ impl Bench {
             HY_EXPIRE | HY_SUN | HY_SCRUB | HY_SCALE | HY_JITTER | HY_SKY_CUBE | HY_ROBUST | HY_REJECT_FILL | HY_OCC_QUICK | HY_LOCAL_CAP | HY_OPEN_SOLID
         };
         c[19] = have_history;
-        (c[24], c[25], c[27]) = (hygiene | self.bits | kept::HY_KEPT | if cut { HY_RESET } else { 0 }, MEAN_LIFE, 1.0f32.to_bits());
+        (c[24], c[25], c[27]) = (hygiene | self.bits | kept::HY_KEPT | if cut { HY_RESET } else { 0 }, MEAN_LIFE, self.ticks.to_bits());
         if self.way.in_play() {
             c[24] |= HY_REPROJECT | HY_EYE | HY_CEIL | HY_STEADY | HY_LAMP_OUTLIER | HY_LOOP | lampterm::HY_ALBEDO | street::HY_STREET;
             (c[21], c[26]) = (worldcache::WC_READ, 1.0f32.to_bits());
@@ -666,8 +697,7 @@ impl Bench {
 
     /// A probe's light of the frame before, by channel.
     fn colour(&self, probe: usize) -> V3 {
-        let w = self.words[probe];
-        std::array::from_fn(|c| (w >> (9 * c) & 511) as f32 * 2f32.powi((w >> 27) as i32 - 24))
+        colour_of(self.words[probe])
     }
 
     /// `frames` of `seen`, and the light at each of the places over the last 16.

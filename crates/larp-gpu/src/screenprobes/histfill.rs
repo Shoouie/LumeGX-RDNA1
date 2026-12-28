@@ -16,7 +16,7 @@
 //! Not inside a room (the title's mark in the scene's stencil): what a turning camera brings into view there would
 //! take light from as far away for settled, and its own comes in by a sixteenth a frame.
 //!
-//! While our own rays light the rooms (`title::rooms_ours`: also over a gap of some frames) the pixels of rooms are left out (`LARP_PROBE_FILL_ROOMS=1`: they are not). A
+//! While our own rays light the rooms (`title::rooms_ours`: also over a gap of some frames) the pixels of rooms are left out (`LARP_PROBE_FILL_ROOMS=1`: they are not; `0`: with Simple lighting too). A
 //! camera that turns there uncovered a strip at the picture's edge in every frame, and it took the light of the wall beside it, round
 //! a corner too, for settled: the light went round with the camera and came right by a sixteenth a frame.
 //!
@@ -49,15 +49,41 @@ fn far() -> bool {
     })
 }
 
-/// Whether pixels of rooms are filled too while our own rays light the rooms (`LARP_PROBE_FILL_ROOMS=1`: yes, as before).
-fn fills_rooms() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_PROBE_FILL_ROOMS").is_ok_and(|v| v.trim() == "1");
-        if !on {
-            tracing::info!("screen probes: while our rays light the rooms, what comes into view there starts with its own light, not its neighbours' (LARP_PROBE_FILL_ROOMS=1: theirs)");
+/// Where pixels of rooms start with their own light (`LARP_PROBE_FILL_ROOMS`). Not set: while our own rays light the rooms.
+/// `0`: with Simple lighting too, whose rooms have a settled level of their own. `1`: nowhere.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum OwnLight {
+    Rays,
+    RaysAndSimple,
+    Nowhere,
+}
+fn own_light_of(value: Option<&str>) -> OwnLight {
+    match value.map(str::trim) {
+        Some("1") => OwnLight::Nowhere,
+        Some("0") => OwnLight::RaysAndSimple,
+        _ => OwnLight::Rays,
+    }
+}
+impl OwnLight {
+    /// Whether it does now; `rays`: ours light the rooms, `simple`: Simple lighting with a settled level in rooms is on.
+    fn now(self, rays: bool, simple: bool) -> bool {
+        match self {
+            OwnLight::Rays => rays,
+            OwnLight::RaysAndSimple => rays || simple,
+            OwnLight::Nowhere => false,
         }
-        on
+    }
+}
+fn own_light_kind() -> OwnLight {
+    static ON: OnceLock<OwnLight> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let v = own_light_of(std::env::var("LARP_PROBE_FILL_ROOMS").ok().as_deref());
+        match v {
+            OwnLight::Nowhere => {}
+            OwnLight::Rays => tracing::info!("screen probes: while our rays light the rooms, what comes into view there starts with its own light, not its neighbours' (LARP_PROBE_FILL_ROOMS=1: theirs; =0: with Simple lighting too)"),
+            OwnLight::RaysAndSimple => tracing::info!("screen probes: what comes into view in a room starts with its own light, not its neighbours', with our rays and with Simple lighting (LARP_PROBE_FILL_ROOMS=0)"),
+        }
+        v
     })
 }
 
@@ -76,9 +102,9 @@ fn reach(far: bool, marks: bool, own_light: bool) -> u32 {
 fn rooms_line(marks: bool, own_light: bool) -> &'static str {
     match (marks, own_light) {
         (true, true) => "left out: what comes into view in a room starts with its own light",
-        (false, true) => "NOT left out, though our rays light them: the picture's room marks cannot be read, so rooms are filled like the street and their light may go round with the camera",
-        (_, false) if fills_rooms() => "filled from the pixels about them (LARP_PROBE_FILL_ROOMS=1)",
-        (_, false) => "filled from the pixels about them: our rays do not light the rooms now",
+        (false, true) => "NOT left out, though they are to start with their own light: the picture's room marks cannot be read, so rooms are filled like the street and their light may go round with the camera",
+        (_, false) if own_light_kind() == OwnLight::Nowhere => "filled from the pixels about them (LARP_PROBE_FILL_ROOMS=1)",
+        (_, false) => "filled from the pixels about them: nothing lights the rooms by itself now",
     }
 }
 fn later(reach: u32) -> u32 {
@@ -570,7 +596,8 @@ pub(crate) fn dispatched(list: &HostList, views: &Views) -> bool {
     let Some(tiles) = grown(&host.device, "history fill, tiles", &TILES, list_bytes(width, height)) else { return false };
     // While our rays light the rooms their surfaces' light is held in the world and right at once: a neighbour's, with the
     // neighbour's long history, would be another wall's and take a second to go.
-    let own_light = !fills_rooms() && title::rooms_ours();
+    // Simple lighting's rooms have a settled level, which their own light shows at once and a neighbour's puts off as long.
+    let own_light = own_light_kind().now(title::rooms_ours(), simple::settles_rooms());
     // The scene's depth the trace of this frame read, for its stencil plane: the rooms, which the far reach, or the whole fill, leaves out.
     let rooms = (far() || own_light)
         .then(|| {
@@ -639,6 +666,16 @@ mod tests {
         assert_eq!([reach(true, true, true), reach(false, true, true)], [3, 4]);
         assert_eq!([reach(true, true, false), reach(true, false, true), reach(false, false, true), reach(false, true, false)], [2, 1, 0, 0], "as before");
         assert_eq!([0, 1, 2, 3, 4].map(later), [0, 0, 0, 4, 4], "every round leaves them out, or none");
+    }
+
+    #[test]
+    fn simple_lighting_leaves_rooms_out_only_when_asked() {
+        let of = |v| own_light_of(v);
+        assert_eq!([None, Some(""), Some("0"), Some(" 1 ")].map(of), [OwnLight::Rays, OwnLight::Rays, OwnLight::RaysAndSimple, OwnLight::Nowhere]);
+        let now = |o: OwnLight| [o.now(true, false), o.now(false, true), o.now(false, false)];
+        assert_eq!(now(OwnLight::Rays), [true, false, false], "as before");
+        assert_eq!(now(OwnLight::RaysAndSimple), [true, true, false]);
+        assert_eq!(now(OwnLight::Nowhere), [false; 3]);
     }
 
     /// On the software adapter: no card needed.

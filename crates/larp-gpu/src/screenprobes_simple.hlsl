@@ -9,6 +9,9 @@
 // What a thread met on its quarter of a way (`OCC_WAY_*` by bit); the ways open and blocked, and the light on the surface.
 groupshared uint simple_met[64];
 groupshared float4 simple_open[64];
+#ifdef SKYWARD
+groupshared float simple_clear[64];  // how high a thread's steps of its way were seen empty
+#endif
 
 // By day outside only whether a way is blocked counts: four of the sixteen steps of `occ_way`, every fourth from `first`, so
 // the four threads of 2 x 2 texels walk one way between them.
@@ -18,12 +21,18 @@ uint simple_steps(float3 o, float3 n, float3 d, uint first) {
     int3 origin = int3(floor(e / occ_cell)) - int(occ_cells / 2);
     float3 from = e + o + n * (0.5 * occ_cell);
     uint met = 0;
+#ifdef SKYWARD
+    up_clear = 16 * d.z;
+#endif
     for (uint i = first; i < 16; i += 4) {
         float t = occ_cell * (0.7 + 1.1 * i) + 0.03 * i * i;
         int3 c = int3(floor((from + d * t) / occ_cell));
         int cell = occ_at(c, origin);
         if (cell < 0) break;
         uint w = occ.Load(cell);
+#ifdef SKYWARD
+        if (w == OCC_UNSEEN && (met & (1u << OCC_WAY_UNSEEN)) == 0) up_clear = t * d.z;
+#endif
         if (w == OCC_UNSEEN) met |= 1u << OCC_WAY_UNSEEN;
 #ifdef OCC_OWN
         if (w == OCC_SOLID && occ_own(c, e, o, n, origin)) continue;
@@ -119,15 +128,27 @@ void simple_probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi
     [branch] if (active && day > 0) {
         float3 look = texel_direction_at(float2(tid.xy & 6) + 2 * ray_offset(p), n);
         simple_met[gi] = simple_steps(surface + n * (0.02 + 0.004 * z), n, look, (tid.x & 1) + (tid.y & 1) * 2);
+#ifdef SKYWARD
+        simple_clear[gi] = up_clear;
+#endif
     }
     air_about(gi, p, active && day < 1, surface, n);
     if (gi == 0) probe_albedo = active && day > 0 ? local_albedo(pixel) : 0;
+#ifdef SKYWARD
+    if (gi == 0) up_room = active && day > 0 && by_a_room(pixel, z, size) ? 1 : 0;
+#endif
     GroupMemoryBarrierWithGroupSync();
     if (gi < 6) air_face(gi, inside);
     // By day outside, what each four threads' way met.
     uint quad = gi & ~9u;
     uint met = simple_met[quad] | simple_met[quad + 1] | simple_met[quad + 8] | simple_met[quad + 9];
     bool blocked = (met & (1u << OCC_WAY_BLOCKED)) != 0;
+#ifdef SKYWARD
+    // (One of the four threads of a way counts for it.)
+    float way_up = active && day > 0 ? texel_direction_at(float2(tid.xy & 6) + 2 * ray_offset(p), n).z : -1;
+    up_way(gi, active && day > 0 && gi == quad && up_room == 0, float2(met == 0 ? 1 : 0, blocked ? 1 : 0), way_up,
+        min(min(simple_clear[quad], simple_clear[quad + 1]), min(simple_clear[quad + 8], simple_clear[quad + 9])));
+#endif
     GroupMemoryBarrierWithGroupSync();
     float3 dir = texel_direction(tid.xy, n);
     // The light from each way as the sides have it, brought to what the six give a surface of this normal: they are too few to
@@ -153,6 +174,10 @@ void simple_probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi
         float2 open = simple_open[0].xy;
         uint way = met == 0 ? OCC_WAY_OPEN : blocked ? OCC_WAY_BLOCKED : OCC_WAY_UNSEEN;
         float p_open = open.x + open.y > 0 ? open.x / (open.x + open.y) : 0.5;
+#ifdef SKYWARD
+        if (gi == 0 && up_tells(p) && (hygiene & HY_HOLD) == 0) skyward_told();
+        [branch] if (way == OCC_WAY_UNSEEN && up_room == 0 && way_up > 0) p_open = skyward(way_up, 2);
+#endif
         // (In the scene's units, as the rest: to the probes' below.)
         light = lerp(light, sky_term(light, false, surface + n * (0.02 + 0.004 * z), n, dir, probe_albedo, 1, 0, way, p_open, levels), day);
     }

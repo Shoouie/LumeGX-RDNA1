@@ -179,7 +179,7 @@ impl<'a> Lower<'a> {
                 // One look for the node's copy, before the branches: a
                 // node is 64 bytes on 64, so its first half lies in one
                 // 64 KiB page whatever its kind.
-                if super::structure_reads_here() {
+                if super::node_reads_here() {
                     once = Some((low, high));
                     NodeAt::Read { words: [pointer; 28] }
                 } else {

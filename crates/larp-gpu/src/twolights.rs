@@ -33,8 +33,14 @@ const OWN_RAYS: Switches = &[
     ("LARP_AMBIENT_FILL", "0"),
     ("LARP_ROOM_CELLS", "1"),
     ("LARP_FOG_STEPS", "20"),
-    ("LARP_PROBE_RAYS", "48"),
+    // (Not `LARP_PROBE_RAYS`: the rays it takes away are those the game aims at small lamps, whose light then boils.)
     ("LARP_NODE_READS", "1"),
+    // The probes' light summed for every second pixel, in turn.
+    ("LARP_GATHER_HALF", "1"),
+    // The rays for the light of smoke, glass and leaves sent for every second cell, in turn.
+    ("LARP_GRID_HALF", "1"),
+    // The light of small lamps kept in the probes over a frame whose rays miss them.
+    ("LARP_LAMP_HOLD", "1"),
     // (Only where the player takes the indirect light down to its lowest level.)
     ("LARP_LIGHT_LOW_HISTORY", "1"),
 ];
@@ -330,9 +336,9 @@ mod tests {
 
     #[test]
     fn a_variable_set_by_hand_wins_and_an_empty_one_says_nothing() {
-        let set = wanted(false, vars(&[("LARP_PROBE_RAYS", "64"), ("LARP_FOG_STEPS", " ")]), || false, || true);
+        let set = wanted(false, vars(&[("LARP_ROOM_CELLS", "0"), ("LARP_FOG_STEPS", " ")]), || false, || true);
         assert_eq!(set.len(), OWN_RAYS.len() - 1);
-        assert!(set.contains(&("LARP_FOG_STEPS", "20")) && set.iter().all(|(n, _)| *n != "LARP_PROBE_RAYS"));
+        assert!(set.contains(&("LARP_FOG_STEPS", "20")) && set.iter().all(|(n, _)| *n != "LARP_ROOM_CELLS"));
         assert_eq!(wanted(true, vars(&[("LARP_SIMPLE_FLAT", "0")]), unasked, unasked), [("LARP_RAY_QUERIES", "0"), ("LARP_SWRT", "0")]);
         // A card told not to trace is one that does not; one told to run the game's programs is not asked either.
         assert_eq!(wanted(false, vars(&[("LARP_RAY_QUERIES", "0")]), unasked, || true).len(), OWN_RAYS.len() - 1);

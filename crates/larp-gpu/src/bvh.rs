@@ -232,7 +232,7 @@ fn centres_met() -> bool {
 /// with the addresses of the triangles its programs read by address stood in for
 /// (`crate::memory::stand_in`). Those are the programs of an update and of an unpacking; a new
 /// structure's get their buffers as root views, all but the geometry's matrix ([`by_address`]). And a new
-/// structure's scratch memory ([`scratch`]).
+/// structure's scratch memory ([`scratch`]), and a scene's list of parts ([`parts`]).
 /// The builder copies the descriptions within the call.
 struct Given<const W: usize> {
     descs: Vec<[u64; W]>,
@@ -263,6 +263,32 @@ impl<const W: usize> Given<W> {
                     static SAID: AtomicUsize = AtomicUsize::new(0);
                     if SAID.fetch_add(1, Ordering::Relaxed) < 40 {
                         tracing::warn!(why, len, at = format_args!("{at:#x}"), "the title's ray structures: a new one is built in the order of its parts' numbers, not by their places");
+                    }
+                }
+            }
+        }
+        for d in out.iter_mut().filter(|_| parts_met()) {
+            let Some((at, len)) = parts(d) else { continue };
+            // The copy its views bind where one holds it all, else what holds it all.
+            let got = crate::list::with_recording(list as crate::object::This, |l, _| {
+                let views = crate::memory::stand_in_with_views(l, at, len);
+                static SEEN: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
+                SEEN[usize::from(views.is_err())].call_once(|| {
+                    tracing::info!(
+                        len, at = format_args!("{at:#x}"), views = views.as_ref().err().copied().unwrap_or("one copy, taken"),
+                        "the title's ray structures: a scene's list of parts, first of its kind (not one copy: the one that holds it all is asked for)"
+                    );
+                });
+                views.or_else(|_| crate::memory::stand_in(l, at, len))
+            });
+            crate::trees::stood(matches!(got, Some(Ok(_))));
+            match got {
+                Some(Ok(stand)) => (d[PARTS], changed) = (stand, true),
+                other => {
+                    let why = other.map_or("no list", |r| r.err().unwrap_or_default());
+                    static SAID: AtomicUsize = AtomicUsize::new(0);
+                    if SAID.fetch_add(1, Ordering::Relaxed) < 40 {
+                        tracing::warn!(why, len, at = format_args!("{at:#x}"), "the title's ray structures: the builder reads a scene's list of parts by page");
                     }
                 }
             }
@@ -298,11 +324,36 @@ impl<const W: usize> Given<W> {
     }
 }
 
+/// The word of a build's description that has the address of a scene's list of parts, or of the geometries.
+const PARTS: usize = 3;
+
+/// `LARP_TREE_PARTS` (on; 0: not): the builder reads a scene's list of parts from the buffer that holds it.
+///
+/// It reads the list by address, and the directory of title memory by address shows one copy a page of 64 KiB, which
+/// need not be that buffer's where the page has others too. The list of far things begins within such a page: from its
+/// start to the page's end the builder read what else had lain there, 196 to 568 of some 1,370 things, so those were not in
+/// the scene. Read as parts, some of that was 1e17 to 5e34 long, all centres then had one place on the builder's
+/// curve, and a ray opened some 75 boxes of that tree and not 10 to 15.
+fn parts_met() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_TREE_PARTS").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Where the parts of a scene lie in title memory, and their bytes: of a description whose parts lie one behind the
+/// other (not behind pointers), 64 bytes each.
+fn parts(d: &[u64]) -> Option<(u64, u64)> {
+    let (top, n, plain) = (d[1] as u32 == 0, u64::from(d[2] as u32), d[2] >> 32 == 0);
+    (top && plain && n != 0 && n <= 1 << 20 && d[PARTS] != 0).then_some((d[PARTS], n * 64))
+}
+
 /// The ranges of title memory a geometry description's triangles are read from: which of its words
 /// has the address, how far before that the range begins, and its bytes.
+///
+/// Of boxes instead of triangles (24 bytes each, `g[3]` apart): in the vertices' place. Only an update reads them by address.
 fn ranges(g: &[u64; 7]) -> [Option<(usize, u64, u64)>; 3] {
     if g[0] as u32 != 0 {
-        return [None; 3];
+        let boxes = g[0] as u32 == 1 && g[2] != 0 && (1..=1 << 24).contains(&g[1]) && g[3] < 1 << 16;
+        return [None, None, boxes.then(|| (2, 0, (g[1] - 1) * g[3] + 24))];
     }
     let (index_format, vertex_format) = (g[2] as u32, (g[2] >> 32) as u32);
     let (indices, vertices) = (g[3] & 0xFFFF_FFFF, g[3] >> 32);
@@ -348,7 +399,7 @@ fn stand_in(list: &crate::host::HostList, g: &mut [u64; 7], all: bool) {
             Err(why) => {
                 static SAID: AtomicUsize = AtomicUsize::new(0);
                 if SAID.fetch_add(1, Ordering::Relaxed) < 40 {
-                    let what = ["", "transform", "", "", "indices", "vertices", ""][word];
+                    let what = ["", "transform", "boxes", "", "indices", "vertices", ""][word];
                     tracing::warn!(
                         what, why, len,
                         at = format_args!("{at:#x}"),
@@ -588,6 +639,17 @@ mod tests {
         assert_eq!(packed_len(2, 3, None), start(2, 3) + 2 * 0x1FFFF + 260);
     }
 
+    /// A scene's parts are found where they lie one behind the other; a structure of triangles, a list of pointers and an
+    /// empty scene have none.
+    #[test]
+    fn a_scene_names_the_range_its_parts_are_read_from() {
+        let d = |kind: u64, n: u64, layout: u64, at: u64| [0x9000, kind | 4 << 32, n | layout << 32, at, 0, 0x7000, 0, 0, 0, 0];
+        assert_eq!(parts(&d(0, 1368, 0, 0x4_B900)), Some((0x4_B900, 0x1_5600)));
+        for none in [d(1, 1368, 0, 0x4_B900), d(0, 1368, 1, 0x4_B900), d(0, 0, 0, 0x4_B900), d(0, 5, 0, 0)] {
+            assert_eq!(parts(&none), None);
+        }
+    }
+
     /// What a geometry's triangles are read from: quantised positions with their header ahead of
     /// them, indices by their format, a transform if it has one; nothing for one without vertices.
     #[test]
@@ -605,5 +667,9 @@ mod tests {
         let mut boxes = g(57, 6, 30, 10, 0);
         boxes[0] = 1;
         assert_eq!(ranges(&boxes), [None; 3]);
+        // Boxes: their count, address and stride. A new structure's programs have them as a view.
+        let boxes = [1, 10, 0x4000, 32, 0, 0, 0];
+        assert_eq!(ranges(&boxes), [None, None, Some((2, 0, 9 * 32 + 24))]);
+        assert_eq!(by_address(&boxes, false), [None; 3]);
     }
 }

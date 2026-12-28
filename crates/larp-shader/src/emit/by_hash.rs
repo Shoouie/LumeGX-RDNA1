@@ -143,6 +143,88 @@ pub(super) const ROOM_CELLS_CODE: &[Code] = include!("by_hash/room_cells.rs");
 pub(super) const GATHER_HALF: &[u64] = &[0x2dc3_64df_5d32_78b8, 0x940c_2635_dc13_12f4];
 pub(super) const GATHER_HALF_CODE: &[Code] = include!("by_hash/gather_half.rs");
 
+/// Those that hold only with [`super::parts::Part::GridHalf`]: CS_GatherAlphaVBuffer_WithFar and CS_ShadeAlpha.
+pub(super) const GRID_HALF: &[u64] = &[0x36f0_4a4e_d0ad_1d9b, 0xb80c_d30e_37e3_fa05];
+pub(super) const GRID_HALF_CODE: &[Code] = include!("by_hash/grid_half.rs");
+
+/// The one that holds only with [`super::parts::Part::LampHold`]: CS_ScreenProbes_RadianceSpatialFilter.
+pub(super) const LAMP_HOLD: u64 = 0x8cb2_7ccf_2d50_c606;
+pub(super) const LAMP_HOLD_CODE: &[Code] = include!("by_hash/lamp_hold.rs");
+
+/// A program that walks the title's ray structures, and where each of its walks holds the count of its steps against the title's
+/// limit of 65,535.
+#[derive(Debug)]
+struct RaySteps {
+    hash: u64,
+    len: usize,
+    fnv: u64,
+    /// Whether its rays are the reflections'.
+    reflections: bool,
+    /// Each check: where, the title's word there, the register of the count.
+    checks: &'static [(usize, u32, u8)],
+    /// Where a ray's count, copied, is held against the limit once more behind the walks: the title takes a ray that was cut
+    /// short for one that met something where it stood.
+    cut: &'static [(usize, u32)],
+}
+
+const RAY_STEPS: &[RaySteps] = include!("by_hash/ray_steps.rs");
+
+/// `LARP_RAY_STEPS`, and for the reflections `LARP_REFLECTION_STEPS`: after how many steps a walk through the title's ray
+/// structures ends, in place of the title's 65,535: as the title ends one there. A pass of few rays lasts as long as its longest
+/// walk. 0, the title's limit, where it is not set or no number; 64 at most, what a check has room for ([`RaySteps::behind`]).
+fn ray_steps(reflections: bool) -> u32 {
+    static ASKED: std::sync::OnceLock<[u32; 2]> = std::sync::OnceLock::new();
+    ASKED.get_or_init(|| ["LARP_RAY_STEPS", "LARP_REFLECTION_STEPS"].map(|name| ray_steps_of(std::env::var(name).ok().as_deref())))[usize::from(reflections)]
+}
+
+fn ray_steps_of(value: Option<&str>) -> u32 {
+    value.and_then(|v| v.trim().parse::<u32>().ok()).filter(|v| *v > 0).map_or(0, |v| v.clamp(16, 64))
+}
+
+impl RaySteps {
+    /// The check in place of `title`, a compare of the count in `s<count>` with the limit, in whichever of the title's forms:
+    /// the same answer for the limit `most`.
+    fn check(title: u32, count: u8, most: u32) -> Option<u32> {
+        let below = match title >> 16 {
+            // count < 0xffff; limit > count; count != -1
+            w if w >> 7 == 0xB680 >> 7 => true,
+            0xBF08 | 0xBF07 => true,
+            // count > 0xfffe; limit <= count; count == -1
+            w if w >> 7 == 0xB580 >> 7 => false,
+            0xBF0B | 0xBF06 => false,
+            _ => return None,
+        };
+        // s_cmpk_lt_u32, s_cmpk_ge_u32
+        Some(if below { 0xB680_0000 } else { 0xB600_0000 } | u32::from(count) << 16 | most)
+    }
+
+    /// The words in place of `title` and the one behind it, a compare of a copied count with the limit: the literal 0xfffe below
+    /// it, or the limit in a register at most it.
+    fn behind(title: u32, next: u32, most: u32) -> Option<[u32; 2]> {
+        match (title >> 17, title & 0x1FF) {
+            (0x3EC1, 0xFF) if next == 0xFFFE => Some([title, most - 1]),
+            // (128 on: the whole numbers from 0 to 64)
+            (0x3EC3, 0..=105) if most <= 64 => Some([title & !0x1FF | 128 + most, next]),
+            _ => None,
+        }
+    }
+
+    fn put(&self, code: &mut [u8], most: u32) {
+        let word = |code: &[u8], at: usize| u32::from_le_bytes([code[at], code[at + 1], code[at + 2], code[at + 3]]);
+        for &(at, title) in self.cut {
+            let words = if word(code, at) == title { Self::behind(title, word(code, at + 4), most) } else { None };
+            for (k, w) in words.into_iter().flatten().enumerate() {
+                code[at + 4 * k..][..4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        for &(at, title, count) in self.checks {
+            if let Some(word) = Self::check(title, count, most).filter(|_| code[at..at + 4] == title.to_le_bytes()) {
+                code[at..at + 4].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+    }
+}
+
 /// Where a program of the fog and cloud march (`CS_Gather_Classified_*`) settles the length of its next step.
 #[derive(Debug)]
 struct FogStep {
@@ -220,6 +302,12 @@ pub(crate) fn replace_code(code: &mut [u8]) {
         let key = code_key(code);
         if let Some(e) = FOG_STEPS.iter().find(|e| (e.len, e.fnv) == (code.len(), key)) {
             e.put(code, fog_steps());
+        }
+    }
+    if RAY_STEPS.iter().any(|e| e.len == code.len() && ray_steps(e.reflections) != 0) {
+        let key = code_key(code);
+        if let Some(e) = RAY_STEPS.iter().find(|e| (e.len, e.fnv) == (code.len(), key)) {
+            e.put(code, ray_steps(e.reflections));
         }
     }
     for rule in rules {
@@ -916,6 +1004,22 @@ pub fn rules_for_code(container: &[u8], code: Option<(usize, u64)>) -> [u8; 32] 
         f.u64(29);
         any = true;
     }
+    // the nodes of the title's structures read past the directory ([`super::lower::node_walks`])
+    if super::lower::node_walks(h) {
+        f.u64(30);
+        any = true;
+    }
+    // loads by address that stand together ([`super::lower::loads_together`])
+    if super::lower::loads_together(h) {
+        f.u64(31);
+        any = true;
+    }
+    // the walks' limit of steps ([`ray_steps`])
+    if let Some(e) = RAY_STEPS.iter().find(|e| e.hash == h && ray_steps(e.reflections) != 0) {
+        f.u64(32);
+        f.u32(ray_steps(e.reflections));
+        any = true;
+    }
     // [`WHOLE`]
     if let Some(rule) = rule_of(h) {
         f.u64(3);
@@ -1231,5 +1335,82 @@ mod fog_steps_tests {
             assert_eq!(code[e.at..e.at + 4], e.longer(20)[0].to_le_bytes());
         }
         assert_eq!([None, Some(""), Some("0"), Some("20"), Some(" 7 "), Some("9999"), Some("x")].map(fog_steps_of), [0, 0, 0, 20, 7, 500, 0]);
+    }
+}
+
+#[cfg(test)]
+mod ray_steps_tests {
+    use super::*;
+
+    fn text(word: u32) -> String {
+        let bytes: Vec<u8> = [word, 0xBF81_0000].into_iter().flat_map(u32::to_le_bytes).collect();
+        crate::gfx10::decode(&bytes).unwrap()[0].text(false).trim().to_owned()
+    }
+
+    /// What the compare `line` says of the count `n` in `s<count>`, every other register the title's limit.
+    fn says(line: &str, count: u8, n: u32) -> bool {
+        let (name, rest) = line.split_once(' ').unwrap();
+        let value = |a: &str| match a.trim() {
+            a if a == format!("s{count}") => n,
+            a if a.starts_with('s') => 0xffff,
+            "-1" => u32::MAX,
+            a => a.strip_prefix("0x").map_or_else(|| a.parse().unwrap(), |h| u32::from_str_radix(h, 16).unwrap()),
+        };
+        let (a, b) = rest.split_once(',').unwrap();
+        let (a, b) = (value(a), value(b));
+        match name.trim_start_matches("s_cmpk_").trim_start_matches("s_cmp_") {
+            "lt_u32" => a < b,
+            "gt_u32" => a > b,
+            "le_u32" => a <= b,
+            "ge_u32" => a >= b,
+            "eq_u32" => a == b,
+            "lg_u32" => a != b,
+            other => panic!("{other}"),
+        }
+    }
+
+    /// Each check answers below the new limit as the title's does below its own, and at the limit as the title's at the end.
+    #[test]
+    fn a_walk_ends_at_the_new_limit_as_the_titles_does_at_its_own() {
+        assert!(RAY_STEPS.is_sorted_by_key(|e| e.hash));
+        for e in RAY_STEPS {
+            assert!(e.checks.is_sorted() && e.checks.iter().all(|c| c.0 + 4 <= e.len));
+            for &(at, title, count) in e.checks {
+                let (old, new) = (text(title), text(RaySteps::check(title, count, 48).unwrap()));
+                let end = if old.ends_with("-1") { u32::MAX } else { 0xffff };
+                assert_ne!(says(&old, count, 1), says(&old, count, end), "{old}");
+                for n in [1, 2, 47] {
+                    assert_eq!(says(&new, count, n), says(&old, count, 1), "{:016x} {at:#x} {old} / {new}", e.hash);
+                }
+                for n in [48, 49] {
+                    assert_eq!(says(&new, count, n), says(&old, count, end), "{:016x} {at:#x} {old} / {new}", e.hash);
+                }
+            }
+            // Behind the walks: cut short from the same count on, and the register is that of the copy.
+            for &(_, title) in e.cut {
+                let line = |words: [u32; 2]| {
+                    let bytes: Vec<u8> = words.into_iter().chain([0xBF80_0000, 0xBF81_0000]).flat_map(u32::to_le_bytes).collect();
+                    crate::gfx10::decode(&bytes).unwrap()[0].text(false).trim().to_owned()
+                };
+                let next = if title & 0x1FF == 0xFF { 0xFFFE } else { 0xBF80_0000 };
+                let (old, new) = (line([title, next]), line(RaySteps::behind(title, next, 48).unwrap()));
+                let count = old.rsplit(' ').next().unwrap();
+                let wanted = if next == 0xFFFE { format!("v_cmp_lt_u32 vcc_lo, 47, {count}") } else { format!("v_cmp_le_u32 vcc_lo, 48, {count}") };
+                assert_eq!(new.replace("lit(0x0000002f)", "47"), wanted, "{old}");
+            }
+            let mut code = vec![0u8; e.len];
+            e.put(&mut code, 48);
+            assert!(code.iter().all(|&b| b == 0));
+        }
+        assert_eq!([None, Some(""), Some("0"), Some(" 48 "), Some("3"), Some("99999"), Some("x")].map(ray_steps_of), [0, 0, 0, 48, 16, 64, 0]);
+    }
+
+    /// The history of a light probe's direction is moved by its excess, a small part at most, where the title moves it all the way.
+    #[test]
+    fn a_lamps_light_is_let_go_in_parts() {
+        let [rule] = LAMP_HOLD_CODE else { panic!("one rule") };
+        assert_eq!((rule.words.len(), rule.to - rule.from), (2, 12));
+        let bytes: Vec<u8> = rule.words.iter().copied().chain([0xBF81_0000]).flat_map(u32::to_le_bytes).collect();
+        assert_eq!(crate::gfx10::decode(&bytes).unwrap()[0].text(false).trim(), "v_med3_f32 v9, v9, 0, 0.15915494");
     }
 }

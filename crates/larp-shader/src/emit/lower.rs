@@ -823,6 +823,8 @@ struct Lower<'a> {
     span: Option<Span>,
     /// A guard and "the wave is not gone" together, by DXIL block and guard.
     live_guards: HashMap<(usize, V), V>,
+    /// What loads by address were read ahead of their turn ([`Self::joined_loads`]), by IR block and instruction.
+    joined: HashMap<(usize, usize), Vec<V>>,
     /// Guarded VGPR writes (their new values) whose old value no lane reads: written without
     /// the pick ([`super::unseen_old`], `LARP_TRIM_GUARDS=1`).
     unseen_old: HashSet<Value>,
@@ -2852,6 +2854,69 @@ pub fn node_reads() -> bool {
 /// memory as well, which has its bytes in other copies.
 const STRUCTURE_READS: [u64; 1] = [0xf22a_76fc_b967_ee59];
 
+/// The other programs that walk the title's structures. What they load by address may be streamed memory, so of these only
+/// the nodes are read past the directory ([`node_walks`]): a node is of a structure whoever reads it. Sorted.
+const NODE_WALKS: [u64; 8] = [
+    0x0873_f80d_d84a_3c5c, // RaytraceShadows_Mixed
+    0x3592_426e_3e91_42d8, // Primary_GatherVBuffer_WithFar
+    0x36f0_4a4e_d0ad_1d9b, // GatherAlphaVBuffer_WithFar
+    0x559d_9f01_84e1_5fe3, // TraceShadowRays_Checkerboard
+    0x6d7f_e774_5ab9_c6d8, // RaytraceVBuffer_RayBinning_ShaderBinning_Mixed_WithFar
+    0xa1b2_0bc4_7e3c_9597, // RTDistantShadowTrace32_Tiled
+    0xb58e_b3ca_6ee4_6427, // IrradianceCache_GatherVBuffer_WithFar
+    0xf607_780a_a8e5_02d0, // IrradianceCache_ShadowTrace_WithFar
+];
+
+/// The one of [`NODE_WALKS`] that is left as it is unless its switch says `all`: on RDNA 1 AMD's compiler gives it 256
+/// registers instead of 144 with either change, so half the waves fit on the card at a time.
+const WALK_FULL: u64 = 0x6d7f_e774_5ab9_c6d8;
+
+/// Whether a switch of the walking programs holds for the one of hash `h`: `0` for none, `all` for [`WALK_FULL`] too.
+fn walk_switch(value: Option<&str>, h: u64) -> bool {
+    match value.map(str::trim) {
+        Some("0") => false,
+        Some("all") => true,
+        _ => h != WALK_FULL,
+    }
+}
+
+/// Whether the program of hash `h` is one of [`NODE_WALKS`] and reads its nodes past the directory: with
+/// [`node_reads`], as `LARP_NODE_WALKS` says ([`walk_switch`]).
+pub(super) fn node_walks(h: u64) -> bool {
+    static VALUE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    node_reads() && NODE_WALKS.binary_search(&h).is_ok() && walk_switch(VALUE.get_or_init(|| std::env::var("LARP_NODE_WALKS").ok()).as_deref(), h)
+}
+
+/// Whether the loads by address of the program of hash `h` that stand together share one look in the directory
+/// ([`Lower::joined_loads`]), and lanes that do not run take no part in them: the programs that walk the title's
+/// structures, with [`node_reads`], as `LARP_LOADS_TOGETHER` says ([`walk_switch`]).
+pub(super) fn loads_together(h: u64) -> bool {
+    static VALUE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    node_reads()
+        && (NODE_WALKS.binary_search(&h).is_ok() || STRUCTURE_READS.contains(&h))
+        && walk_switch(VALUE.get_or_init(|| std::env::var("LARP_LOADS_TOGETHER").ok()).as_deref(), h)
+}
+
+#[cfg(test)]
+mod walk_switch_test {
+    use super::*;
+
+    #[test]
+    fn the_walk_with_the_most_registers_is_changed_only_when_asked() {
+        assert!(NODE_WALKS.is_sorted() && NODE_WALKS.contains(&WALK_FULL));
+        for h in NODE_WALKS.into_iter().chain(STRUCTURE_READS) {
+            assert!(!walk_switch(Some("0"), h) && walk_switch(Some("all"), h));
+            assert_eq!(walk_switch(None, h), h != WALK_FULL);
+            assert_eq!(walk_switch(Some("1"), h), h != WALK_FULL);
+        }
+    }
+}
+
+/// Whether the program being emitted reads the nodes of the title's structures past the directory.
+pub(super) fn node_reads_here() -> bool {
+    structure_reads_here() || node_walks(super::by_hash::current_hash())
+}
+
 /// Whether the program being emitted reads the title's structures as [`node_reads`] says.
 pub(super) fn structure_reads_here() -> bool {
     #[cfg(test)]
@@ -4118,6 +4183,7 @@ impl<'a> Lower<'a> {
             gone_own: None,
             span: None,
             live_guards: HashMap::new(),
+            joined: HashMap::new(),
             unseen_old: HashSet::new(),
             round16: round16(p),
             mode16: Some(0),
@@ -5758,6 +5824,164 @@ impl<'a> Lower<'a> {
         })
     }
 
+    /// The load by address at `b`, `i` and those after it that can be read with it: from the same address value, within
+    /// [`JOINED_BYTES`], run by the same lanes, with nothing between that writes memory or waits for other lanes. Each with
+    /// its place in the block, its offset and its dwords.
+    fn joined_loads(&self, b: usize, i: usize) -> Vec<(usize, i32, u8)> {
+        /// As far as an instance of the title's structures goes: 128 bytes.
+        const JOINED_BYTES: i32 = 128;
+        let insts = &self.x.p.blocks[b].insts;
+        let of = |k: usize| {
+            let Fields::Flat { dst: Some(Operand::Vector { .. }), addr: Some(Operand::Vector { reg, .. }), saddr, offset, lds: false, .. } = &insts[k].fields
+            else {
+                return None;
+            };
+            if !matches!(saddr, None | Some(Operand::Scalar { code: NULL, .. })) {
+                return None;
+            }
+            let n = match insts[k].name() {
+                "global_load_dword" => 1u8,
+                "global_load_dwordx2" => 2,
+                "global_load_dwordx3" => 3,
+                "global_load_dwordx4" => 4,
+                _ => return None,
+            };
+            let at = (insts[k].read(Reg::V(*reg))?, insts[k].read(Reg::V(*reg + 1))?);
+            Some((at, i32::from(*offset), n))
+        };
+        let Some((at, first, n)) = of(i) else { return Vec::new() };
+        let mut out = vec![(i, first, n)];
+        let (mut low, mut end) = (first, first + 4 * i32::from(n));
+        for k in i + 1..insts.len() {
+            let name = insts[k].name();
+            if name.contains("store") || name.contains("atomic") || name.starts_with("ds_") || name.contains("barrier") || name.contains("sendmsg") {
+                break;
+            }
+            let Some((there, offset, n)) = of(k) else { continue };
+            let (l, e) = (low.min(offset), end.max(offset + 4 * i32::from(n)));
+            let by_address = self.scalar.get(&(b, k)).is_some_and(|a| a.param == MEMORY);
+            if there == at && by_address && (offset - first) % 4 == 0 && e - l <= JOINED_BYTES && self.x.st.guards[b][k] == self.x.st.guards[b][i] {
+                out.push((k, offset, n));
+                (low, end) = (l, e);
+            }
+        }
+        out
+    }
+
+    /// The load by address at `b`, `i`, from `base`, with those of [`Self::joined_loads`]: one look in the directory for all
+    /// of them, and as few reads of up to four dwords as hold them. Only lanes that run it look and read: the view is one a
+    /// lane, and the driver goes round once for each that differs. Where they lie on both sides of a page's end each is
+    /// read by itself, as the pages' copies may differ.
+    fn load_together(&mut self, inst: &Inst, b: usize, i: usize, base: (V, V)) -> Result<(), Why> {
+        let loads = self.joined_loads(b, i);
+        if loads.is_empty() {
+            return Err("a global load");
+        }
+        let guard = self.guard(b, i)?;
+        let low = loads.iter().map(|l| l.1).min().unwrap_or(0);
+        let span = loads.iter().map(|l| l.1 + 4 * i32::from(l.2)).max().unwrap_or(0) - low;
+        let mut wanted: Vec<u32> = loads.iter().flat_map(|l| (0..u32::from(l.2)).map(move |k| (l.1 - low) as u32 / 4 + k)).collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        // Each read: its first dword and how many.
+        let mut reads: Vec<(u32, u32)> = Vec::new();
+        for &w in &wanted {
+            match reads.last_mut() {
+                Some((from, n)) if w - *from < 4 => *n = w - *from + 1,
+                _ => reads.push((w, 1)),
+            }
+        }
+        let i32t = self.s.t.i32;
+        let zero = self.s.m.i32(0);
+        // `n` dwords from the byte `at` of the view `h`
+        let read = |l: &mut Self, h: V, at: V, n: u32| -> Vec<V> {
+            let (c, res) = (l.cur, l.s.t.res_ret);
+            let (iu, mask, align) = (l.s.m.undef(i32t), l.s.m.i8((1u8 << n) - 1), l.s.m.i32(4));
+            let r = l.s.op(c, "rawBufferLoad.f32", Attr::ReadOnly, res, 139, &[h, at, iu, mask, align]);
+            (0..n)
+                .map(|k| {
+                    let x = l.s.m.extract(c, r, k);
+                    l.as_int(x)
+                })
+                .collect()
+        };
+        let whole = |l: &mut Self, h: V, byte: V| -> Vec<V> {
+            let mut got = HashMap::new();
+            for &(from, n) in &reads {
+                let at = if from == 0 {
+                    byte
+                } else {
+                    let k = l.s.m.i32(4 * from);
+                    l.s.m.bin(l.cur, Bin::Add, byte, k)
+                };
+                for (k, x) in (from..).zip(read(l, h, at, n)) {
+                    got.insert(k, x);
+                }
+            }
+            wanted.iter().map(|w| got[w]).collect()
+        };
+        let gate = self.begin_guarded(guard);
+        let (lo, hi) = self.address_plus(base.0, base.1, low);
+        let join = self.s.m.new_block();
+        let mut ways = Vec::with_capacity(4);
+        if structure_reads_here() && !self.x.res.bvh.is_empty() {
+            for (h, byte, there) in self.structure_places(lo, hi) {
+                let [mine, other] = std::array::from_fn(|_| self.s.m.new_block());
+                self.s.m.terminate(self.cur, Term::CondBr(there, mine, other));
+                self.cur = mine;
+                let words = whole(self, h, byte);
+                self.s.m.terminate(self.cur, Term::Br(join));
+                ways.push((words, self.cur));
+                self.cur = other;
+            }
+        }
+        if loads.len() > 1 {
+            let (page, last) = (self.s.m.i32(0xFFFF), self.s.m.i32(0x1_0000 - span as u32));
+            let within = self.s.m.bin(self.cur, Bin::And, lo, page);
+            let across = self.s.m.cmp(self.cur, pred::IUGT, within, last);
+            let [apart, one] = std::array::from_fn(|_| self.s.m.new_block());
+            self.s.m.terminate(self.cur, Term::CondBr(across, apart, one));
+            self.cur = apart;
+            let mut got = HashMap::new();
+            for &(_, offset, n) in &loads {
+                let (lo, hi) = self.address_plus(base.0, base.1, offset);
+                let (h, byte) = self.memory(lo, hi, None);
+                for (k, x) in ((offset - low) as u32 / 4..).zip(read(self, h, byte, u32::from(n))) {
+                    got.insert(k, x);
+                }
+            }
+            self.s.m.terminate(self.cur, Term::Br(join));
+            ways.push((wanted.iter().map(|w| got[w]).collect(), self.cur));
+            self.cur = one;
+        }
+        let (h, byte) = self.memory(lo, hi, None);
+        let words = whole(self, h, byte);
+        self.s.m.terminate(self.cur, Term::Br(join));
+        ways.push((words, self.cur));
+        self.cur = join;
+        let words: Vec<(V, V)> = (0..wanted.len())
+            .map(|k| {
+                let phi = self.s.m.phi(join, i32t);
+                self.s.m.set_phi(phi, ways.iter().map(|(w, from)| (w[k], *from)).collect());
+                (phi, zero)
+            })
+            .collect();
+        let words = self.end_guarded(gate, &words);
+        let of = |offset: i32, n: u8| -> Vec<V> {
+            (0..u32::from(n)).filter_map(|k| wanted.binary_search(&((offset - low) as u32 / 4 + k)).ok().map(|at| words[at])).collect()
+        };
+        for &(k, offset, n) in &loads[1..] {
+            self.joined.insert((b, k), of(offset, n));
+        }
+        let Fields::Flat { dst: Some(Operand::Vector { reg, .. }), .. } = &inst.fields else {
+            return Err("a global load result");
+        };
+        for (k, x) in (0u8..).zip(of(loads[0].1, loads[0].2)) {
+            self.write(inst, Reg::V(*reg + k), x, guard);
+        }
+        Ok(())
+    }
+
     /// `global_load_*`, `global_store_*` and `global_atomic_*` on title
     /// memory by address (`resource::MEMORY`): the address is the VGPR
     /// pair, each lane its own.
@@ -5784,7 +6008,20 @@ impl<'a> Lower<'a> {
             let v = inst.read(Reg::V(areg + k)).ok_or("a global address")?;
             l.i32_of(v)
         };
+        if let Some(words) = self.joined.remove(&(b, i)) {
+            let Some(Operand::Vector { reg, .. }) = *dst else {
+                return Err("a global load result");
+            };
+            let guard = self.guard(b, i)?;
+            for (k, x) in (0u8..).zip(words) {
+                self.write(inst, Reg::V(reg + k), x, guard);
+            }
+            return Ok(());
+        }
         let (lo, hi) = (word(self, 0)?, word(self, 1)?);
+        if inst.name().starts_with("global_load_") && loads_together(super::by_hash::current_hash()) {
+            return self.load_together(inst, b, i, (lo, hi));
+        }
         let (lo, hi) = self.address_plus(lo, hi, i32::from(*offset));
         let guard = self.guard(b, i)?;
         let (i32t, res, void) = (self.s.t.i32, self.s.t.res_ret, self.s.t.void);

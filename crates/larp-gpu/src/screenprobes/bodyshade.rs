@@ -113,7 +113,7 @@ static KEPT: Mutex<Kept> = Mutex::new(Kept { read_in: None, last: None, buffer: 
 
 /// The layout to take a resolved light from and leave it in. `now`: what the lists so far say; one that no shader reads it in is of a list
 /// not submitted yet, and the one seen before holds.
-fn read_layout(now: Option<u32>, seen: Option<u32>) -> Option<u32> {
+pub(super) fn read_layout(now: Option<u32>, seen: Option<u32>) -> Option<u32> {
     now.filter(|&l| crate::barriers::holds(l, crate::barriers::ACCESS_SHADER_RESOURCE)).or(seen)
 }
 /// How often the lists said each layout of the light that a resolve was about to read, since the last line of the log.

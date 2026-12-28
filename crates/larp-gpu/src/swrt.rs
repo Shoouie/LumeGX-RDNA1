@@ -33,9 +33,13 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
+pub(crate) mod atonce;
 mod colour;
 #[cfg(test)]
 pub(crate) const RUNS_AT: u64 = colour::RUNS_AT;
+#[cfg(test)]
+mod replay;
+mod ring;
 mod shape;
 pub(crate) mod tree;
 mod trim;
@@ -51,12 +55,22 @@ const REACH: f32 = 24.0;
 const MASK: u32 = 0xDA;
 /// Rounds until a structure that could not be read is tried again.
 const AGAIN: u64 = 40;
+/// The same for its first tries: what was just listed has its memory a few frames later. Until these are over it is a gap in the tree.
+const AGAIN_SOON: u64 = 4;
+const TRIES: u8 = 10;
 /// Things with no side as long as this are left out.
 const SMALL: f32 = 0.3;
 /// The top level: its place in the buffer behind the header, the bytes kept for both, its most instances.
 pub(crate) const TOP_AT: u64 = 64;
 pub(crate) const TOP_BYTES: u64 = 1 << 20;
-const MOST: usize = 4096;
+const MOST: usize = 3400;
+/// Where the tree over what moves lies ([`Work::top`]), a node over it and the one of what stands still first.
+const MOVES_AT: u64 = colour::RUNS_AT - (256 << 10);
+/// So far the camera may be from where the tree over what stands still is about: what a ray knows ends at the reach from there.
+const DRIFTS: f32 = 1.0;
+/// Maps and sets asked many times in a round, by numbers of ours.
+type Few<K, V> = HashMap<K, V, crate::host::FastHash>;
+type Set<K> = HashSet<K, crate::host::FastHash>;
 /// The least time between two top levels, and what the thread spends on structures between them.
 const EVERY: Duration = Duration::from_millis(50);
 const SPELL: Duration = Duration::from_millis(30);
@@ -65,9 +79,16 @@ const EVERY_AT_FIRST: Duration = Duration::from_millis(33);
 const HURRIES: f32 = 8.0;
 /// Triangles read for their box and not built yet, at most.
 const FRESH: usize = 16 << 20;
+const FRESH_AT_ONCE: usize = 64 << 20;
 /// Upload memory: a chunk's bytes, and how many there are.
 const CHUNK: usize = 2 << 20;
 const CHUNKS: usize = 6;
+/// How many while all is wanted at once ([`atonce`]): a whole tree goes up in one list.
+const CHUNKS_AT_ONCE: usize = 24;
+/// What the thread spends on a round then: less than the frame that waits for it.
+const SPELL_AT_ONCE: Duration = Duration::from_millis(80);
+/// How long a scene told is gone over again for the frame that waits.
+const AGAIN_FOR: Duration = Duration::from_millis(250);
 /// The most structures known.
 const KNOWN: usize = 40_000;
 
@@ -222,16 +243,13 @@ fn own_mb(card: u64, trimmed: bool, street: bool) -> u64 {
 fn room_of(pool: u64) -> u64 {
     (pool - TOP_BYTES - kept_bytes()) / 16 * 15
 }
-/// How much a thing `long` metres along its longest side and `distance` off counts for the rooms' light, more the larger: where not all
-/// have room those within [`CLOSE`] come first, of them walls and what else is large, then the small, and last what is farther off; and in each of
-/// these what looks largest from here. `made`: it is there, and gives way only to what counts clearly more.
+/// How much a thing `long` metres along its longest side and `distance` off counts for the light, more the larger: where not all have room,
+/// first what is within [`REACH`], by how large it looks from the camera, then what is only driven up to, likewise. `made`: it is there, and
+/// gives way only to what counts clearly more.
 fn rank(long: f32, distance: f32, made: bool) -> f32 {
-    let (long, distance) = if made { (long * 1.25, distance * 0.9) } else { (long, distance) };
-    let kind = if distance > CLOSE { 0.0 } else if long < 1.0 { 1.0 } else { 2.0 };
-    kind * 1000.0 + (long / (1.0 + distance)).min(999.0)
+    let looks = long / distance.max(1.0) * if made { 1.4 } else { 1.0 };
+    looks.min(999.0) + if distance <= REACH { 1000.0 } else { 0.0 }
 }
-/// Within so many metres nothing should be missing.
-const CLOSE: f32 = 10.0;
 /// Of the pieces of the buffer, one behind the other (bytes, and the rank of what lies there, below 0 for nothing), those to clear for
 /// `len` bytes in one: the row whose highest rank is the least, and below `rank`.
 fn row_for(pieces: &[(u64, f32)], len: u64, rank: f32) -> Option<std::ops::Range<usize>> {
@@ -371,7 +389,10 @@ fn moving() -> Moving {
     static ON: OnceLock<Moving> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = |name: &str| crate::lightset::var(name).is_some_and(|v| v.trim() == "1");
-        let m = Moving { cloth: on("LARP_SWRT_CLOTH"), cars: on("LARP_SWRT_CARS"), people: on("LARP_SWRT_PEOPLE") };
+        // (Where every probe has its own rays each frame, `LARP_SWRT_EVERY`, nothing kept trails behind what moves: there they are in.)
+        let every = crate::swrtevery::wanted() != 0;
+        let body = |name: &str| std::env::var_os(name).map_or(every, |_| on(name));
+        let m = Moving { cloth: on("LARP_SWRT_CLOTH"), cars: body("LARP_SWRT_CARS"), people: body("LARP_SWRT_PEOPLE") };
         if m.any() {
             tracing::info!(cloth = m.cloth, cars = m.cars, people = m.people, "software rays: what the game moves by its vertices is in the tree: things (LARP_SWRT_CLOTH) and vehicles (LARP_SWRT_CARS) as they are at rest, people and animals (LARP_SWRT_PEOPLE) as plain standing shapes");
         }
@@ -480,6 +501,15 @@ impl Tops {
         let mut b = vec![0u8; count as usize * INSTANCE];
         crate::host::read_title(at as *const u8, &mut b).then_some(b.into())
     }
+    /// The same, in `copy` where they are read.
+    fn array_in<'a>(&'a self, i: usize, copy: &'a mut Vec<u8>) -> Option<&'a [u8]> {
+        if let Some(held) = &self.held {
+            return held.get(i).map(|b| b.as_slice());
+        }
+        let (at, count) = self.arrays[i];
+        copy.resize(count as usize * INSTANCE, 0);
+        crate::host::read_title(at as *const u8, copy).then_some(copy)
+    }
     /// The same scene about where the camera is now: the instances' places are about it.
     fn about(&self, cameras: [V; 2]) -> Tops {
         let by: V = std::array::from_fn(|k| self.cameras[1][k] - cameras[1][k]);
@@ -509,11 +539,14 @@ struct News {
     tops: Option<Tops>,
     /// A frame whose records are held: where its camera is.
     still: Option<[V; 2]>,
+    /// The scene's number ([`atonce::told`]).
+    n: u64,
 }
 impl News {
     /// What came behind it.
     fn and(&mut self, more: News) {
         self.told.extend(more.told);
+        self.n = self.n.max(more.n);
         if more.tops.is_some() {
             (self.tops, self.still) = (more.tops, None);
         }
@@ -569,6 +602,8 @@ struct Title {
     lie: BTreeMap<u64, Vec<u64>>,
     out: u32,
     told: Vec<Told>,
+    /// Where the camera was, and when.
+    camera: Option<(V, Instant)>,
 }
 static TITLE: Mutex<Option<Title>> = Mutex::new(None);
 /// Where the title's materials are; only where their colours are asked for (`LARP_SWRT_LIGHT=title`).
@@ -746,6 +781,15 @@ pub fn scene(at: &SceneAt, tops: u64) {
     seen_at(3, arrays.len());
     let cameras = at.camera.map(|c| read::<V>(c as u64).unwrap_or([f32::NAN; 3]));
     let rooms = crate::swrttitle::on().then(|| rooms_now(at));
+    // (After a cut the thread is told so at once, and all panes are asked for in this frame.)
+    let cut = title.camera.replace((cameras[1], began)).is_none_or(|(from, then)| {
+        let far = (0..3).map(|k| (cameras[1][k] - from[k]).powi(2)).sum::<f32>().sqrt();
+        Pace::of(far, began.duration_since(then).as_secs_f32()) == Pace::Cut
+    });
+    // (Or the title says so itself: two places near each other, or another hour.)
+    let cut = cut || crate::screenprobes::cutword::now().is_some_and(|w| w.cut());
+    let n = atonce::told(cut);
+    title.asked.all = atonce::hurried();
     title.asked.scan(&arrays, at.materials, Instant::now(), &mut told);
     PANES[2].store(title.asked.of.len() as u64, Relaxed);
     if crate::rthold::asked() {
@@ -763,7 +807,7 @@ pub fn scene(at: &SceneAt, tops: u64) {
         };
         arrays.iter().map(read).collect()
     });
-    let _ = news().send.send(News { told, tops: Some(Tops { arrays, held, cameras, rooms }), still: None });
+    let _ = news().send.send(News { told, tops: Some(Tops { arrays, held, cameras, rooms }), still: None, n });
     let us = began.elapsed().as_micros() as u64;
     if us > TOOK[0].fetch_max(us, Relaxed) {
         LONGEST[0].store(crate::phases::not_run_us(us, crate::phases::timestamp() - ticks, crate::phases::thread_cycles() - ran), Relaxed);
@@ -778,7 +822,7 @@ fn held(at: &SceneAt) {
     let cameras = at.camera.map(|c| read::<V>(c as u64).unwrap_or([f32::NAN; 3]));
     let mut title = lock(&TITLE);
     let Some(title) = title.as_mut() else { return };
-    let _ = news().send.send(News { told: std::mem::take(&mut title.told), tops: None, still: Some(cameras) });
+    let _ = news().send.send(News { told: std::mem::take(&mut title.told), tops: None, still: Some(cameras), n: atonce::told(false) });
 }
 /// How much of what the title named to us the streaming has taken back since this was last asked (`crate::rthold`). What the title frees
 /// itself is not in it: its record went before it, so nothing held can be taken for what comes there.
@@ -821,6 +865,7 @@ impl Title {
         let mut raw = Raw::copied(inputs, false);
         let figure = matches!(kind, 6 | 7);
         let done = raw.at_rest(entries, figure, if kind == 0 { self.bones } else { 0 });
+        raw.car = done.is_ok() && kind == 2;
         let again = if done.is_err() { tries.unwrap_or(0) + 1 } else { 0 };
         for n in names.into_iter().filter(|&n| n != 0) {
             self.heard.insert(n, Heard { hash, again });
@@ -912,6 +957,8 @@ struct Asked {
     last: Option<Instant>,
     /// The instance the look goes on from in the next frame, of all arrays' counted on; 0: none is under way.
     at: usize,
+    /// All of them in this frame ([`atonce`]).
+    all: bool,
 }
 /// Instances looked at in one frame: there are up to five thousand.
 const LOOKS: usize = 2048;
@@ -935,7 +982,7 @@ impl Asked {
     /// of them at most every [`EVERY`], five times as seldom where nothing new came. (What comes or moves in the arrays while a
     /// look is under way is met by the next.) No record, no answer: the structure's panes then stay walls.
     fn scan(&mut self, arrays: &[(u64, u32)], materials: [usize; 2], now: Instant, told: &mut Vec<Told>) {
-        let pause = if self.new { EVERY } else { EVERY * 5 };
+        let pause = if self.new && atonce::on() { Duration::ZERO } else if self.new { EVERY } else { EVERY * 5 };
         if self.of.is_empty() || (self.at == 0 && self.last.is_some_and(|l| now.duration_since(l) < pause)) {
             return;
         }
@@ -957,7 +1004,7 @@ impl Asked {
             });
             return;
         }
-        let (mut before, mut left) = (0, LOOKS);
+        let (mut before, mut left) = (0, if self.all { usize::MAX } else { LOOKS });
         for &(at, n) in arrays {
             let n = n as usize;
             let (skip, start) = (from.saturating_sub(before).min(n), before);
@@ -1035,7 +1082,7 @@ fn tell_gone(from: u64, to: u64, streamed: bool) {
     {
         let mut told = Vec::new();
         title.given_back(&mut told);
-        let _ = news().send.send(News { told, tops: None, still: None });
+        let _ = news().send.send(News { told, ..News::default() });
     }
 }
 
@@ -1055,13 +1102,24 @@ struct Chunks {
     made: usize,
     /// How many there may be: as many as there are once one more was refused.
     most: usize,
+    /// The same while all is wanted at once.
+    at_once: usize,
 }
-static CHUNKS_FREE: Mutex<Chunks> = Mutex::new(Chunks { free: Vec::new(), made: 0, most: CHUNKS });
+static CHUNKS_FREE: Mutex<Chunks> = Mutex::new(Chunks { free: Vec::new(), made: 0, most: CHUNKS, at_once: CHUNKS_AT_ONCE });
 
 impl Drop for Chunk {
     fn drop(&mut self) {
         if let Some(m) = self.0.take() {
-            lock(&CHUNKS_FREE).free.push(m);
+            let mut c = lock(&CHUNKS_FREE);
+            // (What a cut asked for beyond the usual goes again.)
+            if c.made > CHUNKS && !atonce::hurried() {
+                c.made -= 1;
+                c.at_once = CHUNKS_AT_ONCE;
+                drop(c);
+                drop(m);
+            } else {
+                c.free.push(m);
+            }
         }
     }
 }
@@ -1072,11 +1130,13 @@ impl Chunk {
         if let Some(m) = c.free.pop() {
             return Some(Chunk(Some(m)));
         }
-        if c.made >= c.most {
+        let most = if atonce::hurries() { c.at_once } else { c.most };
+        if c.made >= most {
             return None;
         }
         let Some((buffer, to)) = crate::host::host().and_then(|h| h.upload_buffer(crate::hostmem::Pool::Upload, CHUNK as u64)) else {
-            c.most = c.made;
+            // (Asked for again at the next cut, and in ordinary play no more than there were of the usual ones.)
+            (c.most, c.at_once) = (c.most.min(c.made), c.made);
             return None;
         };
         c.made += 1;
@@ -1087,7 +1147,7 @@ impl Chunk {
         let mut c = lock(&CHUNKS_FREE);
         let none = c.made == 0;
         if none {
-            c.most = CHUNKS;
+            (c.most, c.at_once) = (CHUNKS, CHUNKS_AT_ONCE);
         }
         none
     }
@@ -1266,7 +1326,7 @@ fn aside<T>(work: impl FnOnce() -> T) -> T {
 struct Known {
     /// The names it still has.
     names: u32,
-    shape: Shape,
+    shape: Arc<Shape>,
     /// The inputs it was listed with last ([`Raw::print`]); 0: not known.
     said: u64,
     /// Its triangles, read at once where nothing says later whether the memory is still its own, and kept for when its tree has
@@ -1284,6 +1344,10 @@ struct Known {
     scale: f32,
     /// Nothing of it stops a ray.
     clear: bool,
+    /// It has a tree that is right but for its panes or its detail: it is built again, and that stands until then.
+    redo: bool,
+    /// The round from which that is tried, where there was no room for it.
+    redo_from: u64,
     /// The bytes its tree takes, once it has been built.
     size: u64,
     /// Its box, once its vertices have been read.
@@ -1291,6 +1355,8 @@ struct Known {
     /// The round it could not be read in, or had no triangles: tried again [`AGAIN`] rounds later, its memory may be filled by
     /// then.
     bad: Option<u64>,
+    /// How often that was.
+    tries: u8,
     /// Why it could not be read.
     why: &'static str,
     /// The round from which it may be used ([`RESTS`]), and the one from which it is known (no sooner than that).
@@ -1310,7 +1376,7 @@ struct Known {
 impl Known {
     fn new(shape: Shape, (from, round): (u64, u64), held: Option<Arc<Read>>) -> Known {
         let (about, panes) = (None, if plain("panes") { Some(Vec::new()) } else { None });
-        Known { names: 0, shape, said: 0, held, about, panes, wants: None, scale: 1.0, clear: false, size: 0, bounds: None, run: None, bad: None, why: "", from, came: from.max(round), made: None, print: 0, look: None, posed: 0, wanted: 0 }
+        Known { names: 0, shape: Arc::new(shape), said: 0, held, about, panes, wants: None, scale: 1.0, clear: false, redo: false, redo_from: 0, size: 0, bounds: None, run: None, bad: None, tries: 0, why: "", from, came: from.max(round), made: None, print: 0, look: None, posed: 0, wanted: 0 }
     }
     /// Whether it still has to be built, as far as is known.
     fn lacks(&self, round: u64) -> bool {
@@ -1318,17 +1384,76 @@ impl Known {
     }
     /// Whether it is not to be read again yet.
     fn rests(&self, round: u64) -> bool {
-        round < self.from || self.bad.is_some_and(|at| round < at + AGAIN)
+        round < self.from || self.bad.is_some_and(|at| round < at + if atonce::on() && self.tries < TRIES { AGAIN_SOON } else { AGAIN })
     }
     /// What it waits for, being missing in round `round`.
     fn waits_for(&self, round: u64) -> &'static str {
         if self.bounds.is_none() {
             "not read yet"
-        } else if self.panes.is_none() && self.wants.is_none_or(|w| round < w + UNTOLD) {
+        } else if self.panes.is_none() && self.wants.is_none_or(|w| round < w + untold(false)) {
             "waits for word of its panes"
         } else {
             "waits for its turn to be built"
         }
+    }
+}
+
+/// Triangles and the box about them, or why they could not be read.
+type Got = Result<(Arc<Read>, Box3), &'static str>;
+impl Known {
+    /// Its triangles, read now, on any thread; none while it rests.
+    fn got(&self, round: u64) -> Option<Got> {
+        if self.rests(round) {
+            return None;
+        }
+        Some(self.held.clone().map_or_else(|| self.shape.read().map(Arc::new), Ok).and_then(|t| {
+            if t.triangles.is_empty() {
+                return Err("no triangle in it");
+            }
+            let bounds = self.bounds.unwrap_or_else(|| t.triangles.iter().flatten().fold(Box3::NONE, |mut b, &p| (b.add(p), b).1));
+            Ok((t, bounds))
+        }))
+    }
+}
+
+/// A vehicle's corners are drawn together to a grid so many times as wide as a still thing's: 12 cm.
+const CAR_GRAIN: f32 = 3.0;
+/// The most vehicles and people in the tree, the nearest; the others are gaps.
+const CARS_MOST: usize = 24;
+const PEOPLE_MOST: usize = 48;
+
+/// A structure to be built, and what came of it.
+struct Job {
+    of: usize,
+    scale: f32,
+    read: Option<Arc<Read>>,
+}
+struct Built {
+    got: Option<Got>,
+    print: u64,
+    /// Triangles of panes left out, those left, and the tree over them; none: nothing stops a ray.
+    through: usize,
+    count: u32,
+    words: Option<tree::Words>,
+}
+impl Job {
+    /// On any thread. `low`: the reckoning below normal priority ([`aside`]).
+    fn done(&self, k: &Known, round: u64, low: bool) -> Built {
+        let got = match &self.read {
+            Some(t) => Some(Ok((t.clone(), k.bounds.unwrap_or(Box3::NONE)))),
+            None => k.got(round),
+        };
+        let Some(Ok((read, _))) = &got else { return Built { got, print: 0, through: 0, count: 0, words: None } };
+        let make = || {
+            let panes = k.panes.as_deref().unwrap_or(&[]);
+            let t = read.without(panes);
+            let numbers = if numbered() { read.numbers(panes) } else { Vec::new() };
+            let through = read.triangles.len() - t.len();
+            let (t, numbers) = if k.shape.fine || plain("trim") { (t, numbers) } else { trim::trimmed_of(t, numbers, if k.shape.car { self.scale / CAR_GRAIN } else { self.scale }) };
+            (read.print(), through, t.len() as u32, tree::structure_of(&t, &numbers, !plain("pairs")))
+        };
+        let (print, through, count, words) = if low { aside(make) } else { make() };
+        Built { got, print, through, count, words }
     }
 }
 
@@ -1352,8 +1477,14 @@ struct Laid {
 /// Two to three seconds: a wall freed is told again within a few frames, if it is.
 const SHELF: u64 = 60;
 
-/// Rounds a structure waits for word of its panes.
+/// Rounds until a structure that has another's tree is read once more.
 const UNTOLD: u64 = 20;
+/// Rounds a structure waits for word of its panes. The word stands in the records of the very frame that has the thing, so it comes with
+/// it or a frame later. Then the thing is built as a wall: too dark behind a window for a moment, never the sky through a wall. When
+/// the word comes it is built again ([`Known::redo`]).
+fn untold(hurry: bool) -> u64 {
+    if hurry { 0 } else if atonce::on() { 2 } else { UNTOLD }
+}
 
 /// How often a structure was told.
 #[derive(Clone, Copy, Default)]
@@ -1405,6 +1536,29 @@ impl Lack {
 /// Rounds in which a thing is new: long enough to hear of its panes and be built. Where there are always new ones close by, told under
 /// another name each time perhaps, they do not hold the rays back for more than [`PATIENCE`] rounds, nor stop them.
 const YOUNG: u64 = 30;
+/// Whether the rays go on while a thing near the camera is not built yet (`LARP_SWRT_GAPS`, on; 0: they stop, as before): its box stands
+/// in the tree, and a ray that comes to it first has no answer (`tree_unknown` in `swrt.hlsl`).
+fn gaps() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on_or("LARP_SWRT_GAPS", true))
+}
+/// So far ahead, in seconds of the way, things are read and built before they are near, and at most so many metres.
+const AHEAD: f32 = 0.6;
+const AHEAD_MOST: f32 = 16.0;
+/// The most boxes of what is missing in the tree. (Those of the nearest things come first.)
+const GAPS_MOST: usize = 1024;
+/// The box of what is missing, and whether it is a vehicle's or somebody's.
+type Gap = (Box3, bool);
+/// Leaves the nearest [`GAPS_MOST`] boxes; how far off the nearest of the others is: the tree is whole no farther.
+fn nearest_only(boxes: &mut Vec<Gap>) -> f32 {
+    let far = |b: &Gap| b.0.distance([0.0; 3]);
+    boxes.sort_by(|a, b| far(a).total_cmp(&far(b)));
+    let left = boxes.get(GAPS_MOST).map_or(f32::INFINITY, far);
+    boxes.truncate(GAPS_MOST);
+    left
+}
+/// More new things than this are read and built on all hands.
+const MANY: usize = 12;
 const PATIENCE: u32 = 100;
 
 /// How far from the camera the tree is whole, and whether rays may walk it.
@@ -1421,6 +1575,11 @@ const STOPS: f32 = 2.0;
 /// Rounds for what comes near while the rays run (a door opened, a street walked down) to be built, before their reach shrinks.
 const GRACE: u32 = 20;
 impl Stand {
+    /// The same where what is missing stands in the tree as a gap ([`gaps`]): the rays run while there is anything to meet, and it is whole to
+    /// the nearest of what has no box yet.
+    fn with_gaps(have: usize, boxless: f32) -> Stand {
+        Stand { on: have > 0, whole: (boxless.min(REACH) * 2.0).floor() / 2.0, less: 0 }
+    }
     /// After a round with `have` structures about the camera in the tree and `lack` missing.
     /// Where the world is never at rest one such round is enough to start; a new place, with most of it missing, stops them at once.
     fn next(self, have: usize, lack: &Lack) -> Stand {
@@ -1545,6 +1704,12 @@ impl Turns {
         let next = if self.titles && pace != Pace::Cut && self.cut == 0 { was.next_titles(have, lack) } else { was.next(have, lack) };
         self.held(was, next, pace)
     }
+    /// Counts alone: with gaps in the tree nothing waits to start again.
+    fn held_not(&mut self, was: Stand, next: Stand) -> Stand {
+        self.starts += u32::from(!was.on && next.on);
+        self.stops += u32::from(was.on && !next.on);
+        next
+    }
     /// What `next` becomes after `was`.
     fn held(&mut self, was: Stand, next: Stand, pace: Pace) -> Stand {
         self.cut = self.cut.saturating_sub(1);
@@ -1590,6 +1755,7 @@ impl Turns {
 const SAYS: f32 = 10.0;
 
 /// Free ranges, first fit.
+#[derive(Default)]
 struct Ranges(BTreeMap<u64, u64>);
 impl Ranges {
     fn take(&mut self, len: u64) -> Option<(u64, u64)> {
@@ -1630,6 +1796,39 @@ impl Near {
     }
 }
 
+/// What stands still in the tree handed over last: the tree over it is made anew only when one of these is another ([`Work::top`]).
+#[derive(Default)]
+struct Still {
+    /// The camera its places are about; its root and box, its triangles.
+    about: V,
+    root: Option<(u32, Box3)>,
+    triangles: u32,
+    /// By structure.
+    of: Vec<Stood>,
+}
+/// An instance as it was put in, by its place in the world.
+struct Stood {
+    of: usize,
+    /// Its structure's root, its room, where its colours begin.
+    is: [u32; 3],
+    way: [f64; 12],
+    lo: [f64; 3],
+}
+impl Stood {
+    /// The same thing at the same place: to two millimetres, as places about a camera that moves are no more exact.
+    fn is(&self, o: &Stood) -> bool {
+        self.is == o.is && (0..12).all(|k| (self.way[k] - o.way[k]).abs() < if k % 4 == 3 { 2e-3 } else { 1e-4 }) && (0..3).all(|k| (self.lo[k] - o.lo[k]).abs() < 4e-3)
+    }
+}
+/// Whether `was` and `now`, both by structure, are the same things, in whatever order those of a structure lie. (`was` is put in the order of `now`.)
+fn stands_as(was: &mut [Stood], now: &[Stood]) -> bool {
+    was.len() == now.len()
+        && (0..now.len()).all(|i| {
+            let same = (i..was.len()).take_while(|&k| was[k].of == now[i].of).find(|&k| was[k].is(&now[i]));
+            same.inspect(|&k| was.swap(i, k)).is_some()
+        })
+}
+
 /// The rooms of the frame's objects, as the title's records of them say. The title gives objects their numbers anew in every frame
 /// and writes the next frame's records over this one's: read here, on its own thread, before it goes on, and not when the tree is
 /// made, when a number is another object's.
@@ -1659,6 +1858,10 @@ struct Work {
     known: Vec<Option<Known>>,
     unused: Vec<usize>,
     by_name: BTreeMap<u64, usize>,
+    /// The last answers of `by_name`, each name at one place: the title's arrays name the same things in every frame. Emptied with any change.
+    asked_for: Vec<(u64, u32)>,
+    /// An array's bytes, kept from round to round for their memory.
+    copy: Vec<u8>,
     /// Names of structures not taken: why, the build's flags and geometries (for the log).
     refused: BTreeMap<u64, (Not, [u32; 2])>,
     /// Where the instances of each structure stood when last told ([`moved_of`]), and the round that saw them.
@@ -1673,10 +1876,15 @@ struct Work {
     /// Ranges the tree handed over last may still name.
     limbo: Vec<(u64, u64)>,
     /// The trees of structures it names, by where they begin, and all there are.
-    in_tree: HashSet<u64>,
+    in_tree: Set<u64>,
     laid: BTreeMap<u64, Laid>,
-    /// What it was made of, hashed.
+    /// What it was made of, hashed, and what of it stands still; the colours' words as they were put.
     last: u64,
+    still: Still,
+    painted: Vec<u32>,
+    /// What stands farther off, and whether its header has been written: none yet.
+    ring: ring::Ring,
+    headed: bool,
     round: u64,
     /// The round of the last line on that ([`Work::way_here`]).
     told_at: u64,
@@ -1704,8 +1912,23 @@ struct Work {
     fresh: HashMap<usize, Arc<Read>>,
     stand: Stand,
     turns: Turns,
-    /// The camera of the round before.
+    /// The camera of the round before; which of the scene's two it was, and when it last was the picture's.
     camera: Option<(V, Instant)>,
+    which: Option<(usize, Instant)>,
+    /// All near is wanted at once in this round ([`atonce`]).
+    hurry: bool,
+    /// What was read, built and built without word of its panes since that began, and how long it took.
+    haste: Haste,
+    /// The boxes of what is near and not read yet, and how far off the nearest thing is that has none.
+    boxes: Vec<Gap>,
+    boxless: f32,
+    /// Vehicles and people near.
+    bodies: usize,
+    /// Where the camera is going to be ([`AHEAD`]), from where it is.
+    ahead: V,
+    /// Rounds with something missing since the last line, and the most that was.
+    with_gaps: u32,
+    most_gaps: u32,
     speeds: Speeds,
     /// When the first round was, for the line that says when the rays start.
     began: Option<Instant>,
@@ -1721,6 +1944,16 @@ struct Work {
     goes_on: Held,
     /// Upload memory could not be had: the thread ends.
     failed: bool,
+}
+
+/// What was done while all was wanted at once, for the log.
+#[derive(Default)]
+struct Haste {
+    rounds: u32,
+    read: u32,
+    built: u32,
+    blind: u32,
+    ms: f32,
 }
 
 /// The scene the thread goes on with.
@@ -1758,20 +1991,32 @@ fn the_last(mut told: Vec<Told>) -> Vec<Told> {
 
 impl Work {
     fn new() -> Work {
+        Work::with(ring::reach())
+    }
+    /// With a ring that reaches so far (0: none).
+    fn with(ring: f32) -> Work {
+        let end = pool_bytes() - kept_bytes();
+        let ring = ring::Ring::new(ring, end);
         Work {
             known: Vec::new(),
             unused: Vec::new(),
             by_name: BTreeMap::new(),
+            asked_for: Vec::new(),
+            copy: Vec::new(),
             refused: BTreeMap::new(),
             stood: HashMap::new(),
             posed: 0,
             movers: BTreeMap::new(),
             paned: BTreeMap::new(),
-            free: Ranges(BTreeMap::from([(TOP_BYTES, pool_bytes() - TOP_BYTES - kept_bytes())])),
+            free: Ranges(BTreeMap::from([(TOP_BYTES, end - TOP_BYTES - ring.bytes())])),
             limbo: Vec::new(),
-            in_tree: HashSet::new(),
+            in_tree: Set::default(),
             laid: BTreeMap::new(),
             last: 0,
+            still: Still::default(),
+            painted: Vec::new(),
+            ring,
+            headed: false,
             round: 0,
             told_at: 0,
             open: None,
@@ -1792,6 +2037,15 @@ impl Work {
             stand: Stand::default(),
             turns: Turns::default(),
             camera: None,
+            which: None,
+            hurry: false,
+            haste: Haste::default(),
+            boxes: Vec::new(),
+            boxless: f32::INFINITY,
+            bodies: 0,
+            ahead: [0.0; 3],
+            with_gaps: 0,
+            most_gaps: 0,
             speeds: Speeds::default(),
             began: None,
             without: None,
@@ -1806,30 +2060,74 @@ impl Work {
     /// Until something it needs could not be had: what that was.
     fn run(mut self) -> String {
         let take = lock(&news().take);
+        // The last scene, for another round over it while all is wanted at once and the frame that told it waits.
+        let mut last: Option<(Tops, u64, Instant)> = None;
         loop {
-            let Ok(mut news) = take.recv() else { return "nothing can be told any more".into() };
+            let mut news = if last.is_some() {
+                match take.recv_timeout(Duration::from_millis(2)) {
+                    Ok(news) => news,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => News::default(),
+                    Err(_) => return "nothing can be told any more".into(),
+                }
+            } else {
+                let Ok(news) = take.recv() else { return "nothing can be told any more".into() };
+                news
+            };
             if ended() {
                 return "they ended".into();
             }
             take.try_iter().for_each(|more| news.and(more));
-            let News { told, tops, still } = news;
-            let tops = self.goes_on.next(tops, still);
+            let News { told, tops, still, n } = news;
+            let tops = match self.goes_on.next(tops, still) {
+                Some(tops) => Some((tops, n, Instant::now())),
+                // (Not for long: the title writes the next frame's over it.)
+                None => last.take().filter(|l| l.2.elapsed() < AGAIN_FOR),
+            };
             let began = Instant::now();
+            self.hurry = atonce::hurried();
             self.compared = Duration::ZERO;
             for t in the_last(told) {
                 self.told(t);
             }
-            if let Some(tops) = tops
+            last = None;
+            if let Some((tops, n, at)) = tops
                 && self.tree(began)
             {
-                self.scene(&tops, began);
+                let whole = self.scene(&tops, began);
+                // (The frame that a cut holds up has this too, as far as its time goes.)
+                if self.hurry && whole && let Some(spare) = atonce::spare() {
+                    self.ring_at_once(spare);
+                }
+                atonce::round(n, whole, self.bodies != 0);
+                self.ring();
+                last = (self.hurry && !whole).then_some((tops, n, at));
             }
             if self.failed {
                 return "no upload memory for the tree".into();
             }
-            let every = if self.stand.whole < HURRIES { EVERY_AT_FIRST } else { EVERY };
-            std::thread::sleep(every.saturating_sub(began.elapsed()).max(Duration::from_millis(5)));
+            self.say_haste();
+            // (With vehicles or people near the title's next word is waited for, not a time: they are somewhere else in every frame.)
+            if !self.hurry && self.bodies == 0 {
+                let every = if self.presses() { Duration::ZERO } else if self.stand.whole < HURRIES { EVERY_AT_FIRST } else { EVERY };
+                atonce::rest(every.saturating_sub(began.elapsed()).max(Duration::from_millis(5)));
+            }
         }
+    }
+    /// Something near is missing in the tree handed over: the next round follows at once.
+    fn presses(&self) -> bool {
+        gaps() && !self.boxes.is_empty()
+    }
+    /// What a cut cost, once its time is over.
+    fn say_haste(&mut self) {
+        if self.hurry {
+            return;
+        }
+        let Some((all, longest, frames, s)) = atonce::to_say() else { return };
+        let h = std::mem::take(&mut self.haste);
+        tracing::info!(
+            "software rays: all at once for {s:.1} s: {} structures read and {} built in {} rounds of {:.0} ms in all, {} of them without word of their panes (as walls until it comes); {frames} frames waited, {longest:.0} ms at most, {all:.0} in all",
+            h.read, h.built, h.rounds, h.ms, h.blind
+        );
     }
 
     /// Whether the tree's buffer is there. Where it was not taken at the start ([`early`]) it is made once a picture asks for our rays
@@ -1926,9 +2224,11 @@ impl Work {
                 let Some(k) = self.known[i].as_mut() else { return };
                 // (Told again of one that was only told anew, it is no news.)
                 let news = k.panes.as_ref().map_or_else(|| panes.contains(&true), |was| *was != panes);
-                let late = news && (k.made.is_some() || k.size != 0);
+                let late = news && (k.made.is_some() || k.size != 0 || k.clear);
                 k.panes = Some(panes);
-                if late {
+                if late && atonce::on() && k.made.is_some() {
+                    k.redo = true;
+                } else if late {
                     self.unmade(i);
                 }
             }
@@ -1979,6 +2279,7 @@ impl Work {
                 });
                 self.known[i] = Some(known);
                 for n in names.into_iter().filter(|&n| n != 0) {
+                    self.asked_for.clear();
                     if self.by_name.insert(n, i).is_none()
                         && let Some(k) = self.known[i].as_mut()
                     {
@@ -2037,7 +2338,7 @@ impl Work {
             self.held += read.bytes();
             k.held = Some(Arc::new(read));
         }
-        k.shape = shape;
+        k.shape = Arc::new(shape);
         self.kept += 1;
         None
     }
@@ -2078,9 +2379,13 @@ impl Work {
     /// Structure `i` is built: its tree lies in the buffer.
     fn lay(&mut self, i: usize, made: (u32, (u64, u64), u32)) {
         let Some(k) = self.known[i].as_mut() else { return };
-        k.made = Some(made);
+        k.redo = false;
+        let was = k.made.replace(made);
         let kind = (!k.shape.may_move && !plain("shelf")).then(|| k.shape.kind());
         self.laid.insert(made.1.0, Laid { made, kind, print: k.print, scale: k.scale, size: k.size, bounds: k.bounds, panes: k.panes.clone(), users: 1, left: 0 });
+        if let Some((_, range, _)) = was {
+            self.let_go(range.0, false);
+        }
     }
 
     /// A structure has the tree at `at` no more. With its last the tree goes, or is laid on the shelf (`shelve`).
@@ -2114,6 +2419,7 @@ impl Work {
     /// A name that is none any more; the structure goes with its last.
     fn forget(&mut self, name: u64) {
         let Some(i) = self.by_name.remove(&name) else { return };
+        self.asked_for.clear();
         if let Some(k) = self.known[i].as_mut() {
             k.names -= 1;
             if k.names > 0 {
@@ -2127,6 +2433,7 @@ impl Work {
             }
         }
         self.fresh.remove(&i);
+        self.ring.gone(i);
         self.unused.push(i);
     }
 
@@ -2136,7 +2443,7 @@ impl Work {
         let round = self.round;
         let Some(&i) = self.by_name.get(&name) else { return };
         let Some(k) = self.known[i].as_mut() else { return };
-        if self.posed >= POSED_MOST || (k.posed != 0 && round < k.posed + POSED_AGAIN) || !k.shape.pose(now) {
+        if self.posed >= POSED_MOST || (k.posed != 0 && round < k.posed + POSED_AGAIN) || !Arc::get_mut(&mut k.shape).is_some_and(|s| s.pose(now)) {
             return;
         }
         self.posed += 1;
@@ -2150,13 +2457,14 @@ impl Work {
             }
         }
         self.fresh.remove(&i);
+        self.ring.gone(i);
         self.unmade(i);
     }
 
     /// Structure `i` is to be built anew.
     fn unmade(&mut self, i: usize) {
         let Some(k) = self.known[i].as_mut() else { return };
-        (k.size, k.clear) = (0, false);
+        (k.size, k.clear, k.redo) = (0, false, false);
         if let Some((_, range, _)) = k.made.take() {
             self.let_go(range.0, false);
         }
@@ -2167,15 +2475,17 @@ impl Work {
         if let Some(t) = self.fresh.remove(&i) {
             return Some(t);
         }
+        let got = self.known[i].as_ref()?.got(self.round)?;
+        self.took(i, got)
+    }
+    /// What [`Known::got`] gave for structure `i` is noted.
+    fn took(&mut self, i: usize, got: Got) -> Option<Arc<Read>> {
         let round = self.round;
         let k = self.known[i].as_mut()?;
-        if k.rests(round) {
-            return None;
-        }
-        let t = match k.held.clone().map_or_else(|| k.shape.read().map(Arc::new), Ok) {
-            Ok(t) if !t.triangles.is_empty() => t,
-            other => {
-                (k.bad, k.why) = (Some(round), other.err().unwrap_or("no triangle in it"));
+        let (t, bounds) = match got {
+            Ok(got) => got,
+            Err(why) => {
+                (k.bad, k.why, k.tries) = (Some(round), why, k.tries.saturating_add(1));
                 return None;
             }
         };
@@ -2189,26 +2499,33 @@ impl Work {
             self.held += t.bytes();
             k.held = Some(t.clone());
         }
-        if k.bounds.is_none() {
-            let mut b = Box3::NONE;
-            t.triangles.iter().flatten().for_each(|&p| b.add(p));
-            k.bounds = Some(b);
-        }
+        k.bounds.get_or_insert(bounds);
         Some(t)
     }
 
     /// The instances of the title's top level that holds the most of what is known, those near the camera, nearest first; and
     /// those whose box is not known yet, by the least distance each can have.
     fn near(&mut self, tops: &Tops, began: Instant) -> (Vec<Near>, Lack) {
-        let mut best: Vec<(usize, Way, u32)> = Vec::new();
-        let mut from = 0;
+        // (With how far off each begins.)
+        let mut best: Vec<(f32, usize, Way, u32)> = Vec::new();
+        let (mut most, mut from) = (0, 0);
+        let mut copy = std::mem::take(&mut self.copy);
+        if self.asked_for.is_empty() {
+            self.asked_for.resize(1 << 13, (0, 0));
+        }
+        let (ahead, camera) = (self.ahead, self.camera.map_or([0.0; 3], |c| c.0));
+        // (And farther off, for the ring, every now and then.)
+        let looks = self.ring.looks(self.round, camera);
+        let (mut best_far, farther) = (Vec::new(), self.ring.reach);
+        let reach = REACH + ahead.iter().map(|v| v * v).sum::<f32>().sqrt() + 0.1;
         for (i, &(at, count)) in tops.arrays.iter().enumerate() {
-            let Some(b) = tops.array(i) else { continue };
+            let Some(b) = tops.array_in(i, &mut copy) else { continue };
             seen_at(4, count as usize);
             let named = |d: &[u8]| d[56..64] != [0; 8];
             if self.line_due() {
-                self.strangers(at, &b);
-                self.movers_met(tops.cameras[1], &b);
+                self.strangers(at, b);
+                self.movers_met(tops.cameras[1], b);
+                self.far_count(at, b);
             }
             seen_at(5, b.chunks_exact(64).filter(|d| named(d)).count());
             if self.traced < 6
@@ -2225,78 +2542,158 @@ impl Work {
                     u64::from(w[14]) | u64::from(w[15]) << 32, f(3), f(7), f(11), f(0), f(1), f(2), w[12], w[13], tops.cameras, names.join(" "),
                 );
             }
-            let found: Vec<(usize, Way, u32)> = b
-                .chunks_exact(64)
-                .filter_map(|d| {
-                    let w: [u32; 16] = std::array::from_fn(|k| u32::from_le_bytes([d[4 * k], d[4 * k + 1], d[4 * k + 2], d[4 * k + 3]]));
-                    let of = *self.by_name.get(&(u64::from(w[14]) | u64::from(w[15]) << 32))?;
-                    let way: Way = std::array::from_fn(|k| f32::from_bits(w[k]));
-                    ((w[12] >> 24) & MASK != 0 && way.iter().all(|v| v.is_finite())).then_some((of, way, w[12] >> 10 & 0x1FFF))
-                })
-                .collect();
-            seen_at(6, found.len());
-            if found.len() > best.len() {
-                (best, from) = (found, at);
+            let (mut n, mut found, mut far) = (0, Vec::new(), Vec::new());
+            for d in b.chunks_exact(64) {
+                let word = |k: usize| u32::from_le_bytes([d[4 * k], d[4 * k + 1], d[4 * k + 2], d[4 * k + 3]]);
+                let name = u64::from(word(14)) | u64::from(word(15)) << 32;
+                if name == 0 {
+                    continue;
+                }
+                let kept = &mut self.asked_for[(name.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 51) as usize];
+                if kept.0 != name {
+                    *kept = (name, self.by_name.get(&name).map_or(u32::MAX, |&of| of as u32));
+                }
+                if kept.1 == u32::MAX {
+                    continue;
+                }
+                let of = kept.1 as usize;
+                let way: Way = std::array::from_fn(|k| f32::from_bits(word(k)));
+                if (word(12) >> 24) & MASK == 0 || !way.iter().all(|v| v.is_finite()) {
+                    continue;
+                }
+                n += 1;
+                // (Most of the title's things are far off: no more than a ball about each is asked.)
+                let away = (way[3] * way[3] + way[7] * way[7] + way[11] * way[11]).sqrt();
+                let most = match self.known[of].as_ref().and_then(|k| k.bounds) {
+                    Some(b) => {
+                        let (wide, large) = ((0..3).map(|k| b.lo[k].abs().max(b.hi[k].abs()).powi(2)).sum::<f32>(), (0..12).filter(|k| k % 4 != 3).map(|k| way[k] * way[k]).sum::<f32>());
+                        (wide * large).sqrt() * 1.001 + reach
+                    }
+                    None => 150.0,
+                };
+                let object = word(12) >> 10 & 0x1FFF;
+                if away <= most {
+                    found.push((away, of, way, object));
+                }
+                if looks && away <= most + farther {
+                    far.push((away, of, way, object));
+                }
             }
+            seen_at(6, n);
+            if n > most {
+                (best, best_far, most, from) = (found, far, n, at);
+            }
+        }
+        self.copy = copy;
+        if looks {
+            best_far.iter_mut().for_each(|f| f.3 = room_number(tops.rooms.as_deref(), f.3));
+            self.ring.see(self.round, camera, best_far);
         }
         if self.line_due() {
             tracing::info!("software rays: {}", self.panes_met(tops, from));
         }
         // The places are about the camera. What stands far off by its origin is not read for its box unless it can be large.
-        let far = |w: &Way| (w[3] * w[3] + w[7] * w[7] + w[11] * w[11]).sqrt();
-        best.sort_by(|a, b| far(&a.1).total_cmp(&far(&b.1)));
+        best.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // (What the camera drives up to is near before it is there.)
+        let least_of = |b: &Box3| b.distance([0.0; 3]).min(b.distance(ahead));
         let mut near = Vec::new();
         let mut add = |of: usize, way: Way, object: u32, bounds: Box3| {
             let b = bounds.carried(&way);
             let distance = b.distance([0.0; 3]);
-            if distance <= REACH && b.longest() >= SMALL {
+            if least_of(&b) <= REACH && b.longest() >= SMALL {
                 near.push(Near { of, room: room_number(tops.rooms.as_deref(), object), way, bounds: b, distance });
             }
         };
         // Those never read, by the least distance their header leaves them (0 without one).
         let mut unread: Vec<(f32, usize, Way, u32)> = Vec::new();
         let round = self.round;
-        for (of, way, object) in best {
+        let mut unfilled: Vec<Gap> = Vec::new();
+        for (away, of, way, object) in best {
             let Some(k) = self.known[of].as_mut() else { continue };
             if round < k.from {
                 continue;
             }
             if let Some(b) = k.bounds {
                 add(of, way, object, b);
-            } else if !k.rests(round) && far(&way) <= 150.0 {
+            } else if !k.rests(round) && away <= 150.0 {
                 let about = *k.about.get_or_insert_with(|| k.shape.about());
-                let least = about.map_or(0.0, |b| b.carried(&way).distance([0.0; 3]));
+                let least = about.map_or(0.0, |b| least_of(&b.carried(&way)));
                 if least <= REACH {
                     unread.push((least, of, way, object));
                 }
+            } else if k.bad.is_some() && k.tries < TRIES && away <= 150.0 {
+                let about = k.about.get_or_insert_with(|| k.shape.about()).map(|b| b.carried(&way));
+                unfilled.extend(about.filter(|b| least_of(b) <= REACH).map(|b| (b, k.shape.body())));
             }
         }
         unread.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut unknown = Lack::NONE;
+        self.boxes = unfilled;
+        self.boxless = f32::INFINITY;
         let mut fresh: usize = self.fresh.values().map(|t| t.bytes()).sum();
-        for (least, of, way, object) in unread {
+        let mut each = HashSet::new();
+        let ask: Vec<usize> = unread.iter().map(|u| u.1).filter(|&of| each.insert(of)).collect();
+        let hands = atonce::hands(self.hurry || ask.len() > MANY);
+        let mut had: HashMap<usize, Arc<Read>> = HashMap::new();
+        for some in ask.chunks(if hands > 1 { 4 * hands } else { 1 }) {
             // (Half of the round is left for building; what is read here is built from the same triangles.)
-            let read = self.known[of].as_ref().is_some_and(|k| k.bounds.is_some());
-            if !read && fresh < FRESH && began.elapsed() < SPELL / 2
-                && let Some(t) = self.triangles(of)
-            {
-                let near = self.known[of].as_ref().and_then(|k| k.bounds).is_some_and(|b| b.carried(&way).distance([0.0; 3]) <= REACH);
-                if near {
+            if fresh >= if self.hurry { FRESH_AT_ONCE } else { FRESH } || began.elapsed() >= self.spell() / 2 {
+                break;
+            }
+            let got = {
+                let known = &self.known;
+                atonce::beside(some, hands, |&of| known[of].as_ref().and_then(|k| k.got(round)))
+            };
+            for (&of, got) in some.iter().zip(got) {
+                if let Some(t) = got.and_then(|got| self.took(of, got)) {
                     fresh += t.bytes();
-                    self.fresh.insert(of, t);
+                    had.insert(of, t);
                 }
+            }
+        }
+        if self.hurry {
+            self.haste.read += had.len() as u32;
+        }
+        for (least, of, way, object) in unread {
+            let near = || self.known[of].as_ref().and_then(|k| k.bounds).is_some_and(|b| least_of(&b.carried(&way)) <= REACH);
+            if had.contains_key(&of) && near() && let Some(t) = had.remove(&of) {
+                self.fresh.insert(of, t);
             }
             match self.known[of].as_ref() {
                 Some(Known { bounds: Some(b), .. }) => add(of, way, object, *b),
                 // (What cannot be read holds nothing up: it is tried again.)
-                Some(k) if !k.rests(round) => unknown.add(of, least, round < k.came + YOUNG),
+                Some(k) if !k.rests(round) => {
+                    unknown.add(of, least, round < k.came + YOUNG);
+                    match k.about.flatten() {
+                        Some(b) => self.boxes.push((b.carried(&way), k.shape.body())),
+                        None => self.boxless = self.boxless.min(least),
+                    }
+                }
                 _ => {}
             }
         }
         near.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        let mut bodies = [0; 2];
+        near.retain(|n| {
+            let Some((which, most)) = self.known[n.of].as_ref().and_then(|k| if k.shape.car { Some((0, CARS_MOST)) } else { k.shape.figure.then_some((1, PEOPLE_MOST)) }) else { return true };
+            bodies[which] += 1;
+            if bodies[which] > most {
+                self.boxes.push((n.bounds, true));
+            }
+            bodies[which] <= most
+        });
+        self.bodies = bodies[0] + bodies[1];
+        if let Some(cut) = near.get(MOST) {
+            self.boxless = self.boxless.min(cut.distance);
+        }
         near.truncate(MOST);
         seen_at(7, near.len());
         (near, unknown)
+    }
+
+    /// What a round may take.
+    fn spell(&self) -> Duration {
+        if self.hurry { SPELL_AT_ONCE } else { SPELL }
     }
 
     /// Room for `len` bytes: free, or made by letting go of what no tree handed over names: what is on the shelf, then the longest unwanted.
@@ -2321,7 +2718,7 @@ impl Work {
     /// The same, and where there is none in one piece, what counts less than `rank` gives way (`ranks`, by structure): the room is there at once, or
     /// after the next tree where the one on the card names what lay there. While it is waited for nothing that counts less takes room: what
     /// gave way would be back in a part of that very row, and give way again in every round.
-    fn room_before(&mut self, len: u64, rank: f32, ranks: &HashMap<usize, f32>) -> Option<(u64, u64)> {
+    fn room_before(&mut self, len: u64, rank: f32, ranks: &Few<usize, f32>) -> Option<(u64, u64)> {
         if rank < self.awaited {
             return None;
         }
@@ -2367,7 +2764,12 @@ impl Work {
     /// Writes `bytes` for place `to` of the tree's buffer; `whole`: in one copy.
     fn put(&mut self, mut to: u64, mut bytes: &[u8], whole: bool) {
         #[cfg(test)]
-        tests::wrote(to, bytes);
+        {
+            tests::wrote(to, bytes);
+            if tests::DRY.get() {
+                return;
+            }
+        }
         while !bytes.is_empty() && !self.failed {
             let left = self.open.as_ref().map_or(0, |o| CHUNK - o.1);
             if left == 0 || (whole && left < bytes.len()) {
@@ -2385,8 +2787,10 @@ impl Work {
                         self.failed = true;
                         return;
                     }
-                    std::thread::sleep(Duration::from_millis(if none { 250 } else { 5 }));
+                    atonce::starves(true);
+                    std::thread::sleep(Duration::from_millis(if none { 250 } else if self.hurry { 1 } else { 5 }));
                 };
+                atonce::starves(false);
                 self.open = Some((chunk, 0, Vec::new()));
             }
             let Some((chunk, used, copies)) = self.open.as_mut() else { return };
@@ -2410,17 +2814,29 @@ impl Work {
         }
     }
 
-    fn scene(&mut self, tops: &Tops, began: Instant) {
+    /// A round over `tops`: whether nothing near is missing that can be had.
+    fn scene(&mut self, tops: &Tops, began: Instant) -> bool {
         // Whose place the tree is about: the scene's camera as the probes' pass knows it.
         let Some(eye) = lock(&EYE).filter(|(_, at)| at.elapsed() < UNASKED).map(|(eye, _)| eye) else {
-            return self.why_not(began, NO_PICTURE);
+            self.why_not(began, NO_PICTURE);
+            return false;
         };
         let off = |c: &V| (0..3).map(|k| (c[k] - eye[k]).powi(2)).sum::<f32>();
-        let camera = tops.cameras.iter().filter(|c| c.iter().all(|v| v.is_finite())).min_by(|a, b| off(a).total_cmp(&off(b))).copied();
-        let Some(camera) = camera.filter(|c| off(c) < 100.0 * 100.0) else {
+        let finite = |c: &V| c.iter().all(|v| v.is_finite());
+        let found = tops.cameras.iter().enumerate().filter(|c| finite(c.1)).min_by(|a, b| off(a.1).total_cmp(&off(b.1))).map(|(i, c)| (i, *c)).filter(|(_, c)| off(c) < 100.0 * 100.0);
+        if let Some((i, _)) = found {
+            self.which = Some((i, began));
+        }
+        // (In the first frame after a jump the picture's camera is the one of the frame before: the scene's is then the same of its two.)
+        let after = || {
+            let (i, at) = self.which.filter(|_| self.hurry)?;
+            (began.saturating_duration_since(at) < Duration::from_secs(1) && finite(&tops.cameras[i])).then_some(tops.cameras[i])
+        };
+        let Some(camera) = found.map(|f| f.1).or_else(after) else {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::warn!(eye = ?eye, scene = ?tops.cameras, "software rays: the scene's camera is not the picture's; no tree while that is so (said once)"));
-            return self.why_not(began, "the scene's camera is not the picture's");
+            self.why_not(began, "the scene's camera is not the picture's");
+            return false;
         };
         self.round += 1;
         self.posed = 0;
@@ -2428,14 +2844,30 @@ impl Work {
         self.now_laid.clear();
         self.began.get_or_insert(began);
         self.tidy();
+        let before = self.camera.replace((camera, began));
+        let (pace, speed) = before.map_or((Pace::Calm, 0.0), |(from, at)| {
+            let (far, s) = ((0..3).map(|k| (camera[k] - from[k]).powi(2)).sum::<f32>().sqrt(), began.duration_since(at).as_secs_f32());
+            (Pace::of(far, s), far / s.max(0.01))
+        });
+        self.ahead = [0.0; 3];
+        if let Some((from, then)) = before.filter(|_| pace == Pace::Fast && gaps()) {
+            let s = began.duration_since(then).as_secs_f32().max(0.01);
+            let by = AHEAD.min(AHEAD_MOST / speed.max(0.01));
+            self.ahead = std::array::from_fn(|k| (camera[k] - from[k]) / s * by);
+        }
+        if pace == Pace::Cut && atonce::on() {
+            // (Nothing of the place before is met here: its room is free for this one.)
+            self.in_tree.clear();
+            self.empty(camera);
+        }
         let (near, mut lack) = self.near(tops, began);
         let mut waiting = 0;
         let mut full = 0;
         let round = self.round;
         // What there is room for ([`room_of`]), what counts most first ([`rank`]); only that is kept or built.
-        let mut each = HashSet::new();
+        let mut each = Set::default();
         let mut wanted: Vec<usize> = near.iter().map(|n| n.of).filter(|&of| each.insert(of)).collect();
-        let mut ranks: HashMap<usize, f32> = HashMap::new();
+        let mut ranks: Few<usize, f32> = Few::default();
         for n in &near {
             let r = rank(n.bounds.longest(), n.distance, self.known[n.of].as_ref().is_some_and(|k| k.made.is_some()));
             let of = ranks.entry(n.of).or_insert(r);
@@ -2445,7 +2877,7 @@ impl Work {
         let mut first = wanted.clone();
         first.sort_by(by_rank);
         let size = |&of: &usize| self.known[of].as_ref().map_or(0, |k: &Known| if k.size != 0 { k.size } else { bytes_of(k.shape.triangles, !plain("trim")) });
-        let fits = fitting(first.iter().map(size), room_of(pool_bytes()));
+        let fits = fitting(first.iter().map(size), room_of(pool_bytes() - self.ring.bytes()));
         for (&of, fits) in first.iter().zip(fits) {
             match self.known[of].as_mut() {
                 Some(k) if fits => k.wanted = round,
@@ -2453,18 +2885,21 @@ impl Work {
             }
         }
         // (What was built for a smaller place than it stands at now is too coarse there.)
-        let mut scales: HashMap<usize, f32> = HashMap::new();
+        let mut scales: Few<usize, f32> = Few::default();
         for n in &near {
             let s = scales.entry(n.of).or_insert(0.0);
             *s = s.max(n.scale());
         }
         let coarse: Vec<usize> = scales.iter().filter(|(of, s)| self.known[**of].as_ref().is_some_and(|k| k.made.is_some() && **s > 1.25 * k.scale)).map(|s| *s.0).collect();
         for of in coarse {
-            self.unmade(of);
+            match self.known[of].as_mut() {
+                Some(k) if atonce::on() => k.redo = true,
+                _ => self.unmade(of),
+            }
         }
         // (In the first half of the round, so that many of them at once do not keep others from being built.)
         for &of in &wanted {
-            if began.elapsed() < SPELL / 2 && self.known[of].as_ref().is_some_and(|k| k.wanted == round) {
+            if began.elapsed() < self.spell() / 2 && self.known[of].as_ref().is_some_and(|k| k.wanted == round) {
                 self.looked_at_again(of);
             }
         }
@@ -2475,71 +2910,137 @@ impl Work {
         }
         // Without room: these hold nothing up.
         let mut left_out = HashSet::new();
+        let hurry = self.hurry;
+        // (Where nothing stands yet no word is waited for either.)
+        let bare = atonce::on() && !wanted.iter().any(|&of| self.known[of].as_ref().is_some_and(|k| k.made.is_some()));
+        let mut queue = Vec::new();
         for &of in &wanted {
             let Some(k) = self.known[of].as_mut().filter(|k| k.wanted == round) else { continue };
-            if !k.lacks(round) {
+            let again = k.redo && k.made.is_some() && round >= k.redo_from;
+            if !k.lacks(round) && !again {
                 continue;
             }
             let since = *k.wants.get_or_insert(round);
-            if began.elapsed() > SPELL || (k.panes.is_none() && round < since + UNTOLD) {
+            if k.panes.is_none() && round < since + untold(hurry || bare) {
                 waiting += 1;
-                continue;
+            } else {
+                queue.push(of);
             }
-            if ranks[&of] < self.awaited {
-                full += 1;
-                left_out.insert(of);
-                continue;
+        }
+        // (What there is stands meanwhile: what is missing comes first.)
+        queue.sort_by_key(|&of| self.known[of].as_ref().is_some_and(|k| k.made.is_some()));
+        if gaps() && self.short == 0 && queue.len() > 1 {
+            // The nearest and largest first, by where the camera is and where it is going to be: what shuts the most ways.
+            let mut shuts: Few<usize, f32> = Few::default();
+            for n in &near {
+                let v = n.bounds.longest() / (1.0 + n.distance.min(n.bounds.distance(self.ahead)));
+                let most = shuts.entry(n.of).or_insert(v);
+                *most = most.max(v);
             }
-            // (Built once, its bytes are known: the room is found before it is built again.)
-            let size = k.size;
-            let ready = if size != 0 { self.room_before(size, ranks[&of], &ranks) } else { None };
-            if size != 0 && ready.is_none() {
-                full += 1;
-                left_out.insert(of);
+            queue.sort_by(|a, b| {
+                let of = |i: &usize| (self.known[*i].as_ref().is_some_and(|k| k.made.is_some()), -shuts.get(i).copied().unwrap_or(0.0));
+                let (a, b) = (of(a), of(b));
+                a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
+            });
+        }
+        // Several at a time; one by one while something has no room, as each may make room or take it.
+        // (All of them too where much is new at once: a district listed late.)
+        let hands = atonce::hands(hurry || queue.len() > MANY);
+        let mut rest = &queue[..];
+        // Built again for nothing: these stand as they are, and are not tried in every round.
+        let mut no_room = Vec::new();
+        while !rest.is_empty() {
+            let (some, after) = rest.split_at(rest.len().min(if hands > 1 && self.short == 0 && full == 0 { 3 * hands } else { 1 }));
+            rest = after;
+            if began.elapsed() > self.spell() {
+                waiting += some.len();
                 continue;
             }
             let start = Instant::now();
-            let scale = scales.get(&of).copied().unwrap_or(1.0);
-            let Some(read) = self.triangles(of) else {
-                ready.into_iter().for_each(|r| self.free.give(r));
-                continue;
-            };
-            let Some(k) = self.known[of].as_mut() else { continue };
-            let t = read.without(k.panes.as_deref().unwrap_or(&[]));
-            let numbers = if numbered() { read.numbers(k.panes.as_deref().unwrap_or(&[])) } else { Vec::new() };
-            self.through += read.triangles.len() - t.len();
-            (k.scale, k.print) = (scale, read.print());
-            let fine = k.shape.fine;
-            let (words, count) = aside(|| {
-                let (t, numbers) = if fine || plain("trim") { (t, numbers) } else { trim::trimmed_of(t, numbers, scale) };
-                (tree::structure_of(&t, &numbers, !plain("pairs")), t.len() as u32)
-            });
-            let Some(mut words) = words else {
-                k.clear = true;
-                ready.into_iter().for_each(|r| self.free.give(r));
-                continue;
-            };
-            let bytes = (words.words.len() as u64 * 4).next_multiple_of(256);
-            k.size = bytes;
-            // (A room kept for the size it had, if that is not its size now.)
-            let ready = match ready {
-                Some(r) if r.1 < bytes => {
-                    self.free.give(r);
-                    None
+            let mut jobs = Vec::with_capacity(some.len());
+            // (Built once, its bytes are known: the room is found before it is built again. Of several it is looked for afterwards.)
+            let mut ready = None;
+            for &of in some {
+                let Some(k) = self.known[of].as_ref() else { continue };
+                let (size, stands) = (k.size, k.made.is_some());
+                let mut none = ranks[&of] < self.awaited;
+                if !none && some.len() == 1 && size != 0 {
+                    ready = self.room_before(size, ranks[&of], &ranks);
+                    none = ready.is_none();
                 }
-                r => r,
+                if none {
+                    if stands {
+                        no_room.push(of);
+                    } else {
+                        full += 1;
+                        left_out.insert(of);
+                    }
+                    continue;
+                }
+                jobs.push(Job { of, scale: scales.get(&of).copied().unwrap_or(1.0), read: self.fresh.remove(&of) });
+            }
+            // (The largest are begun first: the others fill the time beside them.)
+            jobs.sort_by_key(|j| std::cmp::Reverse(self.known[j.of].as_ref().map_or(0, |k| k.shape.triangles)));
+            let all = {
+                let known = &self.known;
+                atonce::beside(&jobs, hands, |j| known[j.of].as_ref().map(|k| j.done(k, round, !hurry)))
             };
-            let Some(range) = ready.or_else(|| self.room_before(bytes, ranks[&of], &ranks)) else {
-                full += 1;
-                left_out.insert(of);
-                continue;
-            };
-            let root = words.placed(range.0);
-            self.put(range.0, as_bytes(&words.words), false);
-            self.lay(of, (root, range, count));
-            self.now_laid.insert(range.0);
+            for (job, built) in jobs.iter().zip(all) {
+                let of = job.of;
+                let mut ready = ready.take();
+                let Some(built) = built else { continue };
+                if built.got.and_then(|got| self.took(of, got)).is_none() {
+                    ready.into_iter().for_each(|r| self.free.give(r));
+                    continue;
+                }
+                let Some(k) = self.known[of].as_mut() else { continue };
+                self.through += built.through;
+                let Some(mut words) = built.words else {
+                    ready.into_iter().for_each(|r| self.free.give(r));
+                    // (What was a wall is all pane.)
+                    self.unmade(of);
+                    if let Some(k) = self.known[of].as_mut() {
+                        (k.scale, k.print, k.clear) = (job.scale, built.print, true);
+                    }
+                    continue;
+                };
+                let bytes = (words.words.len() as u64 * 4).next_multiple_of(256);
+                let (stands, blind) = (k.made.is_some(), k.panes.is_none());
+                if !stands {
+                    k.size = bytes;
+                }
+                // (A room kept for the size it had, if that is not its size now.)
+                if let Some(r) = ready.take_if(|r| r.1 < bytes) {
+                    self.free.give(r);
+                }
+                let Some(range) = ready.or_else(|| self.room_before(bytes, ranks[&of], &ranks)) else {
+                    if self.known[of].as_ref().is_some_and(|k| k.made.is_some()) {
+                        no_room.push(of);
+                    } else {
+                        full += 1;
+                        left_out.insert(of);
+                    }
+                    continue;
+                };
+                if let Some(k) = self.known[of].as_mut() {
+                    (k.scale, k.print, k.size) = (job.scale, built.print, bytes);
+                }
+                let root = words.placed(range.0);
+                self.put(range.0, as_bytes(&words.words), false);
+                self.lay(of, (root, range, built.count));
+                self.now_laid.insert(range.0);
+                self.built += 1;
+                if hurry {
+                    self.haste.built += 1;
+                    self.haste.blind += u32::from(blind);
+                }
+            }
             self.build_ms += start.elapsed().as_secs_f32() * 1e3;
-            self.built += 1;
+        }
+        for of in no_room {
+            if let Some(k) = self.known[of].as_mut() {
+                k.redo_from = round + AGAIN;
+            }
         }
         self.short = if full == 0 { 0 } else { self.short + 1 };
         self.say_short(&near, &left_out);
@@ -2556,12 +3057,19 @@ impl Work {
         // (Nearest first: what else was read waits for its turn, unless it is wanted no more.)
         self.fresh.retain(|&i, _| self.known[i].as_ref().is_some_and(|k| k.wanted == round && k.lacks(round)));
         let was = self.stand;
-        let (pace, speed) = self.camera.replace((camera, began)).map_or((Pace::Calm, 0.0), |(from, at)| {
-            let (far, s) = ((0..3).map(|k| (camera[k] - from[k]).powi(2)).sum::<f32>().sqrt(), began.duration_since(at).as_secs_f32());
-            (Pace::of(far, s), far / s.max(0.01))
-        });
         self.turns.titles = crate::screenprobes::title::able();
-        self.stand = self.turns.after(was, have, &lack, pace);
+        if gaps() {
+            let gap = |n: &&Near| self.known[n.of].as_ref().is_some_and(|k| k.lacks(round));
+            // (What has no room is as unknown to a ray as what is not built yet.)
+            let more: Vec<Gap> = near.iter().filter(gap).map(|n| (n.bounds, self.known[n.of].as_ref().is_some_and(|k| k.shape.body()))).collect();
+            self.boxes.extend(more);
+            self.boxless = self.boxless.min(nearest_only(&mut self.boxes));
+            self.with_gaps += u32::from(!self.boxes.is_empty());
+            self.most_gaps = self.most_gaps.max(self.boxes.len() as u32);
+        } else {
+            self.boxes.clear();
+        }
+        self.stand = if gaps() { self.turns.held_not(was, Stand::with_gaps(have, self.boxless)) } else { self.turns.after(was, have, &lack, pace) };
         self.speeds.saw(speed, pace);
         if was.on != self.stand.on {
             let s = self.began.map_or(0.0, |b| b.elapsed().as_secs_f32());
@@ -2582,6 +3090,11 @@ impl Work {
             crate::rthold::settled(self.stand.on && lack.count == 0 && waiting == 0);
         }
         self.way_here();
+        if hurry {
+            self.haste.rounds += 1;
+            self.haste.ms += began.elapsed().as_secs_f32() * 1e3;
+        }
+        lack.count == 0
     }
 
     /// Says, once a minute at most, that something close by has had no room for a second and more.
@@ -2590,11 +3103,12 @@ impl Work {
         if self.short < ROUNDS || self.said_short.is_some_and(|s| s.elapsed() < Duration::from_secs(60)) {
             return;
         }
-        let without = |n: &&Near| n.distance <= CLOSE && (left_out.contains(&n.of) || self.known[n.of].as_ref().is_some_and(|k| k.wanted != self.round));
+        let without = |n: &&Near| n.distance <= REACH && (left_out.contains(&n.of) || self.known[n.of].as_ref().is_some_and(|k| k.wanted != self.round));
         let close: Vec<&Near> = near.iter().filter(without).collect();
-        let Some(n) = close.iter().max_by(|a, b| a.bounds.longest().total_cmp(&b.bounds.longest())) else { return };
+        // (`near` is by the distance.)
+        let Some(n) = close.first() else { return };
         tracing::warn!(
-            "software rays: {} things within {CLOSE:.0} m have no room in the tree's {} MB (LARP_SWRT_MB): the largest is {:.1} m long, {:.1} m off, {} triangles; rooms may be lit wrongly here",
+            "software rays: {} things within {REACH:.0} m have no room in the tree's {} MB (LARP_SWRT_MB): the nearest is {:.1} m long, {:.1} m off, {} triangles; what rays meet there is not known",
             close.len(),
             pool_bytes() >> 20,
             n.bounds.longest(),
@@ -2682,6 +3196,53 @@ impl Work {
             all.len(),
             line.join("; ")
         );
+    }
+
+    /// How much of what stands still could be read farther off than our tree reaches, by the distance of its box or, where none is known,
+    /// of its origin: what a coarse tree of the distance would be made of.
+    fn far_count(&self, at: u64, array: &[u8]) {
+        const TO: [f32; 5] = [REACH, 64.0, 128.0, 256.0, f32::INFINITY];
+        // Instances, their triangles, structures, those structures' triangles, instances whose memory is not there, of vehicles and people,
+        // without a structure known here; and all their masks together.
+        let mut n = [[0u64; 8]; 5];
+        let mut seen: [HashSet<usize>; 5] = Default::default();
+        for d in array.chunks_exact(INSTANCE) {
+            let w: [u32; 16] = std::array::from_fn(|k| u32::from_le_bytes([d[4 * k], d[4 * k + 1], d[4 * k + 2], d[4 * k + 3]]));
+            let way: Way = std::array::from_fn(|k| f32::from_bits(w[k]));
+            let name = u64::from(w[14]) | u64::from(w[15]) << 32;
+            if name == 0 || !way.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let known = self.by_name.get(&name).and_then(|&i| Some((i, self.known[i].as_ref().filter(|k| self.round >= k.from)?)));
+            let Some((of, k)) = known else {
+                let far = (way[3] * way[3] + way[7] * way[7] + way[11] * way[11]).sqrt();
+                let r = TO.iter().position(|&t| far <= t).unwrap_or(4);
+                (n[r][6], n[r][7]) = (n[r][6] + 1, n[r][7] | u64::from(w[12] >> 24));
+                continue;
+            };
+            let far = k.bounds.or(k.about.flatten()).map_or_else(|| (way[3] * way[3] + way[7] * way[7] + way[11] * way[11]).sqrt(), |b| b.carried(&way).distance([0.0; 3]));
+            let r = TO.iter().position(|&t| far <= t).unwrap_or(4);
+            n[r][7] |= u64::from(w[12] >> 24);
+            if k.shape.body() {
+                n[r][5] += 1;
+                continue;
+            }
+            if k.bad.is_some() || !k.shape.stands() {
+                n[r][4] += 1;
+                continue;
+            }
+            let t = u64::from(k.shape.triangles);
+            (n[r][0], n[r][1]) = (n[r][0] + 1, n[r][1] + t);
+            if seen[r].insert(of) {
+                (n[r][2], n[r][3]) = (n[r][2] + 1, n[r][3] + t);
+            }
+        }
+        let line: Vec<String> = n
+            .iter()
+            .zip(["to 24 m", "to 64", "to 128", "to 256", "beyond"])
+            .map(|(n, to)| format!("{to}: {} instances of {} triangles, {} structures of {} ({:.1} MB as a tree), {} not readable, {} of what moves, {} without a structure known here, masks {:#x}", n[0], n[1], n[2], n[3], (n[3] * 40) as f32 / 1048576.0, n[4], n[5], n[6], n[7]))
+            .collect();
+        tracing::info!("software rays: what stands still in the array at {at:#x} ({} instances), by distance: {}", array.len() / INSTANCE, line.join("; "));
     }
 
     /// Says of each thing near the camera that the title may move what it is, where it stands and whether it is in the tree, the
@@ -2818,8 +3379,8 @@ impl Work {
         tracing::info!(
             "software rays: over {n} rounds: {} records looked up, {} without inputs or names, {} told as structures (known {}, left out: moving {}, without \
              triangles {}, other {}, not readable {}; geometries dropped from structures taken: format {}, size {}, memory {}); {} top levels at the hook; a round: {:.0} instances, {:.0} with a structure, {:.0} with a \
-             known one, {:.0} near; on the title's thread at most {:.2} ms a frame ({:.2} of it off the processor, {} structures told in it), {:.3} on average; \
-             word of the panes of {} structures, {} with some, {} asked for; {}",
+             known one, {:.0} near; on the title's thread at most {:.2} ms a frame ({:.2} of it off the processor, {} structures told in it), {:.3} on average; in {} of the rounds something near was not built yet, {} things at most; {} starts and {} stops of the rays so far; \
+             word of the panes of {} structures, {} with some, {} asked for; {}; {}",
             s[0], s[1], s[2],
             self.known.iter().flatten().count(),
             LEFT[Not::Moves as usize].load(Relaxed),
@@ -2834,8 +3395,13 @@ impl Work {
             longest[0] as f32 / 1e3,
             longest[1],
             took[1] / 1e3 / took[2].max(1.0),
+            std::mem::take(&mut self.with_gaps),
+            std::mem::take(&mut self.most_gaps),
+            self.turns.starts,
+            self.turns.stops,
             panes[0], panes[1], panes[2],
             std::mem::take(&mut self.speeds),
+            atonce::places(),
         );
     }
 
@@ -2870,73 +3436,152 @@ impl Work {
         *to = all;
     }
 
+    /// Hands over a tree of nothing: what lay in it is named by no tree any more.
+    fn empty(&mut self, camera: V) {
+        let mut all = vec![0u32; TOP_AT as usize / 4];
+        all[..tree::HEADER / 4].copy_from_slice(&tree::header(0, 0, 0, camera, REACH));
+        all[tree::WHOLE] = 0;
+        self.put(0, as_bytes(&all), true);
+        self.send(Some(false));
+        self.last = 0;
+        self.still = Still::default();
+        for r in std::mem::take(&mut self.limbo) {
+            self.free.give(r);
+        }
+    }
+
     /// The top level over what is made of `near`, unless it is the one handed over last.
     fn top(&mut self, near: &[Near], camera: V, waiting: usize, full: usize) {
         let start = Instant::now();
-        let mut in_tree = HashSet::new();
-        let mut triangles = 0u32;
+        let mut in_tree = Set::default();
         let mut hash = 0xcbf29ce484222325u64;
-        let mut instances = Vec::with_capacity(near.len());
-        let runs = self.runs(near);
-        for w in &runs.words {
-            hash = (hash ^ u64::from(*w)).wrapping_mul(0x100000001b3).rotate_left(23);
-        }
-        for n in near {
-            let Some((root, range, count)) = self.known[n.of].as_ref().filter(|k| k.wanted == self.round).and_then(|k| k.made) else { continue };
-            let Some(into) = tree::inverse(&n.way) else { continue };
-            // (Its place in the world, to about a millimetre: the same as the camera moves.)
-            for (k, v) in n.way.iter().enumerate() {
-                let v = if k % 4 == 3 { f64::from(*v) + f64::from(camera[k / 4]) } else { f64::from(*v) };
-                hash = (hash ^ (v * 512.0).round() as i64 as u64).wrapping_mul(0x100000001b3).rotate_left(23);
-            }
-            hash = (hash ^ u64::from(root) ^ u64::from(n.room) << 32).wrapping_mul(0x100000001b3);
-            triangles = triangles.saturating_add(count);
+        let mut mix = |v: u64| hash = (hash ^ v).wrapping_mul(0x100000001b3).rotate_left(23);
+        // By structure, so that the camera's way past them changes nothing: what stands still, and what does not.
+        let mut each: Vec<&Near> = near.iter().filter(|n| self.known[n.of].as_ref().is_some_and(|k| k.wanted == self.round && k.made.is_some())).collect();
+        each.sort_by_key(|n| (self.known[n.of].as_ref().is_some_and(|k| k.shape.body()), n.of));
+        let runs = self.runs(near, &each);
+        let world = |n: &Near| -> [f64; 12] { std::array::from_fn(|k| f64::from(n.way[k]) + if k % 4 == 3 { f64::from(camera[k / 4]) } else { 0.0 }) };
+        let (mut still, mut stands, mut moves) = (Vec::with_capacity(each.len()), Vec::with_capacity(each.len()), Vec::new());
+        for n in each {
+            let Some((k, (root, range, count))) = self.known[n.of].as_ref().and_then(|k| Some((k, k.made?))) else { continue };
             in_tree.insert(range.0);
-            let person = self.known[n.of].as_ref().is_some_and(|k| k.shape.figure);
-            instances.push(tree::Instance { bounds: n.bounds, into, root, room: n.room, run: runs.of(n.of), person });
+            if k.shape.body() {
+                moves.push((n, root, count));
+            } else {
+                still.push(Stood { of: n.of, is: [root, n.room, runs.of(n.of)], way: world(n), lo: std::array::from_fn(|k| f64::from(n.bounds.lo[k]) + f64::from(camera[k])) });
+                stands.push((n, count));
+            }
         }
         if tells_moved() {
             self.tell_moved(near, camera);
         }
+        // What stands still keeps its tree, and the camera that one is about, until one of them is another or the camera has
+        // gone on.
+        let whole = self.stand.whole.to_bits();
+        let off = (0..3).map(|k| (camera[k] - self.still.about[k]).powi(2)).sum::<f32>().sqrt();
+        let anew = !stands_as(&mut self.still.of, &still) || off > DRIFTS || (off > 0.0 && self.stand.whole < REACH);
+        let mut words = Vec::new();
+        if anew {
+            let (mut instances, mut triangles) = (Vec::with_capacity(stands.len()), 0u32);
+            for (s, (n, count)) in still.iter().zip(&stands) {
+                let Some(into) = tree::inverse(&n.way) else { continue };
+                triangles = triangles.saturating_add(*count);
+                instances.push(tree::Instance { bounds: n.bounds, into, root: s.is[0], room: s.is[1], run: s.is[2], person: false, car: false });
+            }
+            let mut root = None;
+            if let Some(mut t) = aside(|| tree::top(&instances)) {
+                root = Some((t.placed(TOP_AT), t.bounds));
+                words = t.words;
+            }
+            debug_assert!(TOP_AT + words.len() as u64 * 4 <= MOVES_AT);
+            self.still = Still { about: camera, root, triangles, of: still };
+        }
+        let about = self.still.about;
+        let by: V = std::array::from_fn(|k| camera[k] - about[k]);
+        let shifted = |b: &Box3| Box3 { lo: std::array::from_fn(|k| b.lo[k] + by[k]), hi: std::array::from_fn(|k| b.hi[k] + by[k]) };
+        let mut triangles = self.still.triangles;
+        let mut instances = Vec::with_capacity(moves.len() + self.boxes.len());
+        for (n, root, count) in moves {
+            // (Its place in the world, to about a millimetre: the same as the camera moves.)
+            world(n).iter().for_each(|v| mix((v * 512.0).round() as i64 as u64));
+            let way: Way = std::array::from_fn(|k| n.way[k] + if k % 4 == 3 { by[k / 4] } else { 0.0 });
+            let Some(into) = tree::inverse(&way) else { continue };
+            let run = runs.of(n.of);
+            mix(u64::from(root) ^ u64::from(n.room) << 32);
+            mix(u64::from(run));
+            triangles = triangles.saturating_add(count);
+            let (person, car) = self.known[n.of].as_ref().map_or((false, false), |k| (k.shape.figure, k.shape.car));
+            instances.push(tree::Instance { bounds: shifted(&n.bounds), into, root, room: n.room, run, person, car });
+        }
+        for (b, body) in &self.boxes {
+            for v in b.lo.iter().chain(&b.hi).zip([0, 1, 2, 0, 1, 2]).map(|(v, k)| f64::from(*v) + f64::from(camera[k])) {
+                mix((v * 512.0).round() as i64 as u64);
+            }
+            mix(u64::from(*body));
+            instances.push(tree::Instance { bounds: shifted(b), into: [0.0; 12], root: 0, room: 0, run: 0, person: false, car: *body });
+        }
         // (No tree, no rays: an empty top level starts none.)
-        let on = self.stand.on && !instances.is_empty();
-        hash = (hash ^ u64::from(self.stand.whole.to_bits()) << 1 ^ u64::from(on)).wrapping_mul(0x100000001b3);
-        if hash == self.last && self.limbo.is_empty() {
+        let count = self.still.of.len() + instances.len();
+        let on = self.stand.on && count != 0;
+        mix(u64::from(whole) << 1 ^ u64::from(on));
+        mix(self.still.of.len() as u64);
+        let painted = runs.words != self.painted;
+        if !anew && !painted && hash == self.last && self.limbo.is_empty() {
             return;
         }
         self.last = hash;
         let mut all = vec![0u32; TOP_AT as usize / 4];
-        let mut root = 0;
-        if let Some(mut t) = aside(|| tree::top(&instances)) {
-            root = t.placed(TOP_AT);
-            all.extend(t.words);
+        let (above, root) = match aside(|| tree::top(&instances)) {
+            Some(mut t) => t.beside(self.still.root, MOVES_AT),
+            None => (Vec::new(), self.still.root.map_or(0, |r| r.0)),
+        };
+        debug_assert!(MOVES_AT + above.len() as u64 * 4 <= colour::RUNS_AT);
+        all[..tree::HEADER / 4].copy_from_slice(&tree::header(root, triangles, count as u32, about, REACH));
+        all[tree::WHOLE] = whole;
+        // (All of it in one chunk, which one list copies: a header never stands over another's nodes.)
+        let bytes = 4 * (all.len() + words.len() + above.len() + runs.words.len()) + 128;
+        if self.open.as_ref().is_some_and(|o| CHUNK - o.1 < bytes) {
+            self.send(None);
         }
-        all[..tree::HEADER / 4].copy_from_slice(&tree::header(root, triangles, instances.len() as u32, camera, REACH));
-        all[tree::WHOLE] = self.stand.whole.to_bits();
-        debug_assert!(all.len() as u64 * 4 <= colour::RUNS_AT);
-        self.put(0, as_bytes(&all), true);
-        if !runs.words.is_empty() {
+        if !std::mem::replace(&mut self.headed, true) {
+            self.put(ring::HEADER_AT, &[0; 64], true);
+        }
+        for (at, words) in [(TOP_AT, &words), (MOVES_AT, &above), (0, &all)] {
+            if !words.is_empty() {
+                self.put(at, as_bytes(words), true);
+            }
+        }
+        if painted {
             self.put(colour::RUNS_AT, as_bytes(&runs.words), true);
+            self.painted = runs.words;
         }
         self.send(Some(on));
         self.in_tree = in_tree;
         for r in std::mem::take(&mut self.limbo) {
             self.free.give(r);
         }
-        self.say(instances.len(), triangles, start.elapsed().as_secs_f32() * 1e3, waiting, full);
+        self.say(count, triangles, start.elapsed().as_secs_f32() * 1e3, waiting, full);
     }
 
     /// The colours of what is near, each structure's once; none unless they are asked for.
-    fn runs(&mut self, near: &[Near]) -> colour::Runs {
+    /// They are looked at in the order of `near`, and lie in that of `each`.
+    fn runs(&mut self, near: &[Near], each: &[&Near]) -> colour::Runs {
         let mut runs = colour::Runs::default();
         let Some(at) = PAINT.get() else { return runs };
         let day = colour::day_now(at);
         let mut looks = colour::LOOKS;
+        let mut seen = Set::default();
         for n in near {
             let Some(k) = self.known[n.of].as_mut().filter(|k| k.wanted == self.round && k.made.is_some()) else { continue };
             let Known { run: Some(run), shape, .. } = k else { continue };
-            if !runs.has(n.of) {
+            if seen.insert(n.of) {
                 run.step(at, &mut self.kinds, shape, day, &mut looks);
+            }
+        }
+        for n in each {
+            if let Some(run) = self.known[n.of].as_ref().and_then(|k| k.run.as_ref())
+                && !runs.has(n.of)
+            {
                 runs.put(n.of, run.words());
             }
         }
@@ -2975,6 +3620,7 @@ impl Work {
             LEFT[Not::Other as usize].load(Relaxed),
         );
         (self.built, self.build_ms, self.through, self.kept, self.found) = (0, 0.0, 0, 0, 0);
+        self.say_ring();
         if let Some(at) = PAINT.get() {
             let (mut n, mut sum) = ([0; 4], [0f32; 3]);
             let runs = self.known.iter().flatten().filter(|k| k.wanted == self.round && k.made.is_some());
@@ -3437,11 +4083,14 @@ mod tests {
     /// A wall close by comes before all that is small or far, however little is left.
     #[test]
     fn a_wall_close_by_never_gives_way_to_what_is_small_or_far() {
-        let [wall, cup, tree] = [rank(3.0, 8.0, false), rank(0.2, 0.5, true), rank(12.0, 20.0, true)];
+        let [wall, cup, tree] = [rank(3.0, 8.0, false), rank(0.2, 0.9, true), rank(12.0, 24.5, true)];
         assert!(wall > cup && cup > tree && rank(9.0, 0.0, false) > wall);
         assert!(rank(3.0, 8.0, true) > rank(3.2, 8.0, false), "nor to and fro between two alike");
+        // By how large it looks: a crate right here before a wall far off, a front at 20 m before a crate at 15; whether it is there or not.
+        assert!(rank(0.9, 0.0, false) > rank(8.0, 20.0, true) && rank(20.0, 20.0, false) > rank(1.0, 15.0, true));
+        assert!(rank(2.0, 11.0, true) < rank(0.9, 0.0, false), "a car farther off that is there makes room for what is new right here");
         // The row of pieces that loses least: the two small ones and the gap between them, not the wall; and none where all count more.
-        let pieces = [(300, 2000.5), (100, 1000.2), (50, -1.0), (100, 1000.1), (300, 1000.9)];
+        let pieces = [(300, 1000.5), (100, 1000.2), (50, -1.0), (100, 1000.1), (300, 1000.9)];
         assert_eq!(row_for(&pieces, 250, wall), Some(1..4));
         assert_eq!(row_for(&pieces, 50, wall), Some(2..3));
         assert_eq!((row_for(&pieces, 250, 1000.05), row_for(&pieces, 900, wall)), (None, None));
@@ -3465,7 +4114,7 @@ mod tests {
             if !on_the_card {
                 w.in_tree.clear();
             }
-            let ranks: HashMap<usize, f32> = of.iter().zip(1..).map(|(&i, r)| (i, r as f32)).collect();
+            let ranks: Few<usize, f32> = of.iter().zip(1..).map(|(&i, r)| (i, r as f32)).collect();
             assert!(w.room_before(len, 0.5, &ranks).is_none() && made(&w) == 6, "none counts less");
             let got = w.room_before(len, 10.0, &ranks);
             assert_eq!((got.is_some(), w.limbo.is_empty()), (!on_the_card, !on_the_card));
@@ -3763,6 +4412,7 @@ mod tests {
         assert_eq!(asked.of.len(), 2);
         // Not before its time, and not from what are no records.
         asked.of.insert(names[0], ([names[0], 0], 2));
+        asked.new = false;
         asked.scan(&arrays, place, now + EVERY / 2, &mut told);
         assert!(told.is_empty());
         table[0][0] = 0;
@@ -3837,10 +4487,9 @@ mod tests {
         }
     }
 
-    /// A cut to a place with much that is new: with word of its panes there, all of it is built at once and the rays do not even
-    /// stop; without, they are gone for the rounds that each thing waits for the word.
+    /// Much that is new, with word of its panes or without: the rays do not stop for it, and what waits for the word is built soon.
     #[test]
-    fn after_a_cut_only_word_of_the_panes_is_waited_for() {
+    fn new_things_do_not_stop_the_rays() {
         let _alone = lock(&ALONE);
         for word in [true, false] {
             let mut w = with_a_wall();
@@ -3856,8 +4505,33 @@ mod tests {
                 round(&mut w, &names);
                 !w.stand.on
             });
-            assert_eq!(without.count() as u64, if word { 0 } else { UNTOLD });
+            assert_eq!(without.count(), 0, "the wall is there; the rest stands as gaps or is built");
+            (0..3).for_each(|_| drop(round(&mut w, &names)));
+            assert_eq!((w.boxes.len(), w.in_tree.len()), (0, 8), "{word}");
         }
+    }
+
+    /// Of more boxes than there is room for the nearest stay, and the tree is whole no farther than the nearest of the others.
+    #[test]
+    fn a_gap_left_out_ends_what_is_known() {
+        let of = |n: usize| -> Vec<Gap> { (0..n).rev().map(|k| (Box3 { lo: [1.0 + 0.01 * k as f32, -1.0, -1.0], hi: [30.0, 1.0, 1.0] }, false)).collect() };
+        let (mut all, mut more) = (of(GAPS_MOST), of(GAPS_MOST + 1));
+        assert_eq!((nearest_only(&mut all), all.len()), (f32::INFINITY, GAPS_MOST));
+        let left = nearest_only(&mut more);
+        assert!((left - (1.0 + 0.01 * GAPS_MOST as f32)).abs() < 1e-3 && more.len() == GAPS_MOST && more[0].0.lo[0] == 1.0, "{left}");
+        assert!(Stand::with_gaps(1, left).whole <= left);
+    }
+
+    /// A thing built as a wall, told to be all of panes and then a wall again: it is a wall again.
+    #[test]
+    fn a_wall_all_of_panes_and_back() {
+        let _alone = lock(&ALONE);
+        let mut w = with_a_wall();
+        w.told(Told::Panes(FIRST, vec![true]));
+        assert_eq!(round(&mut w, &[FIRST]), 0, "nothing of it stops a ray");
+        assert!(w.boxes.is_empty(), "and it is no gap");
+        w.told(Told::Panes(FIRST, vec![false]));
+        assert_eq!(round(&mut w, &[FIRST]), 1);
     }
 
     /// Of many listings of a structure only the last is looked at; what stands between keeps its order.
@@ -3969,7 +4643,9 @@ mod tests {
         w.told(Told::Panes(names[1], vec![false]));
         assert!(w.known[i].as_ref().is_some_and(|k| k.made == Some(built)) && w.limbo.is_empty());
         w.told(Told::Panes(names[1], vec![true]));
-        assert!(w.known[i].as_ref().is_some_and(|k| k.made.is_none() && k.lacks(1)));
+        assert!(w.known[i].as_ref().is_some_and(|k| k.made == Some(built) && k.redo), "it stands until it is built again");
+        w.lay(i, (8, (1 << 21, 256), 1));
+        assert!(w.known[i].as_ref().is_some_and(|k| !k.redo && !k.lacks(1)));
         assert_eq!((w.limbo.clone(), w.in_tree.len()), (vec![built.1], 0), "its place is free after the next tree");
     }
 
@@ -4048,7 +4724,7 @@ mod tests {
         assert_eq!(w.held, w.known[i].as_ref().and_then(|k| k.held.as_ref()).map_or(0, |h| h.bytes()), "held once");
         // Other panes are news.
         w.told(Told::Panes(name, vec![false]));
-        assert!(w.known[i].as_ref().is_some_and(|k| k.made.is_none()));
+        assert!(w.known[i].as_ref().is_some_and(|k| k.redo));
         // Another triangle under the name: it has the old tree no more, and being told so often it rests.
         let (mut w, _) = start();
         for round in 2..5 {
@@ -4308,8 +4984,14 @@ mod tests {
     }
 
     thread_local! {
+        /// No upload memory is asked for: what is written goes nowhere else.
+        pub(super) static DRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// The tree's buffer as this test's thread wrote it.
         static BUFFER: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    /// The same, to look at.
+    pub(super) fn written<T>(of: impl FnOnce(&[u32]) -> T) -> T {
+        BUFFER.with_borrow(|b| of(b))
     }
     pub(super) fn wrote(to: u64, bytes: &[u8]) {
         BUFFER.with_borrow_mut(|b| {
@@ -4475,7 +5157,7 @@ mod tests {
         assert_eq!((trees.len(), w.built), (1, 0));
         // Told in one: a held frame, then one with a walk; and the other way round.
         let whole = || Tops { held: None, ..look(70.0) };
-        let news = |tops, still| News { told: Vec::new(), tops, still };
+        let news = |tops, still| News { told: Vec::new(), tops, still, n: 0 };
         let mut n = news(None, Some([[1.0; 3]; 2]));
         n.and(news(Some(whole()), None));
         let t = held.next(n.tops, n.still).expect("a scene");
@@ -4534,7 +5216,7 @@ mod tests {
     #[test]
     fn once_ended_nothing_waits_and_nothing_runs() {
         let _alone = lock(&ALONE);
-        let _ = news().send.send(News { told: vec![Told::Gone(1, 2)], tops: None, still: None });
+        let _ = news().send.send(News { told: vec![Told::Gone(1, 2)], ..News::default() });
         lock(&PACKETS).push_back(Packet { chunk: Chunk(None), copies: vec![(0, 0, 16)], top: Some(true) });
         *lock(&TITLE) = Some(Title { heard: BTreeMap::from([(1, Heard::default())]), ..Title::default() });
         LISTENS.store(true, Relaxed);

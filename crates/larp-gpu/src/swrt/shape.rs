@@ -298,6 +298,8 @@ pub(super) struct Shape {
     pub(super) may_move: bool,
     /// A person or an animal: read as a plain shape of its size.
     pub(super) figure: bool,
+    /// A vehicle: drawn together more than what stands still.
+    pub(super) car: bool,
     /// Its corners are not to be drawn together ([`FINE`]).
     pub(super) fine: bool,
     poses: Vec<Pose>,
@@ -322,6 +324,7 @@ pub(super) struct Raw {
     rebuilt: bool,
     /// A person or an animal, of which only the size is read ([`figure`]).
     figure: bool,
+    pub(super) car: bool,
     /// One the title would have moved, taken from its model.
     model: bool,
     /// The bones' poses, and by description how its vertices follow them.
@@ -340,7 +343,7 @@ impl Raw {
     pub(super) fn copied(inputs: u64, rebuilt: bool) -> Raw {
         let latest = crate::pieces::latest();
         let kind = read::<[u32; 4]>(inputs).unwrap_or_default();
-        let mut raw = Raw { kind, rebuilt, figure: false, model: false, poses: Vec::new(), skins: Vec::new(), descs: Vec::new(), ways: Vec::new(), latest };
+        let mut raw = Raw { kind, rebuilt, figure: false, car: false, model: false, poses: Vec::new(), skins: Vec::new(), descs: Vec::new(), ways: Vec::new(), latest };
         let [kind, _, count, layout] = kind;
         if kind != 1 || layout != 0 || count == 0 || count > GEOMETRIES {
             return raw;
@@ -384,6 +387,12 @@ impl Raw {
         }
         Ok(())
     }
+    /// As of a thing taken at rest, for a bench.
+    #[cfg(test)]
+    pub(super) fn as_body(mut self, figure: bool) -> Raw {
+        (self.rebuilt, self.model, self.figure, self.car) = (true, true, figure, !figure);
+        self
+    }
     /// Its build's flags and geometries.
     pub(super) fn what(&self) -> [u32; 2] {
         [self.kind[1], self.kind[2]]
@@ -409,7 +418,7 @@ impl Raw {
         if self.descs.is_empty() {
             return Err(Not::Other);
         }
-        let mut out = Shape { geometries: Vec::new(), count, triangles: 0, may_move: flags & 1 != 0 && !self.rebuilt, figure: self.figure, fine: false, poses: self.poses.clone() };
+        let mut out = Shape { geometries: Vec::new(), count, triangles: 0, may_move: flags & 1 != 0 && !self.rebuilt, figure: self.figure, car: self.car, fine: false, poses: self.poses.clone() };
         let mut other = false;
         let mut triangles = 0u64;
         let mut ways = self.ways.iter();
@@ -440,7 +449,7 @@ impl Raw {
             }
         }
         out.triangles = u32::try_from(triangles).unwrap_or(u32::MAX);
-        out.fine = self.model && out.triangles <= FINE;
+        out.fine = self.model && !self.car && out.triangles <= FINE;
         if self.figure && triangles != 0 {
             // (However fine the model is: its triangles are never read.)
             out.triangles = FIGURE;
@@ -694,6 +703,11 @@ impl Shape {
             let h = [pair(g.nth, g.vertices), pair(g.corners, g.stride as u32), pair(g.vertex_format, g.index_format), u64::from(g.swap)].into_iter().fold(h, turn);
             g.way.iter().flatten().fold(h, |h, v| turn(h, u64::from(v.to_bits())))
         })
+    }
+
+    /// A vehicle, a person or an animal.
+    pub(super) fn body(&self) -> bool {
+        self.car || self.figure
     }
 
     /// Whether what is read later is known to be its own still.

@@ -117,6 +117,7 @@ void cloth_walk(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     float3 back = -unpack_normal(w.z), from = cloth_at(w) + back * (0.02 + 0.004 * z), dir = cloth_way(p, gi % CLOTH_RAYS, back), face;
     float most = on ? tree_open(from + tree_shift(), dir) : 0, t = most, reach = asfloat(tree.Load(28));
     bool met = tree_walk(gi, on && most > 0, root, from + tree_shift(), dir, false, t, face);
+    if (tree_unknown) most = t;
     uint room = met ? tree.Load(tree_own + 56) & 0x1fff : 0;
     cloth_far[gi] = met && title_numbered(room) ? t : 1e9;
     cloth_rooms[gi] = room;
@@ -127,7 +128,7 @@ void cloth_walk(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         for (uint i = first; i < first + CLOTH_RAYS; i++) if (cloth_far[i] < nearest) { nearest = cloth_far[i]; room = cloth_rooms[i]; }
     }
     // (2: it left the tree, its whole length and from well inside. 3: no answer.)
-    bool left = on && !met && most >= reach && length(from + tree_shift()) <= 0.5 * reach;
+    bool left = on && tree_left(met, most) && length(from + tree_shift()) <= 0.5 * reach;
     uint surface = 0, at = (gid.x * 64 + gi) * TITLE_RAY;
     [branch] if (met) surface = title_surface(face);
     float way = met ? t + max(dot(from + dir * t, normalize(mul(basis(), float3(0, 0, 1)))), 0) : 0;

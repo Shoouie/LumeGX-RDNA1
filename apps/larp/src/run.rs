@@ -309,6 +309,7 @@ pub fn run(
     crate::hooks::population(&hash, image.base());
     crate::hooks::local_shadows(&hash, image.base());
     crate::hooks::frame_counters(&hash, image.base());
+    crate::hooks::light_cut(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::session_end::place(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.

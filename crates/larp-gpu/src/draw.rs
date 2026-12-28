@@ -6671,8 +6671,14 @@ impl State {
             && crate::screenprobes::replaced(&stage.shader.hash)
         {
             let views = self.shared_too(p, stage);
-            if crate::screenprobes::dispatched(list, self, &stage.shader.hash, &views) {
-                return;
+            match crate::screenprobes::dispatched(list, self, &stage.shader.hash, &views) {
+                crate::screenprobes::Done::Written => return,
+                // (Our own bindings went over the title's.)
+                crate::screenprobes::Done::Fed if !self.bind(list, p, true) => {
+                    crate::screenprobes::unfed(list, self, &stage.shader.hash, &views);
+                    return;
+                }
+                _ => {}
             }
         }
         let asked = [x, y, z];

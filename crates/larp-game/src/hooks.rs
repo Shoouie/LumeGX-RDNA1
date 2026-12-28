@@ -2232,6 +2232,7 @@ pub struct Hooks {
     /// The lamps' kept shadow maps.
     pub lamp_maps: Option<LampMaps>,
     pub frame_counters: Option<FrameCounters>,
+    pub light_cut: Option<LightCut>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -3371,7 +3372,23 @@ const HOOKS: &[Hooks] = &[Hooks {
         light_size: 976,
     }),
     frame_counters: Some(FrameCounters { frame: 0xABB_EF44, clock_ms: 0xABB_EF40 }),
+    light_cut: Some(LightCut { ran: 0x876_D283, cut: 0x876_D282, turn: 0x876_A1C0, sun: 0xAB4_BA10 }),
 }];
+
+/// The title's own word for a cut, as its light is told of it (`larp_gpu` `screenprobes::cutword`). Written once a frame, between two
+/// frames' recordings: by the light cache's update (title+0x22CBA0) the two bytes, by the probes' (title+0x22A3B0) the count.
+#[derive(Debug, Clone, Copy)]
+pub struct LightCut {
+    /// Offset in the image of the byte that says the light's part of the frame ran: without it the other two are of an older frame.
+    pub ran: usize,
+    /// Offset in the image of the byte that says the frame is a cut (the answer of title+0x202E660).
+    pub cut: usize,
+    /// Offset in the image of the count of those frames, a u32 that begins again after 32 or 65,536.
+    pub turn: usize,
+    /// Offset in the image of the sun's direction, four f32: in the render's copy of the time of day's figures, made in the same place
+    /// (title+0x229B00). The moon's and that of the light in use follow it.
+    pub sun: usize,
+}
 
 /// What the title counts of its frames, read at each present for the rows of `LARP_STUTTER`
 /// (`larp_gpu::stutter`). Its timers (title+0x2226040) add 1 to the number each time they advance

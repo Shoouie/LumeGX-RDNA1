@@ -384,7 +384,8 @@ pub(super) fn copies(list: &HostList, list7: &ID3D12GraphicsCommandList7) {
     let Some((tree, _)) = crate::swrt::buffer() else { return };
     let l = &list.list();
     let mut copying = false;
-    for _ in 0..PACKETS {
+    // (After a cut all that is there: the frame waits for it.)
+    for _ in 0..if crate::swrt::atonce::hurries() { usize::MAX } else { PACKETS } {
         let Some(packet) = crate::swrt::packet() else { break };
         if !copying {
             copying = true;
@@ -408,21 +409,31 @@ pub(super) fn copies(list: &HostList, list7: &ID3D12GraphicsCommandList7) {
     }
 }
 
+/// Before the pass asks whether a tree stands: after a cut it waits for that of the new place (`crate::swrt::atonce`), and the copies
+/// that have come are recorded, so that a tree counts in its own frame.
+pub(super) fn at_once(list: &HostList, list7: &ID3D12GraphicsCommandList7) {
+    if crate::swrt::atonce::on() && !crate::swrt::off() {
+        crate::swrt::atonce::wait(READY.load(Relaxed), || copies(list, list7));
+        copies(list, list7);
+    }
+}
+
 /// The rays, after the trace has written `words` for `probes` probes, whose list of rooms' probes `args` is for; the trace's bindings
 /// are set, and are again after it (`before`: what stood at the tree's place). The caller waits for `words`. `step`: what
-/// [`run`] said before the trace; without the rays, the tree's [`copies`] and what makes the change slow (`ease`).
+/// [`run`] said before the trace; without the rays, the tree's [`copies`] and what makes the change slow (`ease`). Whether the title's program lit them.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn record(list: &HostList, device: &ID3D12Device, pass: &Pass, list7: &ID3D12GraphicsCommandList7, lamps: u32, words: u64, before: u64, size: (u32, u32), probes: u64, step: Step, mut title: Option<title::Frame>) {
+pub(super) fn record(list: &HostList, device: &ID3D12Device, pass: &Pass, list7: &ID3D12GraphicsCommandList7, lamps: u32, words: u64, before: u64, size: (u32, u32), probes: u64, step: Step, every: Option<crate::swrtevery::Rays>, mut title: Option<title::Frame>) -> bool {
     let _time = titlelamps::span(titlelamps::Part::Rays);
     copies(list, list7);
     if step == Step::Plain {
-        return;
+        return false;
     }
-    let (Some((tree, bytes)), Some(rays)) = (crate::swrt::buffer(), rays(device, pass)) else { return };
+    let (Some((tree, bytes)), Some(rays)) = (crate::swrt::buffer(), rays(device, pass)) else { return false };
     let l = &list.list();
     list.keep(tree);
     if step != Step::Rays {
-        return ease::eased(list, pass, rays, list7, (tree, bytes), (probes, before), step);
+        ease::eased(list, pass, rays, list7, (tree, bytes), (probes, before), step);
+        return false;
     }
     // (The street's list lies elsewhere, where this check and the sky's rays do not look.)
     let street = title.is_some() && crate::swrtstreet::on();
@@ -453,6 +464,7 @@ pub(super) fn record(list: &HostList, device: &ID3D12Device, pass: &Pass, list7:
         }
     }
     let titles = title.as_ref().map(|t| t.passes);
+    let mut lit = false;
     if let Some(title) = &mut title {
         // SAFETY: as above.
         let set = || unsafe {
@@ -461,12 +473,12 @@ pub(super) fn record(list: &HostList, device: &ID3D12Device, pass: &Pass, list7:
             l.SetComputeRoot32BitConstant(P_CONSTANTS, crate::swrt::told_of(bytes), C_BYTES);
             l.SetComputeRoot32BitConstant(P_G4, crate::swrt::fill_word() | if way() == Figure::Mean { FIGURE_MEAN } else { 0 }, G4_FILL);
         };
-        title::light_rays(list, device, pass, list7, title, &set);
+        lit = title::light_rays(list, device, pass, list7, title, every, &set);
     }
     if even {
         evenness(list, device, pass, rays, list7, tree, bytes);
     }
-    if crate::swrt::cached() {
+    if crate::swrt::cached() && every.is_none() {
         if crate::swrtfigure::count_due() {
             counts(list, device, list7, tree, bytes);
         }
@@ -484,6 +496,7 @@ pub(super) fn record(list: &HostList, device: &ID3D12Device, pass: &Pass, list7:
         l.SetComputeRoot32BitConstant(P_CONSTANTS, 0, C_LAMPS);
         l.SetComputeRoot32BitConstant(P_CONSTANTS, 0, C_BYTES);
     }
+    lit
 }
 
 /// A comparison's bytes, looked at once the list that made them has run.
@@ -819,6 +832,533 @@ mod tests {
         assert!(hits > n as u32 / 2 && wrong <= n as u32 / 5000 && turned == 0);
     }
 
+    /// The march of a ray through the picture as the trace has it (`steps` of them, four depths together), for rays as `swrt_rays` has them; those
+    /// with a `w` below 0 are left out.
+    const MARCH: &str = "
+        cbuffer C : register(b0) {
+            uint many; uint wide; uint high; uint most; uint4 none; float4 s;
+        };
+        RWByteAddressBuffer w : register(u0); // reach: many * 32
+        Texture2D<float> depth : register(t0);
+        [numthreads(64, 1, 1)] void march(uint3 id : SV_DispatchThreadID) {
+            if (id.x >= many) return;
+            float4 o = asfloat(w.Load4(id.x * 32)); float3 d = asfloat(w.Load3(id.x * 32 + 16));
+            if (!(o.w > 0)) return;
+            float2 size = float2(wide, high); float4 ahead = 0; float last = 0, met = -1;
+            [loop] for (uint i = 1; i <= most; i++) {
+                float f = float(i) / most, t = s.z * f * f + 0.03; float3 q = o.xyz + d * t;
+                float z = q.x * s.x + q.y * s.y; if (z <= 0.05) break;
+                float2 at = float2((q.x * s.y - q.y * s.x) / z / 0.8 * 0.5 + 0.5, 0.5 - ((q.z / z + 0.1) / 0.45) * 0.5) * size;
+                if (any(at < 0) || any(at > size - 1)) break;
+                uint lane = (i - 1) & 3;
+                [branch] if (lane == 0) { [unroll] for (uint m = 0; m < 4; m++) {
+                    float g = float(i + m) / most; float3 r = o.xyz + d * (s.z * g * g + 0.03); float y = max(r.x * s.x + r.y * s.y, 0.05);
+                    ahead[m] = depth[int2(clamp(float2((r.x * s.y - r.y * s.x) / y / 0.8 * 0.5 + 0.5, 0.5 - ((r.z / y + 0.1) / 0.45) * 0.5) * size, 0, size - 1))]; } }
+                float at_z = ahead[lane], thick = max(0.15, (t - last) * 1.5 + 0.02 * at_z);
+                if (at_z > 0 && z > at_z + 0.01 && z < at_z + thick) { met = t; break; }
+                last = t;
+            }
+            w.Store(id.x * 32, asuint(met));
+        }";
+
+    /// The tree of `bytes` with 20 vehicles and 40 people more, 4 to 22 m about its camera, as play has them near: vehicles drawn together to
+    /// some 2,600 triangles, people a plain standing shape.
+    fn with_bodies(bytes: &[u8]) -> Vec<u8> {
+        let mut words: Vec<u32> = bytes.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        let f = |w: u32| f32::from_bits(w);
+        let mut instances = Vec::new();
+        let mut left = vec![(words[0], None::<tree::Box3>)];
+        while let Some((w, bounds)) = left.pop() {
+            let at = (w >> 3) as usize * 4;
+            if w & 7 == 5 {
+                left.extend((0..4).filter(|k| words[at + k] != 0).map(|k| {
+                    let v = |i: usize| f(words[at + 4 + 6 * k + i]);
+                    (words[at + k], Some(tree::Box3 { lo: [v(0), v(1), v(2)], hi: [v(3), v(4), v(5)] }))
+                }));
+            } else if let (6, Some(bounds)) = (w & 7, bounds) {
+                instances.push(tree::Instance { bounds, into: std::array::from_fn(|k| f(words[at + k])), root: words[at + 12], room: 0, run: 0, person: false, car: false });
+            }
+        }
+        let still = instances.len();
+        let ball = |half: [f32; 3], rows: usize| -> Vec<[[f32; 3]; 3]> {
+            let p = |i: usize, k: usize| {
+                let (a, c) = (std::f32::consts::PI * i as f32 / rows as f32, std::f32::consts::TAU * k as f32 / rows as f32);
+                [half[0] * a.sin() * c.cos(), half[1] * a.sin() * c.sin(), half[2] * a.cos()]
+            };
+            (0..rows).flat_map(|i| (0..rows).flat_map(move |k| [[p(i, k), p(i + 1, k), p(i + 1, k + 1)], [p(i, k), p(i + 1, k + 1), p(i, k + 1)]])).collect()
+        };
+        let mut place = |more: Vec<u32>, words: &mut Vec<u32>| words.extend(more);
+        for i in 0..60usize {
+            let car = i < 20;
+            let mut s = tree::structure(&if car { ball([2.3, 0.9, 0.7], 36) } else { ball([0.3, 0.2, 0.9], 10) }, true).expect("a body");
+            words.resize(words.len().next_multiple_of(64), 0);
+            let root = s.placed(words.len() as u64 * 4);
+            let (a, r) = (i as f32 * 0.7, 4.0 + 0.3 * i as f32);
+            let (c, z) = (a.cos(), a.sin());
+            let way = [-z, -c, 0.0, r * c, c, -z, 0.0, r * z, 0.0, 0.0, 1.0, if car { -0.9 } else { -0.8 }];
+            instances.push(tree::Instance { bounds: s.bounds.carried(&way), into: tree::inverse(&way).expect("a way back"), root, room: 0, run: 0, person: !car, car });
+            place(s.words, &mut words);
+        }
+        let mut top = tree::top(&instances).expect("a top");
+        words.resize(words.len().next_multiple_of(64), 0);
+        words[0] = top.placed(words.len() as u64 * 4);
+        place(top.words, &mut words);
+        words.resize(words.len() + 256, 0);
+        println!("{still} instances at rest and 60 bodies");
+        words.into_iter().flat_map(u32::to_le_bytes).collect()
+    }
+
+    /// What the rays of every probe cost over a tree of play (`LARP_BENCH_TREE`: the bytes a capture wrote), without the light of what they meet:
+    /// a picture of 1280 x 720 and one of 1920 x 1088 from the tree's middle, four probes a tile of 32 pixels, 16 and 64 rays each in groups
+    /// that are full, 24 m long and as long as the title's are (twice the diagonal of a cell of its world probes, by how far off the probe is).
+    /// The tree as it was and with vehicles and people in it. The walk, and the march through the picture for those it has no answer for.
+    /// The middle of 24 times and the least and most.
+    #[test]
+    #[ignore = "needs a D3D12 device and a tree: LARP_BENCH_TREE=<file> cargo test --release -p larp-gpu --lib -- --ignored every_probes_rays --nocapture"]
+    fn every_probes_rays_have_their_price() {
+        const TIMES: u32 = 24;
+        type Asked = ([f32; 3], f32, [f32; 3]);
+        let bytes = std::fs::read(std::env::var("LARP_BENCH_TREE").expect("LARP_BENCH_TREE")).expect("the tree");
+        let card = super::super::worldcache::tests::Card::new();
+        let full_of_life = with_bodies(&bytes);
+        let trees_at = [card.buffer(&bytes), card.buffer(&full_of_life)];
+        let of = std::cell::Cell::new(0usize);
+        // (`LARP_BENCH_WALKS`: other builds of `swrt_rays` to hold beside it, their files with `;` between.)
+        let named = std::env::var("LARP_BENCH_WALKS").unwrap_or_default();
+        let others: Vec<(&str, ID3D12PipelineState)> = named.split(';').filter(|f| !f.is_empty()).map(|f| (f, crate::pipeline::ours_compute(&card.device, &card.pass.root, &card.pass.root_bytes, &std::fs::read(f).expect(f)).expect(f))).collect();
+        let walks = crate::pipeline::ours_compute(&card.device, &card.pass.root, &card.pass.root_bytes, ASKED).expect("the program");
+        let used = std::cell::RefCell::new(walks.clone());
+        let marches = card.pso(MARCH, s!("march"));
+        let (cpu, table) = card.pass.table(&card.device);
+        let cold = std::cell::RefCell::new(true);
+        // The rays' words behind it, and the middle, least and most milliseconds.
+        let run = |pso: &ID3D12PipelineState, rays: &[Asked], constants: &[u32], times: u32| -> (Vec<f32>, [f64; 3]) {
+            let n = rays.len() as u32;
+            let asked: Vec<u8> = rays.iter().flat_map(|(o, t, d)| [o[0], o[1], o[2], *t, d[0], d[1], d[2], 0.0]).flat_map(f32::to_le_bytes).collect();
+            let (up, words) = (card.buffer(&asked), card.buffer(&asked));
+            // SAFETY: an open list; live buffers and queries.
+            unsafe {
+                let mut made: Option<ID3D12QueryHeap> = None;
+                card.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2 * times, NodeMask: 0 }, &mut made).expect("queries");
+                let queries = made.expect("queries");
+                let stamps = card.made(D3D12_HEAP_TYPE_READBACK, u64::from(times) * 16, false, D3D12_RESOURCE_STATE_COPY_DEST);
+                // (All in one list, behind lists of the same work without a gap: between single ones the card goes to a lower clock. It does so too
+                // for the build's own program, whose reach is looked at on every dispatch (`crate::rootbounds`), which leaves the card idle: levels
+                // are to be taken from `LARP_BENCH_WALKS`, some 2.5 times below that one's on an RX 5700 XT.)
+                let list7: ID3D12GraphicsCommandList7 = card.list.cast().expect("barriers");
+                let begun = std::time::Instant::now();
+                let warm = std::time::Duration::from_millis(match (times, std::mem::take(&mut *cold.borrow_mut())) {
+                    (1, _) => 0,
+                    (_, true) => 2000,
+                    _ => 150,
+                });
+                let mut last = false;
+                while !last {
+                    last = begun.elapsed() >= warm;
+                    for i in 0..times {
+                        wait(&list7, SHADED, COPIED_TO);
+                        card.list.CopyBufferRegion(&words, 0, &up, 0, asked.len() as u64);
+                        wait(&list7, COPIED_TO, SHADED);
+                        bind(&card.list, &card.pass, table, &[(P_WORDS, words.GetGPUVirtualAddress()), (worldcache::P_TARGET, trees_at[of.get()].GetGPUVirtualAddress())]);
+                        let mut c = [0u32; CONSTANTS as usize];
+                        c[..constants.len()].copy_from_slice(constants);
+                        card.list.SetComputeRoot32BitConstants(P_CONSTANTS, CONSTANTS, c.as_ptr().cast(), 0);
+                        card.list.SetPipelineState(pso);
+                        card.list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 2 * i);
+                        card.list.Dispatch(n.div_ceil(64), 1, 1);
+                        card.uav_barrier();
+                        card.list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 2 * i + 1);
+                    }
+                    card.list.ResolveQueryData(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2 * times, &stamps, 0);
+                    card.run();
+                }
+                let mut p = std::ptr::null_mut();
+                stamps.Map(0, None, Some(&mut p)).expect("mapped");
+                let t = std::slice::from_raw_parts(p.cast::<u64>(), 2 * times as usize);
+                let hz = card.queue.GetTimestampFrequency().expect("a clock") as f64;
+                let mut ms: Vec<f64> = t.chunks_exact(2).map(|t| (t[1] - t[0]) as f64 * 1000.0 / hz).collect();
+                stamps.Unmap(0, None);
+                ms.sort_by(f64::total_cmp);
+                let got = card.read(&words, 0, asked.len() as u64).chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+                (got, [ms[ms.len() / 2], ms[0], ms[ms.len() - 1]])
+            }
+        };
+        const NONE: Asked = ([0.0; 3], -1.0, [0.0, 0.0, 1.0]);
+        let walk = |rays: &[Asked], times: u32| {
+            let mut c = [0u32; C_BYTES as usize + 1];
+            (c[1], c[C_BYTES as usize]) = (rays.len() as u32, if of.get() == 0 { bytes.len() } else { full_of_life.len() } as u32);
+            run(&used.borrow(), rays, &c, times)
+        };
+        let full = |mut rays: Vec<Asked>| {
+            rays.resize(rays.len().next_multiple_of(64), NONE);
+            rays
+        };
+        // How far the title's rays go from a place: by the finest of its grids the place lies in.
+        let titles = |o: &[f32; 3]| {
+            let level = (0..5).find(|&l| o[0].abs().max(o[1].abs()) <= 16.0 * (1 << l) as f32 && o[2].abs() <= [16.0, 32.0, 32.0, 32.0, 64.0][l as usize]).unwrap_or(4);
+            (3.464_101_6 * (1 << level) as f32).min(24.0)
+        };
+        for (w, h) in [(1280u32, 720u32), (1920, 1088)] {
+            for (turn, bodies) in (0..4).flat_map(|t| [(t, 0), (t, 1)]) {
+                of.set(bodies);
+                let yaw = turn as f32 * std::f32::consts::FRAC_PI_2;
+                let (sn, cs) = yaw.sin_cos();
+                let eye = |x: u32, y: u32| -> ([f32; 3], f32) {
+                    let (a, b) = (0.8 * (2.0 * (x as f32 + 0.5) / w as f32 - 1.0), 0.45 * (1.0 - 2.0 * (y as f32 + 0.5) / h as f32) - 0.1);
+                    let d = [cs + a * sn, sn - a * cs, b];
+                    let l = trees::dot(d, d).sqrt();
+                    (d.map(|v| v / l), l)
+                };
+                // The picture's depth, by the same walk.
+                let mut deep = Vec::with_capacity((w * h * 4) as usize);
+                let all: Vec<Asked> = (0..w * h).map(|i| ([0.0; 3], 24.0, eye(i % w, i / w).0)).collect();
+                for (part, rays) in all.chunks(1 << 18).enumerate() {
+                    let got = walk(&full(rays.to_vec()), 1).0;
+                    deep.extend((0..rays.len()).flat_map(|i| {
+                        let p = (part << 18 | i) as u32;
+                        (if got[i * 8] > 0.0 { got[i * 8] / eye(p % w, p / w).1 } else { 0.0 }).to_le_bytes()
+                    }));
+                }
+                let depth = card.texture(w, h, DXGI_FORMAT_R32_FLOAT, 4, &deep, false);
+                // SAFETY: a slot of the pass's heap; a live texture.
+                unsafe { card.device.CreateShaderResourceView(&depth, Some(&srv(DXGI_FORMAT_R32_FLOAT, 0)), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu }) };
+                let mut placed = 0;
+                let eyes: Vec<Asked> = (0..(w / 32) * h.div_ceil(32) * 4)
+                    .filter_map(|i| {
+                        let (tile, k) = (i / 4, i % 4);
+                        let (x, y) = (tile % (w / 32) * 32 + 8 + (k & 1) * 16, tile / (w / 32) * 32 + 8 + (k >> 1) * 16);
+                        (y < h).then(|| ([0.0; 3], 24.0, eye(x, y).0))
+                    })
+                    .inspect(|_| placed += 1)
+                    .collect();
+                let seen = walk(&full(eyes.clone()), 1).0;
+                let probes: Vec<([f32; 3], [f32; 3])> = eyes
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| seen[i * 8] > 0.0)
+                    .map(|(i, e)| {
+                        let n = [seen[i * 8 + 1], seen[i * 8 + 2], seen[i * 8 + 3]];
+                        (std::array::from_fn(|k| e.2[k] * seen[i * 8] + n[k] * 0.02), n)
+                    })
+                    .collect();
+                println!("{w} x {h}, {:.0} degrees{}: {placed} probes in the picture, {} of them on something within 24 m", yaw.to_degrees(), if bodies == 1 { ", vehicles and people" } else { "" }, probes.len());
+                if probes.is_empty() {
+                    continue;
+                }
+                for (each, short) in [(16usize, false), (16, true), (64, false), (64, true)] {
+                    let mut c = trees::Chance(11);
+                    let mut rays: Vec<Asked> = Vec::new();
+                    for (o, n) in &probes {
+                        for _ in 0..each {
+                            let d = c.way();
+                            rays.push((*o, if short { titles(o) } else { 24.0 }, if trees::dot(d, *n) < 0.0 { d.map(|v| -v) } else { d }));
+                        }
+                    }
+                    let rays = full(rays);
+                    let march = |rays: &[Asked]| run(&marches, rays, &[rays.len() as u32, w, h, STEPS, 0, 0, 0, 0, cs.to_bits(), sn.to_bits(), REACH.to_bits(), 0], TIMES);
+                    let (got, tree) = walk(&rays, TIMES);
+                    if each == 16 {
+                        // (There and back: a row counts where both turns agree.)
+                        let mut row = String::new();
+                        for (name, walks) in others.iter().chain(others.iter().rev()) {
+                            used.replace(walks.clone());
+                            let (other, t) = walk(&rays, TIMES);
+                            let differ = other.chunks_exact(8).zip(got.chunks_exact(8)).filter(|(a, b)| {
+                                // (Another word, distance or normal; the builds before had one word for all that met nothing.)
+                                let one = |v: f32| if v < 0.0 { -1.0 } else { v };
+                                let n = a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+                                !((one(a[0]) - one(b[0])).abs() <= 1e-3 && (a[0] < 0.0 || n > 0.999))
+                            }).count();
+                            row += &format!("; {name} {:.3} ({differ} differ)", t[0]);
+                        }
+                        used.replace(walks.clone());
+                        if !row.is_empty() {
+                            println!("    other walks{row}");
+                        }
+                    }
+                    if each == 16 {
+                        // One ray in each of 16 equal parts of a probe's half sphere, as the pass asks them; a tile of four probes numbered probe by
+                        // probe, and with the same part of the four side by side.
+                        let mut by_probe: Vec<Asked> = Vec::new();
+                        for (o, n) in &probes {
+                            let s = if n[2] >= 0.0 { 1.0 } else { -1.0 };
+                            let w = 1.0 / (s + n[2]);
+                            let (a, b) = ([s * n[0] * n[0] * w - 1.0, s * n[0] * n[1] * w, s * n[0]], [n[0] * n[1] * w, n[1] * n[1] * w - s, n[1]]);
+                            for k in 0..16 {
+                                let z = 1.0 - ((k / 4) as f32 + c.next(0.0, 1.0)) / 4.0;
+                                let (turn, r) = (((k % 4) as f32 + c.next(0.0, 1.0)) / 4.0 * std::f32::consts::TAU, (1.0 - z * z).max(0.0).sqrt());
+                                by_probe.push((*o, if short { titles(o) } else { 24.0 }, std::array::from_fn(|i| r * turn.cos() * a[i] + r * turn.sin() * b[i] + z * n[i])));
+                            }
+                        }
+                        let by_probe = full(by_probe);
+                        let by_way: Vec<Asked> = by_probe.chunks_exact(64).flat_map(|t| (0..64).map(|i| t[(i % 4) * 16 + i / 4])).collect();
+                        let t = [&by_probe, &by_way, &by_way, &by_probe].map(|r| walk(r, TIMES).1[0]);
+                        println!("    in parts, probe by probe {:.3} and {:.3} ms; the same way side by side {:.3} and {:.3}", t[0], t[3], t[1], t[2]);
+                    }
+                    let left: Vec<Asked> = rays.iter().enumerate().filter(|(i, r)| r.1 > 0.0 && got[i * 8] < 0.0).map(|(_, r)| *r).collect();
+                    let real = rays.iter().filter(|r| r.1 > 0.0).count();
+                    let rest = if left.is_empty() { [0.0; 3] } else { march(&full(left.clone())).1 };
+                    let ms = |t: [f64; 3]| format!("{:.3} ({:.3} to {:.3})", t[0], t[1], t[2]);
+                    println!("  {each:>2} rays a probe{}, {real} in all: walk {} ms, {} meet; march of the {} the walk leaves {} ms", if short { ", the title's length" } else { "" }, ms(tree), real - left.len(), left.len(), ms(rest));
+                }
+            }
+        }
+    }
+
+    /// What is not built yet stands as its box: a ray that comes to the box before any surface, or starts in it and meets nothing, has no
+    /// answer; one that meets a surface before it has that, and one that passes by has left the tree.
+    #[test]
+    #[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored the_card_does_not_know"]
+    fn the_card_does_not_know_what_a_gap_hides() {
+        let card = super::super::worldcache::tests::Card::new();
+        // A wall of 8 x 8 m across x, once at 5 m; gaps before a part of it, behind it, and about a place where rays start.
+        let wall = [[[0.0f32, -4.0, -4.0], [0.0, 4.0, -4.0], [0.0, 4.0, 4.0]], [[0.0, -4.0, -4.0], [0.0, 4.0, 4.0], [0.0, -4.0, 4.0]]];
+        let mut built = tree::structure(&wall, true).expect("a wall");
+        let at = 4096u64;
+        let root = built.placed(at);
+        let way = [1.0, 0.0, 0.0, 5.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0f32];
+        let stands = tree::Instance { bounds: built.bounds.carried(&way), into: tree::inverse(&way).expect("a way back"), root, room: 0, run: 0, person: false, car: false };
+        let boxes = [([2.0f32, -1.0, -1.0], [3.0f32, 1.0, 1.0]), ([7.0, -4.0, -4.0], [8.0, 4.0, 4.0]), ([-9.0, -9.0, -1.0], [-7.0, -7.0, 1.0])];
+        let gap = |(lo, hi): ([f32; 3], [f32; 3])| tree::Instance { bounds: tree::Box3 { lo, hi }, into: [0.0; 12], root: 0, room: 0, run: 0, person: false, car: false };
+        let mut top = tree::top(&std::iter::once(stands).chain(boxes.map(gap)).collect::<Vec<_>>()).expect("a top");
+        let first = top.placed(64);
+        let mut all = vec![0u32; at as usize / 4];
+        all[..8].copy_from_slice(&tree::header(first, 2, 4, [0.0; 3], 24.0));
+        all[16..16 + top.words.len()].copy_from_slice(&top.words);
+        all.extend(&built.words);
+        all.resize(all.len() + 128, 0);
+        let mut c = trees::Chance(11);
+        let n = 16384usize;
+        let rays: Vec<([f32; 3], [f32; 3], bool)> = (0..n)
+            .map(|i| {
+                let from = if i % 4 == 3 { [-8.0, -8.0, 0.0] } else { [c.next(-1.0, 1.0), c.next(-1.0, 1.0), c.next(-1.0, 1.0)] };
+                (from, c.way(), i % 2 == 1)
+            })
+            .collect();
+        let asked: Vec<u8> = rays.iter().flat_map(|(o, d, any)| [o[0], o[1], o[2], 24.0, d[0], d[1], d[2]].map(f32::to_bits).into_iter().chain([u32::from(*any)])).flat_map(|w| w.to_le_bytes()).collect();
+        let bytes: Vec<u8> = all.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let (tree_at, words) = (card.buffer(&bytes), card.buffer(&asked));
+        let pso = crate::pipeline::ours_compute(&card.device, &card.pass.root, &card.pass.root_bytes, ASKED).expect("the program");
+        let (_, table) = card.pass.table(&card.device);
+        // SAFETY: an open list; live buffers.
+        unsafe {
+            bind(&card.list, &card.pass, table, &[(P_WORDS, words.GetGPUVirtualAddress()), (worldcache::P_TARGET, tree_at.GetGPUVirtualAddress())]);
+            card.list.SetComputeRoot32BitConstants(P_CONSTANTS, CONSTANTS, [0u32; CONSTANTS as usize].as_ptr().cast(), 0);
+            card.list.SetComputeRoot32BitConstant(P_CONSTANTS, n as u32, 1);
+            card.list.SetComputeRoot32BitConstant(P_CONSTANTS, bytes.len() as u32, C_BYTES);
+            card.list.SetPipelineState(&pso);
+            card.list.Dispatch(n as u32 / 64, 1, 1);
+        }
+        card.run();
+        let got = card.read(&words, 0, asked.len() as u64);
+        let (mut seen, mut wrong) = ([0u32; 3], 0);
+        for (i, (o, d, any)) in rays.iter().enumerate() {
+            let t = f32::from_le_bytes(std::array::from_fn(|k| got[i * 32 + k]));
+            let hit = wall.iter().filter_map(|w| trees::meets(*o, *d, &w.map(|p| [p[0] + 5.0, p[1], p[2]]))).fold(f32::INFINITY, f32::min);
+            let enters = boxes.iter().filter_map(|(lo, hi)| {
+                let (mut a, mut b) = (f32::NEG_INFINITY, f32::INFINITY);
+                for k in 0..3 {
+                    let (x, y) = ((lo[k] - o[k]) / d[k], (hi[k] - o[k]) / d[k]);
+                    (a, b) = (a.max(x.min(y)), b.min(x.max(y)));
+                }
+                (b >= a.max(0.0) && a < 24.0).then_some(a)
+            });
+            let (within, before) = enters.fold((false, f32::INFINITY), |(w, n), a| if a <= 0.0 { (true, n) } else { (w, n.min(a)) });
+            let want = if hit <= 24.0 && (*any || hit <= before) { hit } else if within || before < f32::INFINITY { -2.0 } else { -1.0 };
+            seen[if want >= 0.0 { 0 } else if want < -1.5 { 1 } else { 2 }] += 1;
+            wrong += u32::from((t - want).abs() > 2e-3);
+        }
+        println!("{n} rays: {} met the wall, {} not known, {} left; {wrong} other than reckoned", seen[0], seen[1], seen[2]);
+        assert!(seen.iter().all(|&s| s > 500) && wrong <= 4);
+    }
+
+    /// A start within a gap, a wall and another gap before it, met in each of the six orders: not known, from the start on. A wall just where a
+    /// gap begins is met in both orders, and with a gap before the wall the way is known up to it.
+    #[test]
+    #[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored the_card_says_the_same"]
+    fn the_card_says_the_same_in_any_order() {
+        let card = super::super::worldcache::tests::Card::new();
+        let pso = crate::pipeline::ours_compute(&card.device, &card.pass.root, &card.pass.root_bytes, ASKED).expect("the program");
+        let wall = [[[0.0f32, -4.0, -4.0], [0.0, 4.0, -4.0], [0.0, 4.0, 4.0]], [[0.0, -4.0, -4.0], [0.0, 4.0, 4.0], [0.0, -4.0, 4.0]]];
+        let gap = |x: [f32; 2]| tree::Instance { bounds: tree::Box3 { lo: [x[0], -1.0, -1.0], hi: [x[1], 1.0, 1.0] }, into: [0.0; 12], root: 0, room: 0, run: 0, person: false, car: false };
+        // What stands on the way along x (`within`: the start in a gap; a wall; a gap from there on), and what is said: the distance or word, the reach.
+        for (within, stands, other, want) in [(true, 4.0f32, 2.0f32, (-2.0f32, 0.0f32)), (false, 4.0, 2.0, (-2.0, 2.0)), (false, 2.0, 2.0, (2.0, 2.0)), (false, 2.0, 4.0, (2.0, 2.0)), (true, 2.0, 4.0, (2.0, 2.0)), (false, 22.0, 20.0, (-2.0, 20.0)), (false, 30.0, 23.9999, (-2.0, 24.0))] {
+            // (A box a tenth of a millimetre thick, and one that begins just short of the ray's end.)
+            let thick = if other == 20.0 { 1e-4 } else { 1.0 };
+            for order in [[0usize, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+                let mut built = tree::structure(&wall, true).expect("a wall");
+                let root = built.placed(4096);
+                let way = [1.0, 0.0, 0.0, stands, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0f32];
+                let first = if within { gap([-1.0, 1.0]) } else { gap([-9.0, -8.0]) };
+                let mut top = tree::top(&[first, tree::Instance { bounds: built.bounds.carried(&way), into: tree::inverse(&way).expect("a way back"), root, room: 0, run: 0, person: false, car: false }, gap([other, other + thick])]).expect("a top");
+                let at = top.placed(64);
+                let mut all = vec![0u32; 1024];
+                all[..8].copy_from_slice(&tree::header(at, 2, 3, [0.0; 3], 24.0));
+                all[16..16 + top.words.len()].copy_from_slice(&top.words);
+                // The order of the visit: by where the boxes about the three begin in the node above them.
+                let node = (at >> 3) as usize * 4;
+                assert_eq!(at & 7, 5);
+                let mut found = 0;
+                for k in 0..4 {
+                    let child = all[node + k];
+                    if child == 0 {
+                        continue;
+                    }
+                    let c = (child >> 3) as usize * 4;
+                    let which = if all[c + 12] != 0 { 1 } else if f32::from_bits(all[c]) == other { 2 } else { 0 };
+                    let rank = order.iter().position(|&o| o == which).expect("one of three") as f32;
+                    all[node + 4 + 6 * k..][..6].copy_from_slice(&[0.1 + 0.1 * rank, -9.0, -9.0, 20.0, 9.0, 9.0].map(f32::to_bits));
+                    found += 1;
+                }
+                assert_eq!(found, 3);
+                all.extend(&built.words);
+                all.resize(all.len() + 128, 0);
+                let bytes = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|w| w.to_le_bytes()).collect() };
+                let ray = [0.0f32, 0.0, 0.0, 24.0, 1.0, 1e-4, 3e-3, 0.0].map(f32::to_bits);
+                let (tree_at, words) = (card.buffer(&bytes(&all)), card.buffer(&bytes(&ray.repeat(64))));
+                let (_, table) = card.pass.table(&card.device);
+                // SAFETY: an open list; live buffers.
+                unsafe {
+                    bind(&card.list, &card.pass, table, &[(P_WORDS, words.GetGPUVirtualAddress()), (worldcache::P_TARGET, tree_at.GetGPUVirtualAddress())]);
+                    card.list.SetComputeRoot32BitConstants(P_CONSTANTS, CONSTANTS, [0u32; CONSTANTS as usize].as_ptr().cast(), 0);
+                    card.list.SetComputeRoot32BitConstant(P_CONSTANTS, 64, 1);
+                    card.list.SetComputeRoot32BitConstant(P_CONSTANTS, all.len() as u32 * 4, C_BYTES);
+                    card.list.SetPipelineState(&pso);
+                    card.list.Dispatch(1, 1, 1);
+                }
+                card.run();
+                let got = card.read(&words, 0, 32);
+                let f = |k: usize| f32::from_le_bytes(std::array::from_fn(|b| got[k * 4 + b]));
+                assert!((f(0) - want.0).abs() < 1e-3 && (f(7) - want.1).abs() < 1e-3, "within {within}, wall {stands}, gap {other}, order {order:?}: {} to {}, not {want:?}", f(0), f(7));
+            }
+        }
+    }
+
+    /// The tree knows a ball of 24 m about its camera, and a ray ends where it leaves that, however far it has come: a wall just outside is not
+    /// met, and the way to it is not open but left. One that starts outside has no answer. What is kept by its place passes by a vehicle, built or not.
+    #[test]
+    #[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored the_card_ends"]
+    fn the_card_ends_a_ray_where_the_tree_does() {
+        let card = super::super::worldcache::tests::Card::new();
+        let wall = [[[0.0f32, -4.0, -4.0], [0.0, 4.0, -4.0], [0.0, 4.0, 4.0]], [[0.0, -4.0, -4.0], [0.0, 4.0, 4.0], [0.0, -4.0, 4.0]]];
+        let mut built = tree::structure(&wall, true).expect("a wall");
+        let at = 4096u64;
+        let root = built.placed(at);
+        let stands = |x: f32, y: f32, car: bool| {
+            let way = [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, y, 0.0, 0.0, 1.0, 0.0f32];
+            tree::Instance { bounds: built.bounds.carried(&way), into: tree::inverse(&way).expect("a way back"), root, room: 0, run: 0, person: false, car }
+        };
+        // Walls at 5 and 26 m; to the side a vehicle at 5 m before a wall at 10; on the other the box of one that is not built, and a wall.
+        let gap = tree::Instance { bounds: tree::Box3 { lo: [4.0, -21.0, -4.0], hi: [6.0, -11.0, 4.0] }, into: [0.0; 12], root: 0, room: 0, run: 0, person: false, car: true };
+        let mut top = tree::top(&[stands(5.0, 0.0, false), stands(26.0, 0.0, false), stands(5.0, 15.0, true), stands(10.0, 15.0, false), gap, stands(10.0, -15.0, false)]).expect("a top");
+        let first = top.placed(64);
+        let run = |whole: f32, rays: &[([f32; 3], [f32; 3], u32)]| -> Vec<f32> {
+            let mut all = vec![0u32; at as usize / 4];
+            all[..8].copy_from_slice(&tree::header(first, 2, 6, [0.0; 3], 24.0));
+            all[tree::WHOLE] = whole.to_bits();
+            all[16..16 + top.words.len()].copy_from_slice(&top.words);
+            all.extend(&built.words);
+            all.resize(all.len() + 128, 0);
+            let asked: Vec<u8> = rays.iter().cycle().take(64).flat_map(|(o, d, how)| [o[0], o[1], o[2], 24.0, d[0], d[1], d[2]].map(f32::to_bits).into_iter().chain([*how])).flat_map(|w| w.to_le_bytes()).collect();
+            let bytes: Vec<u8> = all.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let (tree_at, words) = (card.buffer(&bytes), card.buffer(&asked));
+            let pso = crate::pipeline::ours_compute(&card.device, &card.pass.root, &card.pass.root_bytes, ASKED).expect("the program");
+            let (_, table) = card.pass.table(&card.device);
+            // SAFETY: an open list; live buffers.
+            unsafe {
+                bind(&card.list, &card.pass, table, &[(P_WORDS, words.GetGPUVirtualAddress()), (worldcache::P_TARGET, tree_at.GetGPUVirtualAddress())]);
+                card.list.SetComputeRoot32BitConstants(P_CONSTANTS, CONSTANTS, [0u32; CONSTANTS as usize].as_ptr().cast(), 0);
+                card.list.SetComputeRoot32BitConstant(P_CONSTANTS, 64, 1);
+                card.list.SetComputeRoot32BitConstant(P_CONSTANTS, bytes.len() as u32, C_BYTES);
+                card.list.SetPipelineState(&pso);
+                card.list.Dispatch(1, 1, 1);
+            }
+            card.run();
+            let got = card.read(&words, 0, asked.len() as u64);
+            (0..rays.len()).map(|i| f32::from_le_bytes(std::array::from_fn(|k| got[i * 32 + k]))).collect()
+        };
+        // (Beside the edge the two triangles have in common.)
+        let (out, back) = ([1.0f32, 1e-3, 5e-3], [-1.0f32, 1e-3, 5e-3]);
+        let near = |got: &[f32], want: &[f32]| assert!(got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.02), "{got:?}, not {want:?}");
+        let rays = [([20.0, 0.0, 0.0], out, 4), ([20.0, 0.0, 0.0], back, 4), ([25.0, 0.0, 0.0], back, 4), ([0.0, 0.0, 0.0], back, 4), ([20.0, 0.0, 0.0], out, 0)];
+        near(&run(24.0, &rays), &[-3.0, 15.0, -2.0, -3.0, 6.0]);
+        // (While something is missing the end of what is known is no way out.)
+        near(&run(12.0, &rays), &[-2.0, -2.0, -2.0, -1.0, 6.0]);
+        let [car, gap] = [[0.0, 15.0, 0.0], [0.0, -15.0, 0.0]];
+        near(&run(24.0, &[(car, out, 4), (car, out, 12), (gap, out, 4), (gap, out, 12)]), &[5.0, 10.0, -2.0, 10.0]);
+    }
+
+    /// A ray that starts on something that moves, a hand's breadth inside a vehicle's coarse skin, leaves it; the roof over the driver, a
+    /// sheet of one skin, stops one all the same, and so does the skin from outside. Rays that start on what stands still meet it all.
+    #[test]
+    #[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored the_card_lets"]
+    fn the_card_lets_rays_off_a_vehicles_own_skin() {
+        let card = super::super::worldcache::tests::Card::new();
+        // A box of 4 x 2 x 1.4 m whose sides face out.
+        let half = [2.0f32, 1.0, 0.7];
+        let mut skin: Vec<[[f32; 3]; 3]> = Vec::new();
+        for axis in 0..3 {
+            for side in [-1.0f32, 1.0] {
+                let p = |u: f32, v: f32| -> [f32; 3] {
+                    let mut p = [0.0; 3];
+                    (p[axis], p[(axis + 1) % 3], p[(axis + 2) % 3]) = (side * half[axis], u * half[(axis + 1) % 3], v * half[(axis + 2) % 3]);
+                    p
+                };
+                let (a, b, c, d) = (p(-1.0, -1.0), p(side, -side), p(1.0, 1.0), p(-side, side));
+                skin.extend([[a, b, c], [a, c, d]]);
+            }
+        }
+        let mut built = tree::structure(&skin, true).expect("a skin");
+        let at = 4096u64;
+        let root = built.placed(at);
+        let into = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0f32];
+        let mut top = tree::top(&[tree::Instance { bounds: built.bounds, into, root, room: 0, run: 0, person: false, car: true }]).expect("a top");
+        let first = top.placed(64);
+        let mut all = vec![0u32; at as usize / 4];
+        all[..8].copy_from_slice(&tree::header(first, 12, 1, [0.0; 3], 24.0));
+        all[16..16 + top.words.len()].copy_from_slice(&top.words);
+        all.extend(&built.words);
+        all.resize(all.len() + 128, 0);
+        // Start, way, whether it starts on what moves, and the distance looked for.
+        let up = [0.01f32, 0.02, 1.0];
+        let rays: Vec<([f32; 3], [f32; 3], bool, f32)> = vec![
+            ([0.3, 0.2, 0.6], up, true, -1.0),
+            ([0.3, 0.2, 0.6], up, false, 0.1),
+            ([0.3, 0.2, 0.0], up, true, 0.7),
+            ([0.3, 0.2, 0.8], [0.01, 0.02, -1.0], true, 0.1),
+            ([1.9, 0.2, 0.0], [1.0, 0.01, 0.02], true, -1.0),
+            ([1.9, 0.2, 0.0], [-1.0, 0.01, 0.02], true, 3.9),
+        ];
+        let rays: Vec<_> = rays.iter().cycle().take(64).copied().collect();
+        let asked: Vec<u8> = rays
+            .iter()
+            .enumerate()
+            .flat_map(|(i, (o, d, on_it, _))| [o[0], o[1], o[2], 24.0, d[0], d[1], d[2]].map(f32::to_bits).into_iter().chain([u32::from(*on_it) << 1 | u32::from(i >= 32)]))
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let bytes: Vec<u8> = all.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let (tree_at, words) = (card.buffer(&bytes), card.buffer(&asked));
+        let pso = crate::pipeline::ours_compute(&card.device, &card.pass.root, &card.pass.root_bytes, ASKED).expect("the program");
+        let (_, table) = card.pass.table(&card.device);
+        // SAFETY: an open list; live buffers.
+        unsafe {
+            bind(&card.list, &card.pass, table, &[(P_WORDS, words.GetGPUVirtualAddress()), (worldcache::P_TARGET, tree_at.GetGPUVirtualAddress())]);
+            card.list.SetComputeRoot32BitConstants(P_CONSTANTS, CONSTANTS, [0u32; CONSTANTS as usize].as_ptr().cast(), 0);
+            card.list.SetComputeRoot32BitConstant(P_CONSTANTS, 64, 1);
+            card.list.SetComputeRoot32BitConstant(P_CONSTANTS, bytes.len() as u32, C_BYTES);
+            card.list.SetPipelineState(&pso);
+            card.list.Dispatch(1, 1, 1);
+        }
+        card.run();
+        let got = card.read(&words, 0, asked.len() as u64);
+        for (i, ray) in rays.iter().enumerate() {
+            let t = f32::from_le_bytes(std::array::from_fn(|k| got[i * 32 + k]));
+            // (Of any surface only that there is one.)
+            assert!(if i < 32 { (t - ray.3).abs() < 1e-3 } else { (t < 0.0) == (ray.3 < 0.0) }, "ray {i}: {t}, not {}", ray.3);
+        }
+        println!("{} rays off a vehicle and in it as they should be", rays.len());
+    }
+
     /// One probe in a room with a lamp, as the rays' program finds them.
     struct AProbe {
         root: u32,
@@ -1116,6 +1656,134 @@ mod tests {
         assert_eq!((now[0], now[4], now[24]), (crate::swrttitle::PROBES * 64, crate::swrttitle::PROBES, ASKED), "as many as there is room for, of those asked");
         assert!(card.read(&hits, title::BYTES, 16384).iter().all(|&b| b == 0xAB), "written behind the end");
     }
+    /// Every probe's own rays (`swrt_every.hlsli`), 5 probes in rooms and 30 outside: whatever stood there before does not show, light that is the same
+    /// on every ray comes out the same on all 64 parts of every probe, also where half the rays have no answer, and rooms' probes share no tile
+    /// with the others.
+    #[test]
+    fn every_probe_has_the_light_of_its_own_rays() {
+        every_probe_of(30, &[4, 8, 16, 32, 64], 0);
+    }
+    /// More tiles than there is room for go in turns: the second has the probes the first had no room for, and those alone.
+    #[test]
+    fn what_there_is_no_room_for_comes_in_the_next_turn() {
+        every_probe_of(2100, &[64], 1);
+    }
+    fn every_probe_of(others: u32, asked: &[u32], turn: u32) {
+        let _one = crate::softdevice::one();
+        static SMwhole: [&[u8]; 4] = [include_bytes!(concat!(env!("OUT_DIR"), "/every_args.dxil")), include_bytes!(concat!(env!("OUT_DIR"), "/every_walk_small.dxil")), include_bytes!(concat!(env!("OUT_DIR"), "/every_take_small.dxil")), include_bytes!(concat!(env!("OUT_DIR"), "/every_keep_small.dxil"))];
+        if SMwhole[0].is_empty() {
+            eprintln!("built without a dxc; skipped");
+            return;
+        }
+        const ROOMS: u32 = 5;
+        // (Two more that stand nowhere, in no list.)
+        let whole = ROOMS + others + 2;
+        // (At 64 rays a tile is a probe's.)
+        let before = turn * crate::swrttitle::PROBES;
+        const LIGHT: f32 = 1.5;
+        const HAD: u32 = 0x7fff_ffff;
+        let card = super::super::worldcache::tests::Card::software();
+        let AProbe { tree: all, mut views, .. } = a_probe_in_a_room();
+        let bytes = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|w| w.to_le_bytes()).collect() };
+        let words_of = |b: Vec<u8>| -> Vec<u32> { b.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect() };
+        let one = views.iter().find(|v| v.0 == P_RECORDS).expect("bound").1[..3].to_vec();
+        for (at, words) in &mut views {
+            match *at {
+                P_RECORDS => *words = (0..whole).flat_map(|p| [one[0], if p < ROOMS + others { one[1] } else { (-1f32).to_bits() }, one[2]]).collect(),
+                P_K_NOW => *words = [1f32.to_bits(); 4].to_vec(),
+                P_SKY => {
+                    words.resize(SKY_BYTES as usize / 4, 0);
+                    let lists = (SKY_BYTES - 16 - traced::LISTED * 4) as usize / 4;
+                    (words[lists], words[lists + 1], words[lists + 2]) = (ROOMS, 0, others);
+                    (0..ROOMS).for_each(|i| words[lists + 4 + i as usize] = i);
+                    (0..others).for_each(|i| words[lists + 4 + (whole - 1 - i) as usize] = ROOMS + i);
+                }
+                _ => {}
+            }
+        }
+        let (cpu, table) = card.pass.table(&card.device);
+        let stencil = card.texture(64, 64, DXGI_FORMAT_R32G32_UINT, 8, &vec![0u8; 64 * 64 * 8], false);
+        // SAFETY: a slot of the pass's heap; a live texture.
+        unsafe { card.device.CreateShaderResourceView(&stencil, Some(&srv(DXGI_FORMAT_R32G32_UINT, 0)), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + card.pass.step as usize }) };
+        let made = SMwhole.map(|code| crate::pipeline::ours_compute(&card.device, &card.pass.root, &card.pass.root_bytes, code).expect("the program"));
+        let (args, flags, tree_at) = (card.buffer(&[0u8; 256]), card.buffer(&vec![0u8; whole as usize * 4]), card.buffer(&bytes(&all)));
+        let buffers: Vec<_> = views.iter().map(|(at, words)| (*at, card.buffer(&bytes(words)))).collect();
+        for &rays in asked {
+            for half in [false, true] {
+                let hits = card.buffer(&vec![0xABu8; title::BYTES as usize]);
+                let words = card.buffer(&bytes(&vec![HAD; whole as usize * 128]));
+                let run = |k: usize, groups: u32| {
+                    // SAFETY: an open list; live buffers.
+                    unsafe {
+                        let mut views: Vec<(u32, u64)> = buffers.iter().map(|b| (b.0, b.1.GetGPUVirtualAddress())).collect();
+                        views.extend([(P_WORDS, if k == 0 { &args } else { &words }.GetGPUVirtualAddress()), (worldcache::P_TARGET, tree_at.GetGPUVirtualAddress()), (P_MEANS, hits.GetGPUVirtualAddress()), (P_FLAGS, flags.GetGPUVirtualAddress())]);
+                        bind(&card.list, &card.pass, table, &views);
+                        let mut c = [0u32; CONSTANTS as usize];
+                        (c[0], c[C_LAMPS as usize], c[2], c[3], c[4], c[7], c[8], c[12]) = (rays, crate::swrtevery::told(rays, false, turn), 64, 64, whole, 1, STEPS, 8);
+                        (c[18], c[C_BYTES as usize]) = (1, all.len() as u32 * 4);
+                        card.list.SetComputeRoot32BitConstants(P_CONSTANTS, CONSTANTS, c.as_ptr().cast(), 0);
+                        card.list.SetComputeRoot32BitConstant(P_G4, 0, G4_FILL);
+                        card.list.SetPipelineState(&made[k]);
+                        card.list.Dispatch(groups, 1, 1);
+                    }
+                    card.run();
+                };
+                run(0, 1);
+                let tiles = words_of(card.read(&args, 0, 12));
+                let inside = (ROOMS * rays).div_ceil(64).saturating_sub(before);
+                assert_eq!(tiles, [(ROOMS * rays).div_ceil(64) + (others * rays).div_ceil(64) - before, 1, 1], "{rays} rays");
+                run(1, tiles[0]);
+                let mut h = words_of(card.read(&hits, 0, u64::from(tiles[0]) * 64 * 48));
+                let (mut met, mut nobody) = (0, 0);
+                for (i, r) in h.chunks_exact_mut(12).enumerate() {
+                    let outside = i as u32 / 64 >= inside;
+                    match r[9] {
+                        0 => nobody += 1,
+                        // (Lit as by a world probe: the title's own program is not here.)
+                        c @ (1 | 5) => {
+                            assert_eq!(c == 5, outside, "a tile is of one kind");
+                            met += 1;
+                            r[..3].fill(LIGHT.to_bits());
+                            r[9] = if half && i % 2 == 0 { if outside { 8 } else { 3 } } else { c.max(3) + if c == 1 { 1 } else { 2 } };
+                            r[10] = 2f32.to_bits();
+                        }
+                        c => panic!("a room is closed: {c}"),
+                    }
+                }
+                assert_eq!((met, met + nobody), ((ROOMS + others - before) * rays, tiles[0] * 64), "{rays} rays a probe and none twice");
+                let list = words_of(card.read(&hits, title::LIST_AT, u64::from(tiles[0]) * 8));
+                assert!(list.chunks_exact(2).enumerate().all(|(t, l)| *l == [if (t as u32) < inside { 1 << 17 } else { 0 }, t as u32]));
+                let up = card.input(&bytes(&h));
+                // SAFETY: an open list; live buffers.
+                unsafe { card.list.CopyBufferRegion(&hits, 0, &up, 0, u64::from(tiles[0]) * 64 * 48) };
+                card.run();
+                run(2, tiles[0]);
+                let got = words_of(card.read(&words, 0, u64::from(whole) * 512));
+                for (p, w) in got.chunks_exact(128).enumerate() {
+                    for (e, w) in w.chunks_exact(2).enumerate() {
+                        if p as u32 >= ROOMS + others || (p as u32) < before {
+                            assert_eq!(w, [HAD, HAD], "no probe there");
+                            continue;
+                        }
+                        let light = (w[0] & 511) as f32 * 2f32.powi((w[0] >> 27) as i32 - 24);
+                        assert!((light - LIGHT).abs() < 0.01, "{rays} rays, half {half}, probe {p}, part {e}: {light}");
+                    }
+                }
+                // And as they are kept for the title's filter: a ray a place, those without an answer marked so, nothing left behind them.
+                run(3, tiles[0]);
+                let got = words_of(card.read(&words, 0, u64::from(whole) * 512));
+                let mut answered = 0;
+                for (p, w) in got.chunks_exact(128).enumerate().filter(|(p, _)| (before..ROOMS + others).contains(&(*p as u32))) {
+                    for (e, w) in w.chunks_exact(2).enumerate() {
+                        let has = w[1] & 0x7fff != 0;
+                        assert!(if has { (e as u32) < rays && w[1] & 0xffff == 0x4000 } else { *w == [0, 0] }, "{rays} rays, probe {p}, place {e}: {w:x?}");
+                        answered += u32::from(has);
+                    }
+                }
+                assert_eq!(answered, if half { met / 2 } else { met }, "{rays} rays, half {half}");
+            }
+        }
+    }
     fn each_ray_is_told(card: super::super::worldcache::tests::Card, code: [&[u8]; 2], on_a_person: bool) {
         let AProbe { tree: all, views, words, x, shift, .. } = a_probe_in_a_room();
         let world = trees::room(7).world;
@@ -1127,7 +1795,7 @@ mod tests {
             let at = (n >> 3) as usize * 4;
             match n & 7 {
                 5 => nodes.extend(all[at..at + 4].iter().filter(|&&c| c != 0)),
-                6 => ways[(all[at + 13] & !tree::PERSON) as usize] = Some((std::array::from_fn::<f32, 12, _>(|k| f32::from_bits(all[at + k])), all[at + 13] & tree::PERSON != 0)),
+                6 => ways[(all[at + 13] & !(tree::PERSON | tree::CAR)) as usize] = Some((std::array::from_fn::<f32, 12, _>(|k| f32::from_bits(all[at + k])), all[at + 13] & tree::PERSON != 0)),
                 _ => {}
             }
         }
@@ -2565,7 +3233,7 @@ mod tests {
             all.resize(all.len().next_multiple_of(64), 0);
             let root = w.placed(all.len() as u64 * 4);
             let one = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
-            let mut t = tree::top(&[tree::Instance { bounds: w.bounds, into: one, root, room: 0, run: 0, person: false }]).expect("a top level");
+            let mut t = tree::top(&[tree::Instance { bounds: w.bounds, into: one, root, room: 0, run: 0, person: false, car: false }]).expect("a top level");
             let mut head = tree::header(t.placed(crate::swrt::TOP_AT), walls.len() as u32, 1, [99.85, 50.1, 3.1], 24.0);
             head[tree::WHOLE] = whole.to_bits();
             all[..head.len()].copy_from_slice(&head);

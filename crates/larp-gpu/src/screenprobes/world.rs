@@ -14,7 +14,7 @@ const CODE: [&[u8]; 4] = [
     include_bytes!(concat!(env!("OUT_DIR"), "/world_end.dxil")),
 ];
 /// The same where outdoors has probes of ours too (`LARP_SWRT_STREET`).
-static STREET: [&[u8]; 4] = [
+pub(super) static STREET: [&[u8]; 4] = [
     CODE[0],
     include_bytes!(concat!(env!("OUT_DIR"), "/world_walk_street.dxil")),
     include_bytes!(concat!(env!("OUT_DIR"), "/world_settle_street.dxil")),
@@ -26,6 +26,9 @@ const PROBES: u64 = 128;
 const BYTES: u64 = 12480 + PROBES * 16 + PROBES * 256 * 12 + 4096 * 32;
 /// What probes that were ours keep of their hits ([`holds`]), behind them (`WORLD_HELD`), and the bit beside the tree's bytes that says so.
 const HELD_BYTES: u64 = 1024 * 2080;
+/// Both.
+#[cfg(test)]
+pub(super) const ALL_BYTES: u64 = BYTES + HELD_BYTES;
 const HOLDS: u32 = 16;
 /// The title's: probes there are at most, cells of the grid's levels.
 const TILES: u64 = 4096;
@@ -51,7 +54,7 @@ pub(super) struct Passes {
     pub(super) clear: ID3D12PipelineState,
     pub(super) walk: ID3D12PipelineState,
     pub(super) settle: ID3D12PipelineState,
-    end: ID3D12PipelineState,
+    pub(super) end: ID3D12PipelineState,
     pub(super) own: ID3D12Resource,
     pub(super) spare: ID3D12Resource,
 }
@@ -91,6 +94,32 @@ pub(super) static ANEW: AtomicU64 = AtomicU64::new(0);
 /// There is one in this frame.
 pub(super) fn anew() {
     ANEW.store(crate::frame::current(), Relaxed);
+}
+/// The frame the clock was last set in, as far as [`cutword::hours`] tells (0: not in this run): the title keeps its world probes over that, and one
+/// lit before has the light of another hour. A cut alone is none: the light of a place is still its light.
+struct Hour(Option<u32>, u64);
+impl Hour {
+    fn of(&mut self, hours: u32, now: u64) -> u64 {
+        // (The first count seen is no change.)
+        if self.0.replace(hours).is_some_and(|before| before != hours) {
+            self.1 = now;
+        }
+        self.1
+    }
+}
+static HOUR: Mutex<Hour> = Mutex::new(Hour(None, 0));
+fn hour() -> u64 {
+    let hours = cutword::hours();
+    HOUR.lock().unwrap_or_else(|e| e.into_inner()).of(hours, crate::frame::current())
+}
+/// Frames after that in which our near rays go their whole way: by then the title has lit the world probes about the camera anew.
+const RELIT: u64 = 60;
+/// Whether the world probes about can answer for what is past the title's own length of a ray.
+pub(super) fn relit() -> bool {
+    settled(hour(), crate::frame::current())
+}
+pub(super) fn settled(hour: u64, now: u64) -> bool {
+    hour == 0 || now.saturating_sub(hour) >= RELIT
 }
 /// Frames a pause of our rays is taken for one.
 const PAUSE: u64 = 150;
@@ -169,7 +198,7 @@ impl Passes {
             l.SetComputeRoot32BitConstant(ROOT_CONSTANTS, frame, C_FRAME);
             l.SetComputeRoot32BitConstant(ROOT_CONSTANTS, tree, C_BYTES);
             l.SetComputeRoot32BitConstant(ROOT_CONSTANTS, anew, C_ANEW);
-            l.SetComputeRoot32BitConstant(ROOT_CONSTANTS, entries, places::C_ENTRIES);
+            l.SetComputeRoot32BitConstant(ROOT_CONSTANTS, entries | crate::swrtstreet::by_day(), places::C_ENTRIES);
             l.SetComputeRoot32BitConstant(ROOT_CONSTANTS, uncounted(), C_LISTED);
         }
     }
@@ -195,16 +224,16 @@ impl<T> Turns<T> {
         self.0.retain(|s| s.0 != turn && now.saturating_sub(s.1) <= TURN_FRESH);
         self.0.push((turn, now, set));
     }
-    /// The set of `turn` and the frames since it was seen.
-    fn of(&self, turn: u32, now: u64) -> Option<(&T, u64)> {
-        self.0.iter().find(|s| s.0 == turn).map(|s| (&s.2, now.saturating_sub(s.1))).filter(|s| s.1 <= TURN_FRESH)
+    /// The set of `turn` and the frames since it was seen; none from before the frame `since`, the last cut's.
+    fn of(&self, turn: u32, now: u64, since: u64) -> Option<(&T, u64)> {
+        self.0.iter().find(|s| s.0 == turn && s.1 >= since).map(|s| (&s.2, now.saturating_sub(s.1))).filter(|s| s.1 <= TURN_FRESH)
     }
 }
 static LIT: Mutex<Turns<Lit>> = Mutex::new(Turns(Vec::new()));
 /// The set of `turn` for a pass in this frame, with the frames since it was seen. (A picture whose memory is others' too holds only in
 /// its own frame.)
 pub(super) fn lit_of(turn: u32) -> Option<(Lit, u64)> {
-    let lit = LIT.lock().unwrap_or_else(|e| e.into_inner()).of(turn, crate::frame::current()).map(|(l, age)| (l.clone(), age));
+    let lit = LIT.lock().unwrap_or_else(|e| e.into_inner()).of(turn, crate::frame::current(), ANEW.load(Relaxed)).map(|(l, age)| (l.clone(), age));
     lit.filter(|(l, age)| *age == 0 || ![&l.far, &l.light].iter().any(|t| crate::poolheap::pooled(&t.texture)))
 }
 /// Frames, since the last line of the log, whose long rays took a set seen in an earlier frame, and those that had none.
@@ -268,6 +297,8 @@ pub(crate) fn gathered(list: &HostList, state: &mut State, views: &Views, args: 
     let Ok(list7) = list.list().cast::<ID3D12GraphicsCommandList7>() else { return };
     let l = &list.list();
     let (cpu, table) = pass.table_for(list, device);
+    // (Asked before these are lit, so that what is lit in the frame of a new hour is of that hour.)
+    hour();
     let now = crate::frame::current();
     // SAFETY: slots of our heap; live resources, which the list keeps below; an open list.
     unsafe {
@@ -291,9 +322,8 @@ pub(crate) fn gathered(list: &HostList, state: &mut State, views: &Views, args: 
             l.SetComputeRootUnorderedAccessView(ROOT_WRITTEN + 4, at(open));
             list.keep(open);
         }
-        if smoke::on() || open.is_some() {
-            l.SetComputeRoot32BitConstant(ROOT_CONSTANTS, places::entries(&[(items.len, 8)], CELLS) | u32::from(open.is_some()) << 31 | uncounted(), C_LISTED);
-        }
+        // (Those listed past what we walk are told to be none of ours, or a room's rays would take the sky the title says of them.)
+        l.SetComputeRoot32BitConstant(ROOT_CONSTANTS, places::entries(&[(items.len, 8)], CELLS) | u32::from(open.is_some()) << 31 | uncounted(), C_LISTED);
         l.SetPipelineState(&t.clear);
         l.Dispatch(PROBES as u32 / 64, 1, 1);
         // (As many groups as the title's own, of which ours need half: the shader leaves the rest.)
@@ -383,7 +413,7 @@ pub(crate) fn noted(views: &Views) {
     let Some(turn) = words(views, 0, 20, false).as_ref().and_then(turn_of) else { return missing("turn") };
     let now = crate::frame::current();
     // (Dispatched twice a frame, over the same.)
-    if LIT.lock().unwrap_or_else(|e| e.into_inner()).of(turn, now).is_some_and(|s| s.1 == 0) {
+    if LIT.lock().unwrap_or_else(|e| e.into_inner()).of(turn, now, 0).is_some_and(|s| s.1 == 0) {
         return;
     }
     let (Some(cells), Some((_, far)), Some((_, light))) = (words(views, 0, 37, false), view(views, 1, 2).and_then(texture_of), view(views, 1, 5).and_then(texture_of)) else {
@@ -408,8 +438,12 @@ pub(crate) fn noted(views: &Views) {
 /// Our rooms' rays, walked and not yet lit (`hits`): those that go farther than the title's own end in its world probes. `globals`: the
 /// frame's constants, `turn`: which of the title's two sets they name. Left out, and counted, where that set is not known. The list is left with our root signature.
 pub(super) fn end(list: &HostList, device: &ID3D12Device, pass: &Pass, list7: &ID3D12GraphicsCommandList7, hits: &ID3D12Resource, (globals, turn): (u64, Option<u32>)) {
-    if !crate::swrtworld::on() || globals == 0 {
+    if !crate::swrtworld::on() {
         return;
+    }
+    if globals == 0 {
+        LEFT.fetch_add(1, Relaxed);
+        return missing("grid");
     }
     let now = crate::frame::current();
     let Some((Lit { cells, far, light }, age)) = turn.and_then(lit_of) else {
@@ -431,7 +465,7 @@ pub(super) fn end(list: &HostList, device: &ID3D12Device, pass: &Pass, list7: &I
         let at = |r: &ID3D12Resource| r.GetGPUVirtualAddress();
         let views = [(ROOT_TREE, at(tree)), (ROOT_READ + 1, globals), (ROOT_READ + 3, cells.gpu()), (ROOT_WRITTEN + 2, at(&t.own)), (ROOT_WRITTEN + 4, at(hits))];
         // (The table's own end, not that of this frame's grid: it may be of a frame before, when the grid had fewer levels.)
-        t.bind(l, (&pass.heap_of(table), table), &views, (now as u32, crate::swrt::told_of(bytes) & !31, 0, places::entries(&[(cells.len, 4)], CELLS)));
+        t.bind(l, (&pass.heap_of(table), table), &views, (now as u32, crate::swrt::told_of(bytes) & !31, hour() as u32, places::entries(&[(cells.len, 4)], CELLS)));
         l.SetPipelineState(&t.end);
         l.ExecuteIndirect(&pass.trace.dispatch, 1, &pass.trace.args, 0, None, 0);
     }
@@ -546,20 +580,25 @@ pub(super) mod tests {
         let (even, odd) = (turn_in(&constants(810, 880)).expect("a turn"), turn_in(&constants(880, 810)).expect("a turn"));
         assert_eq!((even, odd, turn_in(&[0; 16])), (810, 880, None));
         let mut sets = Turns(Vec::new());
-        assert!(sets.of(even, 3482).is_none());
+        assert!(sets.of(even, 3482, 0).is_none());
         sets.note(even, 3482, "even");
         // The other turn's first frame, its end before its set was seen: none, not the last frame's.
-        assert!(sets.of(odd, 3483).is_none());
+        assert!(sets.of(odd, 3483, 0).is_none());
         sets.note(odd, 3483, "odd");
         // End before noted: this frame's own set, not the last frame's.
-        assert_eq!(sets.of(even, 3484), Some((&"even", 2)));
+        assert_eq!(sets.of(even, 3484, 0), Some((&"even", 2)));
         sets.note(even, 3484, "even again");
-        assert_eq!(sets.of(even, 3484), Some((&"even again", 0)));
-        assert_eq!(sets.of(even, 3485), Some((&"even again", 1)), "the count moved on between the two");
-        assert_eq!(sets.of(odd, 3485), Some((&"odd", 2)));
+        assert_eq!(sets.of(even, 3484, 0), Some((&"even again", 0)));
+        assert_eq!(sets.of(even, 3485, 0), Some((&"even again", 1)), "the count moved on between the two");
+        assert_eq!(sets.of(odd, 3485, 0), Some((&"odd", 2)));
         assert_eq!(sets.0.len(), 2);
         // Not seen for long: none.
-        assert!(sets.of(odd, 3488).is_none());
+        assert!(sets.of(odd, 3488, 0).is_none());
+        // A cut in frame 3490: what was seen before it is of another place; what is seen in its own frame counts.
+        sets.note(even, 3489, "before");
+        assert!(sets.of(even, 3490, 3490).is_none() && sets.of(even, 3490, 0).is_some());
+        sets.note(even, 3490, "after");
+        assert_eq!(sets.of(even, 3490, 3490), Some((&"after", 0)));
         sets.note(even, 3488, "even");
         assert_eq!(sets.0.len(), 1);
     }
@@ -597,14 +636,14 @@ pub(super) mod tests {
         sets.note(810, 100, bytes(3));
         sets.note(880, 101, bytes(3));
         // Medium from frame 102 on, its sets not seen yet: up to four frames the old ones stand, with their three levels.
-        assert_eq!([102, 104].map(|now| cells(sets.of(810, now))), [Some((3, 2)), Some((3, 4))]);
-        assert_eq!(cells(sets.of(810, 105)), None);
+        assert_eq!([102, 104].map(|now| cells(sets.of(810, now, 0))), [Some((3, 2)), Some((3, 4))]);
+        assert_eq!(cells(sets.of(810, 105, 0)), None);
         sets.note(810, 104, bytes(5));
-        assert_eq!((cells(sets.of(810, 104)), cells(sets.of(880, 105))), (Some((5, 0)), Some((3, 4))));
+        assert_eq!((cells(sets.of(810, 104, 0)), cells(sets.of(880, 105, 0))), (Some((5, 0)), Some((3, 4))));
         // And low again: five levels under a grid of three are all there.
-        assert_eq!(cells(sets.of(810, 106)), Some((5, 2)));
+        assert_eq!(cells(sets.of(810, 106, 0)), Some((5, 2)));
         sets.note(810, 106, bytes(3));
-        assert_eq!(cells(sets.of(810, 107)), Some((3, 1)));
+        assert_eq!(cells(sets.of(810, 107, 0)), Some((3, 1)));
         assert_eq!(places::entries(&[(3072 * 1536, 1536), (3000 * 4, 4)], TILES), 3000);
     }
 
@@ -670,6 +709,14 @@ pub(super) mod tests {
         let turn = if r > 0.0 { std::f32::consts::FRAC_PI_4 * ((y.abs() - x.abs()) / r + 1.0) } else { 0.0 };
         let k = r * (2.0 - r * r).sqrt();
         [turn.cos().abs().copysign(x) * k, turn.sin().abs().copysign(y) * k, (1.0 - r * r).abs().copysign(d)]
+    }
+
+    /// The first count is no change, a new one is of its own frame, for all that ask in it and after; near rays are long for a while then.
+    #[test]
+    fn a_set_clock_is_known_by_its_frame() {
+        let mut h = Hour(None, 0);
+        assert_eq!([(3, 10), (3, 11), (4, 12), (4, 12), (4, 90), (5, 91)].map(|(hours, now)| h.of(hours, now)), [0, 0, 12, 12, 12, 91]);
+        assert_eq!([(0, 5), (12, 12), (12, 71), (12, 72)].map(|(hour, now)| settled(hour, now)), [true, false, false, true]);
     }
 
     #[test]
@@ -793,7 +840,9 @@ pub(super) mod tests {
                         assert_eq!(u32::from(r[4] & 63) | u32::from(r[5]) << 6, if k >= 3 { 0 } else { SIDES[k] });
                     } else {
                         sky += 1;
-                        assert!(got > 9900.0 && r == [0, 0, 0xFF, 0xFF, 0, 0], "outdoors, ray {i} meets the sky: {got} {r:?}");
+                        // (A low one may meet a house farther off than the tree knows: no surface, no sky.)
+                        let is = if way(i & 15, i >> 4)[2] > 0.5 { got > 9900.0 && r == [0, 0, 0xFF, 0xFF, 0, 0] } else { (17.0..24.1).contains(&got) && r == [0; 6] };
+                        assert!(is, "outdoors, ray {i} leaves the tree: {got} {r:?}");
                     }
                 }
                 assert!((64..250).contains(&sky), "{sky} of 256 leave the house: some must meet it");
@@ -951,6 +1000,20 @@ pub(super) mod tests {
         let counted = |o: &ID3D12Resource| words(o, 8)[5];
         assert_eq!(counted(&ours), 0);
         let ends = look(&ours);
+        // The clock set since these were lit (in frame 77): none of them answers, every ray stays as it is. Set in that very frame, before: all do.
+        let same = now.borrow().4;
+        let took = card.read(&ours, 0, 32);
+        for (hour, answers) in [(78, false), (77, true)] {
+            now.borrow_mut().4 = hour;
+            assert_eq!(look(&ours) == ends, answers, "the hour of frame {hour}");
+            assert!(answers || look(&ours) == hits[..64 * 12], "light of another hour");
+        }
+        now.borrow_mut().4 = same;
+        // (Its counts as they were, for what follows.)
+        let up = card.buffer(&took);
+        // SAFETY: an open list; live buffers.
+        unsafe { card.list.CopyBufferRegion(&ours, 0, &up, 0, 32) };
+        card.run();
         let mut ended = 0;
         for (i, m) in met.iter().enumerate() {
             let (was, now) = (&hits[i * 12..][..12], &ends[i * 12..][..12]);

@@ -8,15 +8,19 @@ use super::super::*;
 
 mod cost;
 mod daylight;
+mod every;
 mod films;
+mod filter;
 mod held;
 mod levels;
 mod listed;
 mod nearest;
 mod nights;
+mod play;
 mod normal;
 mod recorded;
 mod rooms;
+mod round;
 mod signs;
 mod skips;
 mod steady;
@@ -276,10 +280,12 @@ fn cube(card: &Card, day: f32, ground: f32, overcast: bool) -> ID3D12Resource {
 
 /// A camera's picture of the street.
 struct Seen {
+    eye: [u32; 3],
     depth: ID3D12Resource,
     albedo: ID3D12Resource,
     stencil: ID3D12Resource,
     camera: ID3D12Resource,
+    camera_words: Vec<u32>,
     globals: ID3D12Resource,
     records: Vec<u32>,
     /// A texel of the kept colour: its light but the probes', its colour, its probe, its depth.
@@ -326,6 +332,8 @@ const TRACED: [u32; 3] = [u32::MAX, 0, 0];
 const LISTED: [u32; 3] = [u32::MAX, 1, 0];
 
 struct Bench {
+    /// Every probe's own rays in the trace's place ([`play`]).
+    every: Option<play::Play>,
     card: Card,
     way: Way,
     scene: Scene,
@@ -396,6 +404,13 @@ fn swapped(mut text: String) -> String {
     text
 }
 
+/// The word of a light as the probes' means hold it.
+fn packed(l: V3) -> u32 {
+    let most = l.iter().fold(1e-7f32, |a, b| a.max(*b));
+    let e = (most.log2().floor() as i32 + 1).max(-15);
+    let m = l.map(|v| ((v / 2f32.powi(e - 9)).round() as u32).min(511));
+    m[0] | m[1] << 9 | m[2] << 18 | ((e + 15) as u32) << 27
+}
 /// A light as the probes' means hold it, by channel.
 fn colour_of(w: u32) -> V3 {
     std::array::from_fn(|c| (w >> (9 * c) & 511) as f32 * 2f32.powi((w >> 27) as i32 - 24))
@@ -451,7 +466,8 @@ impl Bench {
         let store = way.in_play().then(|| (card.buffer(&vec![0u8; 163_840 * 64 + 512]), [card.pso(&text, s!("cache_room")), card.pso(&text, s!("cache_fill"))], consts()));
         // (No haze in the house: lit by the sky, it would light a dark room.)
         let haze = if scene.rooms.is_empty() { 0.004 } else { 0.0 };
-        Bench { card, way, scene, cube, day, haze, passes, traced, listed: None, sky, occ, frame: 1, means: vec![0.0; PROBES as usize], before: None, tint_before: None, repeat: 1, sets: 1, openings: Vec::new(), bits: 0, store, words: vec![0; PROBES as usize], unlit: 0, slots: Vec::new(), took: 0.0, steps: STEPS, ticks: 1.0, texels: None }
+        let every = (way == Way::Now && play::asked()).then(|| play::Play::new(&card));
+        Bench { every, card, way, scene, cube, day, haze, passes, traced, listed: None, sky, occ, frame: 1, means: vec![0.0; PROBES as usize], before: None, tint_before: None, repeat: 1, sets: 1, openings: Vec::new(), bits: 0, store, words: vec![0; PROBES as usize], unlit: 0, slots: Vec::new(), took: 0.0, steps: STEPS, ticks: 1.0, texels: None }
     }
 
     fn look(&self, eye: V3, yaw: f32) -> Seen {
@@ -535,7 +551,9 @@ impl Bench {
             albedo: card.texture(W, H, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 4, &albedo, false),
             stencil: card.texture(W, H, DXGI_FORMAT_R32G32_UINT, 8, &bytes32(&stencil), false),
             camera: card.input(&bytes32(&camera)),
+            camera_words: camera,
             globals: card.input(&bytes32(&globals)),
+            eye: eye.map(f32::to_bits),
             records,
             lit: std::rc::Rc::new(lit),
             tint: (!self.scene.tints.is_empty()).then(|| std::rc::Rc::new(tint)),
@@ -565,11 +583,15 @@ impl Bench {
             let z = half_bits(z).to_le_bytes();
             [l[0][0], l[0][1], l[1][0], l[1][1], l[2][0], l[2][1], z[0], z[1]]
         };
-        let lit: Vec<u8> = std::thread::scope(|s| {
+        let lit_bytes: Vec<u8> = std::thread::scope(|s| {
             let parts: Vec<_> = (0..8).map(|t| s.spawn(move || (t * had.len() / 8..(t + 1) * had.len() / 8).flat_map(texel).collect::<Vec<u8>>())).collect();
             parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
         });
-        let lit = card.texture(W / 2, H / 2, DXGI_FORMAT_R16G16B16A16_FLOAT, 8, &lit, true);
+        let lit = card.texture(W / 2, H / 2, DXGI_FORMAT_R16G16B16A16_FLOAT, 8, &lit_bytes, true);
+        // (Every probe's rays read the picture and the view of the frame before: what is kept of this one comes behind them.)
+        if let Some(e) = &mut self.every {
+            e.before = (have_history == 1).then(|| (card.read(&self.sky, 128, 60), card.texture(W / 2, H / 2, DXGI_FORMAT_R16G16B16A16_FLOAT, 8, &lit_bytes, true)));
+        }
         let image = card.texture(2048, 256, DXGI_FORMAT_R32_UINT, 4, &vec![0u8; 2048 * 256 * 4], true);
         let k = card.input(&bytes32(&[K.to_bits(), (1.0 / K).to_bits(), 0, 0]));
         let records = card.buffer(&bytes32(&seen.records));
@@ -587,7 +609,8 @@ impl Bench {
         let mut c = [0u32; CONSTANTS as usize];
         (c[0], c[2], c[3], c[4], c[5], c[6], c[7]) = (self.frame, W, H, PROBES * self.sets, PROBES, 1, 1);
         (c[8], c[9], c[10], c[11], c[12]) = (self.steps, REACH.to_bits(), W / 2, H / 2, INTERIOR_BITS);
-        c[6] = have_history;
+        // (As the pass has it: the normal light's trace reads no picture on a cut, what keeps light by its place does.)
+        c[6] = if cut && !self.way.simple() { 0 } else { have_history };
         (c[13], c[14], c[15], c[16], c[17], c[23]) = (1, 1, 1, TILE, 1, self.sets);
         let hygiene = if self.way.simple() {
             HY_JITTER | HY_OCC_QUICK | HY_REPROJECT | HY_EYE
@@ -670,7 +693,7 @@ impl Bench {
                     if [*x, *y, *z] == TRACED {
                         let list7 = l.cast::<ID3D12GraphicsCommandList7>().expect("a list with barriers");
                         let words = texels.as_ref().map_or(gpu(&card.pass.spare), gpu);
-                        self.traced.as_ref().expect("the trace").record(l, &list7, u64::from(PROBES * self.sets), words, true, || card.uav_barrier(), || ());
+                        self.traced.as_ref().expect("the trace").record(l, &list7, u64::from(PROBES * self.sets), words, 0, || card.uav_barrier(), || ());
                         card.uav_barrier();
                         continue;
                     }
@@ -716,6 +739,13 @@ impl Bench {
         self.slots = [&means, &flags].map(|b| card.read(b, 0, u64::from(PROBES * self.sets) * 4)).concat();
         self.words = self.slots[..PROBES as usize * 4].chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
         self.means = self.words.iter().map(|w| (w >> 9 & 511) as f32 * 2f32.powi((w >> 27) as i32 - 24)).collect();
+        if let Some(mut e) = self.every.take() {
+            e.resolved = resolved.filter(|_| have_history == 1);
+            let light = e.frame(self, seen, cut, &c);
+            self.every = Some(e);
+            self.means = light.iter().map(|l| l[1]).collect();
+            self.words = light.iter().map(|l| packed(*l)).collect();
+        }
     }
 
     /// A probe's light of the frame before, by channel.

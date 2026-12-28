@@ -112,7 +112,9 @@ pub(crate) use buffers::{chosen as light_buffers_chosen, tells};
 mod bodyshade;
 mod carshade;
 mod cloth;
+pub(crate) mod cutword;
 mod histfill;
+mod inject;
 mod kept;
 mod lamppics;
 pub(crate) mod means;
@@ -653,9 +655,16 @@ fn traced(views: &Views, probes: u64, flags: &Words, means: &Words) -> Result<Tr
 }
 
 /// A dispatch of `hash` (one [`replaced`] answers for) with the views of its
-/// tables: writes what it would have written and answers true, or answers
-/// false and the title's program runs.
-pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: &str, views: &Views) -> bool {
+/// tables: writes what it would have written, or what it is to read ([`Done`]).
+pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: &str, views: &Views) -> Done {
+    dispatched_as(list, state, hash, views, inject::wanted())
+}
+/// The same without the title's filter, for a frame it was fed in and could not be bound behind that: what it would have written.
+pub(crate) fn unfed(list: &HostList, state: &mut crate::draw::State, hash: &str, views: &Views) {
+    inject::told(Err("it could not be bound again"));
+    dispatched_as(list, state, hash, views, false);
+}
+fn dispatched_as(list: &HostList, state: &mut crate::draw::State, hash: &str, views: &Views, feeds: bool) -> Done {
     let _light = crate::lighting::hold();
     let plan = match plan(hash, views) {
         Ok(plan) => plan,
@@ -663,11 +672,11 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: 
             if REFUSED.fetch_add(1, Relaxed) < 4 {
                 tracing::warn!(hash, why, "screen probes: our pass not run, the title's filter is (LARP_SCREEN_PROBES=title keeps them)");
             }
-            return false;
+            return Done::Nothing;
         }
     };
-    let Some(host) = crate::host::host() else { return false };
-    let Some(pass) = pass(&host.device) else { return false };
+    let Some(host) = crate::host::host() else { return Done::Nothing };
+    let Some(pass) = pass(&host.device) else { return Done::Nothing };
     if TAKEN.fetch_add(1, Relaxed) < 2 {
         tracing::info!(hash, probes = plan.probes, "screen probes: our pass writes the filter's outputs");
     }
@@ -685,9 +694,20 @@ pub(crate) fn dispatched(list: &HostList, state: &mut crate::draw::State, hash: 
             );
         }
     }
-    record(list, state, &host.device, pass, &plan);
+    let inputs = if hash == FILTER && matches!(plan.trace, Some(Ok(_))) && feeds { Some(inject::Inputs::of(list, &host.device, views, plan.probes)) } else { None };
+    let fed = record(list, state, &host.device, pass, &plan, inputs);
     state.after_foreign(list);
-    true
+    if fed { Done::Fed } else { Done::Written }
+}
+/// What became of a dispatch of the title's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Done {
+    /// Nothing: its program runs.
+    Nothing,
+    /// Its outputs are written: its program does not run.
+    Written,
+    /// Its inputs are written: it is bound anew and runs.
+    Fed,
 }
 
 /// Our root signature, pipelines and views.
@@ -1294,8 +1314,6 @@ fn trace_gap() -> f32 {
     LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now).map_or(0.0, |l| now.duration_since(l).as_secs_f32())
 }
 
-/// A reset asked of the upscaler since the last trace ([`lit`], [`cut_reset`]).
-static CUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Makes the pass, and the sky term's pipelines, where this run uses them (`crate::ours::warm`); whether it did.
 pub(crate) fn warm(device: &ID3D12Device) -> bool {
@@ -1685,8 +1703,9 @@ unsafe fn bind(l: &ID3D12GraphicsCommandList, pass: &Pass, table: u64, views: &[
 }
 
 /// Records `plan` into `list`, between global barriers.
-fn record(list: &HostList, state: &mut crate::draw::State, device: &ID3D12Device, pass: &Pass, plan: &Plan) {
-    let Ok(list7) = list.list().cast::<ID3D12GraphicsCommandList7>() else { return };
+/// Whether the title's filter has its inputs of us (`inputs`) and is to run behind this.
+fn record(list: &HostList, state: &mut crate::draw::State, device: &ID3D12Device, pass: &Pass, plan: &Plan, inputs: Option<Result<inject::Inputs, &'static str>>) -> bool {
+    let Ok(list7) = list.list().cast::<ID3D12GraphicsCommandList7>() else { return false };
     let (cpu, table) = pass.table_for(list, device);
     let at = |k: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + (k * pass.step) as usize };
     crate::cardzones::own(list, "layer: screen probes written");
@@ -1723,12 +1742,14 @@ fn record(list: &HostList, state: &mut crate::draw::State, device: &ID3D12Device
             list.keep(&texture.texture);
         }
     }
+    let mut fed = false;
     if let Some(Ok(t)) = &plan.trace {
         barrier(&list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
-        traced_pass(list, state, device, pass, &list7, t, plan.probes, table, at);
+        fed = traced_pass(list, state, device, pass, &list7, t, plan.probes, table, at, inputs);
     }
     barrier(&list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_ALL_SHADING);
     list.keep(&pass.spare);
+    fed
 }
 
 /// Whether a ray of a probe inside a room also leaves through an opening that shows a surface outside
@@ -1748,7 +1769,8 @@ fn exit_deep() -> bool {
     *ON.get_or_init(|| switch("exit deep", "1").is_some_and(|v| v.trim() == "1"))
 }
 
-/// The placement and the trace, after the fills and the image's clear (the image's view is in the table's slot 3).
+/// The placement and the trace, after the fills and the image's clear (the image's view is in the table's slot 3). Whether the title's
+/// filter is to run behind it, over the rays that `inputs` hold then.
 #[allow(clippy::too_many_arguments)]
 fn traced_pass(
     list: &HostList,
@@ -1760,42 +1782,65 @@ fn traced_pass(
     probes: u64,
     table: u64,
     at: impl Fn(u32) -> D3D12_CPU_DESCRIPTOR_HANDLE,
-) {
+    inputs: Option<Result<inject::Inputs, &'static str>>,
+) -> bool {
+    let mut fed = false;
     // SAFETY: a live resource.
     let d = unsafe { t.depth_copy.texture.GetDesc() };
     let Some((depth_format, stencil_format)) = depth_views(d.Format) else {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| tracing::warn!(format = d.Format.0, "screen probes: the scene's depth is of a format not read; no trace"));
-        return;
+        return false;
     };
     let (width, height) = (d.Width as u32, d.Height);
     let history = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
     let history = history.as_ref().filter(|h| h.width == width.div_ceil(2) && h.height == height.div_ceil(2));
     // The first trace since the light was switched: it starts with nothing kept, and as after a cut, as the run's first does.
     let (begun, switched) = switch::began();
-    if switched {
-        switch::cleared(list, device, pass, list7);
-    }
     // A camera cut since the last trace: the colour kept is of the view before it (and lit by its probes).
     let gap = trace_gap();
     if gap > GAP_CUT {
         world::anew();
     }
-    let cut = begun || ((cut_reset() || simple::on()) && CUT.swap(false, Relaxed)) || (robust() && gap > GAP_CUT);
+    // (By the title's word in the cut's own frame, by the upscaler's alone in the one after.)
+    let word = cutword::now();
+    let told = cutword::WORD.lock().unwrap_or_else(|e| e.into_inner()).trace(word, crate::frame::current());
+    if told.own && told.drops {
+        world::anew();
+    }
+    let resets = cut_reset() || simple::on();
+    let own_frame = resets && told.own;
+    // (A clock set on: what is kept of places is of another hour too, not only what is kept of the view.)
+    let switched = switched || (own_frame && told.drops && word.is_some_and(|w| w.sun));
+    if switched {
+        switch::cleared(list, device, pass, list7);
+    }
+    let cut = begun || (resets && told.drops) || (robust() && gap > GAP_CUT);
     if cut {
-        aftercut::cut(if begun { aftercut::By::Light } else if robust() && gap > GAP_CUT { aftercut::By::Gap } else { aftercut::By::Picture });
+        let by = if begun {
+            aftercut::By::Light
+        } else if robust() && gap > GAP_CUT {
+            aftercut::By::Gap
+        } else if own_frame && word.is_some_and(|w| w.title) {
+            aftercut::By::Title
+        } else if own_frame {
+            aftercut::By::Sun
+        } else {
+            aftercut::By::Picture
+        };
+        aftercut::cut(by, word);
     }
     // The trace's camera, and whether it only reads the kept state (away from the main view).
     let eye = if crate::swrt::on() || robust() || sky::occ_wanted() || simple::on() { t.globals.as_ref().and_then(eye_of) } else { None };
     static MAIN: Mutex<MainEye> = Mutex::new(MainEye { at: None, away: 0 });
-    let hold = (robust() || simple::on()) && MAIN.lock().unwrap_or_else(|e| e.into_inner()).hold(eye, cut);
+    let hold = (robust() || simple::on()) && MAIN.lock().unwrap_or_else(|e| e.into_inner()).hold(eye, cut || own_frame);
     // The occupancy grid's window moves only when the camera's cell does: its scroll is left out otherwise.
     static OCC_WINDOW_CELL: Mutex<Option<[i64; 3]>> = Mutex::new(None);
     let cell = eye.map(|e| e.map(|c| (c / sky::OCC_CELL).floor() as i64));
     let scroll = hold || cell.is_none() || OCC_WINDOW_CELL.lock().unwrap_or_else(|e| e.into_inner()).replace(cell.unwrap_or_default()) != cell || switched;
     // What keeps light by its place reads the kept colour after a cut too (it is the cut's own frame): without it the
-    // frame had nothing to light the probes by.
-    let kept_history = history.is_some_and(|h| crate::queue::presented().saturating_sub(h.frame) <= 2);
+    // frame had nothing to light the probes by. Not where that is of before the cut, by the title's word.
+    let kept_history = !(resets && told.blind) && history.is_some_and(|h| crate::queue::presented().saturating_sub(h.frame) <= 2);
     let have_history = (!cut || simple::on()) && kept_history;
     let (history_w, history_h) = history.map_or((0, 0), |h| (h.width, h.height));
     let (tile, sets) = t.grid;
@@ -2080,13 +2125,22 @@ fn traced_pass(
     // Our own rays inside rooms come after the trace, and before it say which probes are traced.
     let own_rays = filtered.is_some() && crate::swrt::on() && !hold && !simple::on() && probes <= traced::LISTED && eye.is_some() && t.globals.is_some();
     // What they meet is lit by the title (`LARP_SWRT_LIGHT=title`): then nothing else lights the rooms.
+    if own_rays {
+        crate::swrt::eye(eye);
+        rays::at_once(list, list7);
+    }
     let titles = if own_rays { title::ready(device, pass, state) } else { None };
     let rays_step = if titles.is_some() { rays::run_titles() } else { rays::run(own_rays) };
     let rays_run = rays_step == rays::Step::Rays;
     let titles = titles.filter(|_| rays_run);
+    if cut {
+        crate::swrtevery::anew();
+    }
     if !hold {
         title::traced(titles.is_some(), simple::on());
     }
+    // Every probe's own rays, in place of the trace and of what is kept on surfaces (`crate::swrtevery`).
+    let every = if titles.is_some() { crate::swrtevery::rays_of(crate::swrtevery::wanted(), crate::swrtevery::taken_anew()) } else { None };
     if own_rays {
         title::told(titles.is_some(), state.shade_pipeline().is_some());
     }
@@ -2153,8 +2207,8 @@ fn traced_pass(
         } else {
             let words = filtered.unwrap_or(&pass.spare).GetGPUVirtualAddress();
             let wait = || barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
-            pass.trace.record(l, list7, probes, words, titles.is_none(), wait, || {
-                if rays_run {
+            pass.trace.record(l, list7, probes, words, if every.is_some() { 3 } else { usize::from(titles.is_some()) }, wait, || {
+                if rays_run && every.is_none() {
                     rays::pick(list, device, pass, list7, words, probes, before, titles.map(|t| t.0));
                 }
             });
@@ -2181,12 +2235,37 @@ fn traced_pass(
             mirror::note(globals, turn);
         }
         let constants_bytes = t.globals.as_ref().map_or(0, |g| g.len);
-        let title = titles.map(|t| title::Frame::new(t, state, &again, (of(P_MEANS), of(P_GLOBALS), turn), at(11), (probes, constants_bytes, cube.as_ref())));
-        rays::record(list, device, pass, list7, lamps, words, before, (width, height), probes, rays_step, title);
+        let inputs = inputs.filter(|_| every.is_some());
+        let title = titles.map(|t| title::Frame::new(t, state, &again, (of(P_MEANS), of(P_GLOBALS), turn), at(11), (probes, constants_bytes, cube.as_ref())).keeping(matches!(inputs, Some(Ok(_)))));
+        let lit = rays::record(list, device, pass, list7, lamps, words, before, (width, height), probes, rays_step, every, title);
+        if lit && let Some(inputs) = &inputs {
+            // The rays as they are to what the title's filter reads, which then runs in our filter's place.
+            if let (Ok(to), Some(rays)) = (inputs, every) {
+                inject::record(list, device, list7, to, t, (probes, rays.each, words));
+                again();
+                fed = true;
+            }
+            inject::told(inputs.as_ref().map(|_| ()).map_err(|why| *why));
+        }
+        if every.is_some() && !lit {
+            // Not one probe has rays then: the whole frame is traced as without them, and the next with them starts anew.
+            crate::swrtevery::anew();
+            crate::swrtevery::failed();
+            again();
+            let wait = || barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
+            wait();
+            // SAFETY: as above.
+            unsafe {
+                l.SetComputeRootUnorderedAccessView(P_WORDS, words);
+                l.SetComputeRoot32BitConstant(P_CONSTANTS, constants[C_HYGIENE as usize] & !kept::HY_ROOMS_OURS, C_HYGIENE);
+                pass.trace.record(l, list7, probes, words, 0, wait, || ());
+                l.SetComputeRoot32BitConstant(P_CONSTANTS, constants[C_HYGIENE as usize], C_HYGIENE);
+            }
+        }
     } else if crate::swrt::on() {
         rays::copies(list, list7);
     }
-    if filtered.is_some() {
+    if filtered.is_some() && !fed {
         // The filter reads every probe's texels the trace wrote.
         barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
         crate::cardzones::own(list, "layer: screen probes, filter");
@@ -2258,6 +2337,7 @@ fn traced_pass(
     }
     list.keep(&t.depth_copy.texture);
     list.keep(&pass.sky_mean);
+    fed
 }
 
 /// Steps of a ray, and how far it reaches in metres (the steps closer together near the probe).
@@ -2273,14 +2353,15 @@ pub(crate) fn lit(list: &HostList, state: &mut crate::draw::State, colour: This,
         return;
     }
     let _light = crate::lighting::hold();
+    // (Nothing, where the trace of this frame was told of the cut by the title's own word.)
+    let reset = reset && cutword::WORD.lock().unwrap_or_else(|e| e.into_inner()).picture(cutword::now(), crate::frame::current());
     if reset {
         world::anew();
     }
     if reset && (cut_reset() || simple::on()) {
-        CUT.store(true, Relaxed);
         static CUTS: AtomicU64 = AtomicU64::new(0);
-        if CUTS.fetch_add(1, Relaxed) < 4 {
-            tracing::info!("screen probes: a camera cut; the next trace reads no kept colour and drops the kept means (the set's cut reset)");
+        if CUTS.fetch_add(1, Relaxed) < 200 {
+            tracing::info!(frame = crate::frame::current(), "screen probes: a camera cut by the upscaler's reset alone; the next trace reads no kept colour and drops the kept means (the set's cut reset)");
         }
     }
     let Some(copy) = crate::resource::host_copy_made(colour) else { return };
@@ -2330,6 +2411,7 @@ pub(crate) fn lit(list: &HostList, state: &mut crate::draw::State, colour: This,
     list.keep(&history.texture);
     list.keep(&pass.spare);
     history.frame = crate::queue::presented();
+    cutword::WORD.lock().unwrap_or_else(|e| e.into_inner()).sees();
     state.after_foreign(list);
 }
 

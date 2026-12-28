@@ -51,6 +51,19 @@ pub(crate) fn drives() -> u32 {
 }
 pub(crate) const DRIVES: u32 = 1 << 31;
 
+/// `LARP_SWRT_OUTDOORS=1` (off, but on with every probe's own rays, `crate::swrtevery`, which nothing else answers outdoors): the bit beside `places::C_ENTRIES` by which our tree fills the title's cache and world probes outdoors by day as it does by night
+/// (`outdoors_filled` in `swrt_fill.hlsli`). The sun at what their rays meet is the title's own, from its cascades.
+pub(crate) fn by_day() -> u32 {
+    static WORD: OnceLock<u32> = OnceLock::new();
+    *WORD.get_or_init(|| {
+        let by_day = on() && larp_core::switch::on_or("LARP_SWRT_OUTDOORS", crate::swrtevery::wanted() != 0);
+        if by_day {
+            tracing::info!("software rays: by day too the title's world probes and cache outdoors are filled by our tree (LARP_SWRT_OUTDOORS)");
+        }
+        u32::from(by_day) << 31
+    })
+}
+
 pub(crate) mod spells;
 
 #[cfg(test)]

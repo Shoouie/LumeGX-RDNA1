@@ -10,7 +10,7 @@ pub(super) fn mean(seen: &Seen, means: &[f32]) -> f32 {
 }
 /// The way asked for in LARP_BENCH_WAY (`now`: the normal light, else the simple).
 fn way() -> Way {
-    if std::env::var("LARP_BENCH_WAY").is_ok_and(|v| v == "now") { Way::Now } else { Way::Simple }
+    if std::env::var("LARP_BENCH_WAY").is_ok_and(|v| v == "now") || play::asked() { Way::Now } else { Way::Simple }
 }
 /// The card is taken (a folder other benches look for) once the programs are compiled.
 struct Taken(Option<std::path::PathBuf>);
@@ -40,6 +40,12 @@ pub(super) fn afresh(b: &mut Bench, day: f32, scene: Scene, held: f32) {
     }
     b.sky = b.card.buffer(&words);
     b.occ = b.card.buffer(&vec![0u8; OCC_BYTES]);
+    if let Some((store, ..)) = &mut b.store {
+        *store = b.card.buffer(&vec![0u8; 163_840 * 64 + 512]);
+    }
+    if let Some(e) = &mut b.every {
+        e.afresh();
+    }
     (b.before, b.means) = (None, vec![0.0; PROBES as usize]);
     b.words = vec![0; PROBES as usize];
     // (The rays' places in their texels go by the frame: two runs that are compared begin at the same one.)

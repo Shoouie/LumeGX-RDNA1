@@ -119,6 +119,7 @@ pub mod swrtfigure;
 mod swrtstreet;
 mod lightset;
 mod swrtsun;
+mod swrtevery;
 mod swrttitle;
 mod swrtfill;
 mod swrtworld;
@@ -309,6 +310,15 @@ pub use nodevice::no_device;
 /// ([`no_device`]).
 pub fn probes_lit_here() -> bool {
     screenprobes::lights()
+}
+/// Where the title keeps its own word for a cut (`screenprobes::cutword`): whether its light's part of the frame ran, whether the frame
+/// is a cut, and the count of such frames; and the sun's direction as that light has it.
+///
+/// # Safety
+/// Two bytes, an aligned `u32` and three aligned `f32` that can be read for the whole run.
+pub unsafe fn light_cut_at(ran: usize, cut: usize, turn: usize, sun: usize) {
+    // SAFETY: the caller's.
+    unsafe { screenprobes::cutword::at(ran, cut, turn, sun) };
 }
 /// Whether the title's rays are traced: not on a card without ray tracing 1.1, nor with `LARP_RAY_QUERIES=0`. Known once
 /// the host device is ([`no_device`]); true before.

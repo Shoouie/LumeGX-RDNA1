@@ -3311,6 +3311,17 @@ pub fn frame_counters(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Tells the probes where the title keeps its own word for a cut (`LARP_LIGHT_CUT_EARLY`); nothing is hooked.
+pub fn light_cut(blake3_hex: &str, base: usize) {
+    let Some(t) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.light_cut) else {
+        tracing::info!("screen probes: a cut is known by the upscaler's reset alone, a frame late (none for this build)");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base` for the whole run: two bytes, a u32 and
+    // three f32 of its data.
+    unsafe { larp_gpu::light_cut_at(base + t.ran, base + t.cut, base + t.turn, base + t.sun) };
+}
+
 /// The image's base and the shadow choice's table, for [`local_shadows_task`].
 static LOCAL_SHADOWS: std::sync::OnceLock<(usize, larp_game::hooks::LocalShadows)> = std::sync::OnceLock::new();
 

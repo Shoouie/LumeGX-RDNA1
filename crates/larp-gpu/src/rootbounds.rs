@@ -325,7 +325,7 @@ impl Sum<'_> {
 // ---- Our programs ----
 
 /// The files our shaders are made of, by which a program's own file is known.
-const FILES: [(&str, &str); 26] = {
+const FILES: [(&str, &str); 28] = {
     macro_rules! files {
         ($($name:literal),*) => { [$(($name, include_str!($name))),*] };
     }
@@ -333,8 +333,8 @@ const FILES: [(&str, &str); 26] = {
         "screenprobes.hlsl", "screenprobes_cache.hlsli", "screenprobes_cache_trace.hlsli", "screenprobes_kept.hlsli", "screenprobes_lamppics.hlsl",
         "screenprobes_lamps.hlsli", "screenprobes_lean.hlsli", "screenprobes_means.hlsl", "screenprobes_simple.hlsl", "screenprobes_sky.hlsli",
         "screenprobes_steady.hlsli", "screenprobes_street.hlsli", "screenprobes_terms.hlsli", "swrt.hlsl", "swrt_cache.hlsli", "swrt_catch.hlsli",
-        "swrt_cloth.hlsli", "swrt_figure.hlsli", "swrt_fill.hlsli", "swrt_sun.hlsli", "swrt_title.hlsli", "swrt_world.hlsli", "mirrorlight.hlsl",
-        "bounds.hlsl", "nulltiles.hlsl", "screenprobes_bodies.hlsl"
+        "swrt_cloth.hlsli", "swrt_every.hlsli", "swrt_figure.hlsli", "swrt_fill.hlsli", "swrt_sun.hlsli", "swrt_title.hlsli", "swrt_world.hlsli", "mirrorlight.hlsl",
+        "bounds.hlsl", "nulltiles.hlsl", "screenprobes_bodies.hlsl", "screenprobes_inject.hlsl"
     )
 };
 /// What `swrt.hlsl` is built of.

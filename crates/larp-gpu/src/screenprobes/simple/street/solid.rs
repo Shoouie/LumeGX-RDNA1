@@ -11,7 +11,7 @@ const ROAD: Box3 = ([1.0, 8.0, 0.0], [5.0, 11.0, 0.2], [0.0, 0.0, 1.0]);
 
 /// The simple light, or with LARP_BENCH_WAY=now the traced one as in play without our rays.
 fn way() -> Way {
-    if std::env::var("LARP_BENCH_WAY").is_ok_and(|v| v.trim() == "now") { Way::Now } else { Way::Simple }
+    if std::env::var("LARP_BENCH_WAY").is_ok_and(|v| v.trim() == "now") || play::asked() { Way::Now } else { Way::Simple }
 }
 fn ev(a: f32, b: f32) -> f32 {
     (a.max(1e-9) / b.max(1e-9)).log2()

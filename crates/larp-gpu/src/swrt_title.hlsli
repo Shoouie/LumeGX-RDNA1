@@ -96,6 +96,7 @@ void title_walk(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     float most = tree_open(from + tree_shift(), dir), t = most;
     tree_of_person = active && cache_kind(w) == 1;
     bool met = tree_walk(gi, active && most > 0, root, from + tree_shift(), dir, false, t, face);
+    if (tree_unknown) most = t;
     // (An instance's own words: the third behind its matrix is the room.)
     uint room = met ? tree.Load(tree_own + 56) & 0x1fff : 0;
     // (A thing in no known room has the probe's: that of the nearest thing with one that its rays meet.)
@@ -115,7 +116,7 @@ void title_walk(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     }
     // (A ray that ends where the tree is not whole has no answer; one that goes all the way and meets nothing is dark too: in rooms the
     // title's sky for it, which a white record would ask for, came out worse than none, for what the tree lacks.)
-    bool left = active && !met && most >= asfloat(tree.Load(28));
+    bool left = active && tree_left(met, most);
     uint surface = met ? title_surface(face) : 0;
     uint at = (nth * 64 + gi) * TITLE_RAY;
     // (From the camera, as the title's lamps and its cache's grid are.)

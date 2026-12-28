@@ -3,8 +3,8 @@
 //! quarter of what is new at each look, a turn of up to 16 frames apart: a wall that a cut brought back had the light of an earlier view, as
 //! a dark or bright patch that went over seconds.
 //!
-//! - The cut is what the upscaler is told at the end of its frame, so it is known in the next (`traced_pass`). A look in the cut's own
-//!   frame, still by a quarter, is one from before it here.
+//! - The cut is known in its own frame by the title's word (`cutword`), else by what the upscaler is told at the end of it, in the next
+//!   (`traced_pass`): a look in the cut's own frame, still by a quarter, is then one from before it here.
 //! - Each cut begins anew: in a quick run of them a piece takes its light whole once for each it is looked at after. A sign that stays up
 //!   over some frames is one cut, that of its first ([`SAME`]).
 //! - A cut nobody tells of, and a fast turn, go over in quarters as before. One told of where there was none costs a piece one look.
@@ -39,44 +39,56 @@ pub(super) fn on() -> bool {
 /// two on file is over half a second, 25 frames and more. Four leave room for a frame or two that are not traced between them.
 const SAME: u32 = 4;
 
-/// Who told of a cut: the title's reset of the upscaler, a time without a trace, or the light switched (the run's first trace too).
-#[derive(Clone, Copy)]
+/// Who told of a cut: the title's reset of the upscaler, a time without a trace, the light switched (the run's first trace too), the
+/// title's own word before the frame's light, or a step of the sun.
+#[derive(Clone, Copy, Debug)]
 pub(super) enum By {
     Picture,
     Gap,
     Light,
+    Title,
+    Sun,
 }
 /// The last cut (its first frame, and when) and the last frame with its sign; how many there were, by who told of them first; and the most
 /// frames one's sign was up.
 pub(super) struct Cuts {
     last: Option<(u32, std::time::Instant)>,
     sign: u32,
-    by: [u32; 3],
+    by: [u32; 5],
     longest: u32,
 }
 impl Cuts {
-    pub(super) const NONE: Cuts = Cuts { last: None, sign: 0, by: [0; 3], longest: 0 };
-    pub(super) fn told(&mut self, frame: u32, now: std::time::Instant, by: By) {
-        if self.last.is_none() || frame.wrapping_sub(self.sign) > SAME {
+    pub(super) const NONE: Cuts = Cuts { last: None, sign: 0, by: [0; 5], longest: 0 };
+    /// Whether it is a new one.
+    pub(super) fn told(&mut self, frame: u32, now: std::time::Instant, by: By) -> bool {
+        let new = self.last.is_none() || frame.wrapping_sub(self.sign) > SAME;
+        if new {
             self.last = Some((frame, now));
             self.by[by as usize] += 1;
         }
         self.sign = frame;
         self.longest = self.longest.max(self.last.map_or(0, |l| frame.wrapping_sub(l.0) + 1));
+        new
     }
     /// The last cut's first frame while it counts, else 0.
     pub(super) fn counts(&self, now: std::time::Instant) -> u32 {
         self.last.filter(|l| now.saturating_duration_since(l.1) < LASTS).map_or(0, |l| l.0)
     }
     fn said(&self) -> String {
-        let [picture, gap, light] = self.by;
-        format!("Camera cuts since the start: {picture} by the picture, {gap} after a time without a trace, {light} as the light was switched; the sign was up for {} frames at most", self.longest)
+        let [picture, gap, light, title, sun] = self.by;
+        format!("Camera cuts since the start: {picture} by the picture, {gap} after a time without a trace, {light} as the light was switched, {title} by the title before its light, {sun} by a step of the sun; the sign was up for {} frames at most", self.longest)
     }
 }
 static CUTS: Mutex<Cuts> = Mutex::new(Cuts::NONE);
-/// This frame's trace begins after a cut. (Counted without the switch too, for the log.)
-pub(super) fn cut(by: By) {
-    CUTS.lock().unwrap_or_else(|e| e.into_inner()).told(crate::frame::current() as u32, std::time::Instant::now(), by);
+/// This frame's trace begins after a cut, with the title's word for the frame. (Counted without the switch too, for the log.)
+pub(super) fn cut(by: By, word: Option<cutword::Frame>) {
+    let frame = crate::frame::current();
+    if CUTS.lock().unwrap_or_else(|e| e.into_inner()).told(frame as u32, std::time::Instant::now(), by) {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Relaxed) < 200 {
+            tracing::info!(frame, ?by, turn = ?word.map(|w| w.turn), sun_step = ?word.map(|w| w.step), clock_set = cutword::hours(), "screen probes: a cut; nothing from before it lights the frame");
+        }
+    }
 }
 /// What the pieces' settling is told of it: its frame while it counts, else 0.
 pub(super) fn frame() -> u32 {
@@ -84,7 +96,7 @@ pub(super) fn frame() -> u32 {
 }
 /// For the title light's line.
 pub(super) fn said() -> String {
-    CUTS.lock().unwrap_or_else(|e| e.into_inner()).said()
+    format!("{}. {}", CUTS.lock().unwrap_or_else(|e| e.into_inner()).said(), cutword::said())
 }
 
 #[cfg(test)]
@@ -111,11 +123,11 @@ mod tests {
             cuts.told(f, after(u64::from(f - 10) * 230), By::Picture);
             assert_eq!(cuts.counts(after(3900)), 10, "{f}");
         }
-        assert_eq!((cuts.by, cuts.longest), ([0, 1, 0], 11));
+        assert_eq!((cuts.by, cuts.longest), ([0, 1, 0, 0, 0], 11));
         assert_eq!(cuts.counts(after(4000)), 0, "its seconds are from its first frame on");
         cuts.told(25, after(5000), By::Picture);
-        assert_eq!((cuts.counts(after(5000)), cuts.by, cuts.longest), (25, [1, 1, 0], 11));
-        assert!(cuts.said().contains("1 by the picture, 1 after a time without a trace, 0 as the light was switched; the sign was up for 11 frames"));
+        assert_eq!((cuts.counts(after(5000)), cuts.by, cuts.longest), (25, [1, 1, 0, 0, 0], 11));
+        assert!(cuts.said().contains("1 by the picture, 1 after a time without a trace, 0 as the light was switched, 0 by the title before its light, 0 by a step of the sun; the sign was up for 11 frames"));
     }
     #[test]
     fn its_program_stands_in_for_the_settling_alone() {

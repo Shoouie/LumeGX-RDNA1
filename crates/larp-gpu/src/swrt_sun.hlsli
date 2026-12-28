@@ -116,9 +116,11 @@ void sun_walk(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
     on = on && root != 0 && l > 1e-6 && l < 1e6;
     way *= rsqrt(max(l, 1e-6));
     float most = on ? tree_open(from, way) : 0;
-    bool open = most >= asfloat(tree.Load(28));
+    float to = most;
+    tree_still = true;
     // (Anything stops it, a curtain too.)
     bool met = tree_walk(gi, most > 0, root, from, way, true, most, face);
+    bool open = tree_left(met, to);
     if (!on) return;
     [branch] if (!sun_uncounted) {
         sun_own.InterlockedAdd(SUN_COUNTS, 1, was);

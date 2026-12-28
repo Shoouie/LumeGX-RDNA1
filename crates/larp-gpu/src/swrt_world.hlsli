@@ -40,7 +40,7 @@ static const uint WORLD_MARK = 8;
 static const uint WORLD_OUTDOORS = 44;
 #endif
 // In a ray's room: it went all the way and met nothing; and it went up.
-static const uint WORLD_OPEN = 0x10000, WORLD_UP = 0x20000;
+static const uint WORLD_OPEN = 0x10000, WORLD_UP = 0x20000, WORLD_STEEP = 0x40000;
 static const uint WORLD_SKY = 48;       // in the head: a room's rays that met the sky (`sky_above`)
 static const uint WORLD_WALLED = 52;    // in the head: probes inside walls (`inside_known`)
 static const uint WORLD_LISTED = 36, WORLD_ASKED = 40;   // counts, in the head: probes in the title's list, cells asked for (with repeats)
@@ -88,12 +88,13 @@ uint world_name(uint level, float3 at) {
     return 1u << 31 | level << 28 | (c.x & 1023) << 18 | (c.y & 1023) << 8 | (c.z & 255);
 }
 uint world_set(uint name) { return WORLD_TAGS + (((name * 0x9e3779b1u) >> 20) & (WORLD_SETS - 1)) * 32; }
-// Whether the light of cell `name` is what our rays met: the frame from which on, or 0.
-bool world_ours(uint name) {
+// Whether the light of cell `name` is what our rays met: the frame it was last lit in, or 0.
+uint world_lit(uint name) {
     uint at = world_set(name);
-    [loop] for (uint k = 0; k < 4; k++) if (world_own.Load(at + k * 8) == name) return world_own.Load(at + k * 8 + 4) != 0;
-    return false;
+    [loop] for (uint k = 0; k < 4; k++) if (world_own.Load(at + k * 8) == name) return world_own.Load(at + k * 8 + 4);
+    return 0;
 }
+bool world_ours(uint name) { return world_lit(name) != 0; }
 void world_tag(uint name, uint frame) {
     uint at = world_set(name), was;
     [loop] for (uint k = 0; k < 4; k++) {
@@ -154,14 +155,17 @@ void world_walk(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     float3 at = world_place(item.x >> 29, world_cell(item.x, level)), way = world_way(at, uint2(ray & 15, ray >> 4)), face;
     float3 from = at + asfloat(world_grid.Load3(944)) - asfloat(tree.Load3(16));
     float most = on && root != 0 ? tree_open(from, way) : 0, t = most;
+    tree_still = true;
     bool met = tree_walk(gi, most > 0, root, from, way, false, t, face);
+    if (tree_unknown) most = t;
+    met = tree_beyond(gi, met, from, way, most, t, face);
     uint room = met ? tree.Load(tree_own + 56) & 0x1fff : 0;
     uint surface = met ? title_surface(face) : 0;
     [branch] if (cloth_behind) surface = cloth_lit(surface, face, at + asfloat(world_grid.Load3(944)), ray, 16);
-    bool unknown = on && !met && most < asfloat(tree.Load(28)), numbered = met && fill_numbered(room);
+    bool unknown = on && !met && !tree_left(met, most), numbered = met && fill_numbered(room);
     uint4 tally = uint4(WaveActiveCountBits(met) | WaveActiveCountBits(met && title_from_within) << 16, WaveActiveCountBits(numbered), WaveActiveCountBits(unknown), WaveActiveMax(numbered ? ~(f32tof16(t) << 16 | room) : 0));
     if (!on) return;
-    if (!met && !unknown && most > 0) room = WORLD_OPEN | (way.z > SKY_LEAST ? WORLD_UP : 0);
+    if (!met && !unknown && most > 0) room = WORLD_OPEN | (way.z > SKY_LEAST ? WORLD_UP : 0) | (way.z > sky_steep() ? WORLD_STEEP : 0);
     world_own.Store3(WORLD_RAYS + (nth * 256 + ray) * 12, uint3(surface, room, asuint(met ? t : max(most, 0.05))));
     if (WaveIsFirstLane()) {
         uint was, to = WORLD_TALLY + nth * 16;
@@ -243,8 +247,8 @@ void world_settle(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     // Outdoors by night every one that stands where our tree reaches. (Of its room nothing is told: the title finds none.)
     uint its_level;
     uint3 its_cell = world_cell(item.x, its_level);
-    bool outdoors = !walled && asfloat(tree.Load(STREET_NIGHT)) > 0 && tally.y < 128 && tally.z <= 32 && length(world_place(item.x >> 29, its_cell)) < asfloat(tree.Load(12));
-    bool stays = same && !inside && !outdoors && (held.z < 0x10000 || (held.z & WORLD_IS_PARTLY) != 0 ? tally.z > 32 : asfloat(tree.Load(STREET_NIGHT)) > 0 && (tally.z > 32 || tally.y < 128));
+    bool outdoors = !walled && outdoors_filled && tally.y < 128 && tally.z <= 32 && length(world_place(item.x >> 29, its_cell)) < asfloat(tree.Load(12));
+    bool stays = same && !inside && !outdoors && (held.z < 0x10000 || (held.z & WORLD_IS_PARTLY) != 0 ? tally.z > 32 : outdoors_filled && (tally.z > 32 || tally.y < 128));
     bool partly = world_holds && !inside && !outdoors && !stays && !walled && tally.z <= 32 && tally.y >= (same && (held.z & WORLD_IS_PARTLY) != 0 ? WORLD_PARTLY_STAYS : WORLD_PARTLY);
     if (ray == 0) {
         world_own.Store3(FILL_ROWS + nth * 12, stays ? uint3(tile, held.zw & uint2(0xffff, ~0u)) : uint3(tile, inside ? tally.y : 0, nearest));
@@ -301,9 +305,9 @@ void world_settle(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     if (partly && !fill_numbered(r.y)) r = uint3(0xffff0000u, 0, asuint(10000.0));
 #ifdef STREET_RAYS
     if (outdoors) {
-        // What leaves the tree has met the sky, as the title's own record and distance of such a ray say it; a thing in no known room
-        // stands outdoors.
-        if ((r.y & WORLD_OPEN) != 0) r = uint3(0xffff0000u, 0, asuint(10000.0));
+        // What leaves the tree steeply has met the sky, as the title's own record and distance of such a ray say it; a thing in no known
+        // room stands outdoors.
+        if ((r.y & WORLD_OPEN) != 0) r = (r.y & WORLD_STEEP) != 0 ? uint3(0xffff0000u, 0, asuint(10000.0)) : uint3(0, 0, r.z);
         else if (r.y >= NO_ROOM) r.y = 0;
     }
 #endif
@@ -321,7 +325,7 @@ void world_settle(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         uint3 s = world_own.Load3(WORLD_RAYS + (nth * 256 + ray + 1) * 12);
         if (partly && !fill_numbered(s.y)) s = uint3(0xffff0000u, 0, asuint(10000.0));
 #ifdef STREET_RAYS
-        if (outdoors && (s.y & WORLD_OPEN) != 0) s = uint3(0xffff0000u, 0, asuint(10000.0));
+        if (outdoors && (s.y & WORLD_OPEN) != 0) s = (s.y & WORLD_STEEP) != 0 ? uint3(0xffff0000u, 0, asuint(10000.0)) : uint3(0, 0, s.z);
         else if (outdoors && s.y >= NO_ROOM) s.y = 0;
 #endif
         if (sky && (s.y & WORLD_UP) != 0) s = uint3(0xffff0000u, 0, asuint(10000.0));
@@ -359,6 +363,7 @@ uint world_word(int3 c, uint level, uint2 n) {
 }
 
 groupshared float3 world_ways[64];
+groupshared float3 world_starts[64];
 
 // Our rooms' rays, over their records before they are lit: one that goes farther than the title's own ends there (code 4).
 [numthreads(64, 1, 1)]
@@ -370,23 +375,31 @@ void world_end(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     float4 a = asfloat(world_hits.Load4(at));
     float3 b = asfloat(world_hits.Load3(at + 16)), from = a.xyz, way = float3(a.w, b.xy);
 #ifdef STREET_RAYS
-    bool street = code >= 5;
-    world_ways[gi] = code == 1 || code == 2 || street ? way : 0;
+    bool street = code >= 5 && code != 9;
+    world_ways[gi] = code == 1 || code == 2 || code == 9 || street ? way : 0;
 #else
     world_ways[gi] = code == 1 || code == 2 ? way : 0;
 #endif
+    world_starts[gi] = from;
     GroupMemoryBarrierWithGroupSync();
-    // (The probe's normal: its rays lie evenly about it.)
+    // (The probe's normal: its rays lie evenly about it. With `LARP_SWRT_EVERY` several probes share the 64, each with a start of its own.)
     float3 normal = 0;
-    [loop] for (uint i = 0; i < 64; i++) normal += world_ways[i];
+    uint rank = 0, alike = 0;
+    [loop] for (uint i = 0; i < 64; i++) {
+        if (any(world_starts[i] != from)) continue;
+        normal += world_ways[i];
+        rank += i < gi ? 1 : 0;
+        alike++;
+    }
     if (dot(normal, normal) < 1e-6) return;
     normal = normalize(normal);
     uint2 n = world_grid.Load2(0x408);
     uint levels = world_levels(n), start = world_level(from, levels);
     if (start >= levels) return;
-    // The cells about the probe, asked for as the title's own rays do.
-    if (gi < 8) {
-        int3 c = int3(floor(world_spot(from, start, n))) + int3(gi >> 2, gi >> 1 & 1, gi & 1);
+    // The cells about the probe, asked for as the title's own rays do. (Fewer rays than cells ask in turns.)
+    if (alike < 8) rank += world_frame % ((7 + alike) / alike) * alike;
+    if (rank < 8) {
+        int3 c = int3(floor(world_spot(from, start, n))) + int3(rank >> 2, rank >> 1 & 1, rank & 1);
         if (all(c >= 0) && all(c < int3(n.xx, n.y)) && dot(world_place(start, c) - from, normal) > 0) {
             uint cell = c.z + n.y * (c.y + n.x * (c.x + n.x * start));
             world_marks[cell] = WORLD_MARK;
@@ -400,7 +413,10 @@ void world_end(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     if (code != 1 && code != 2) return;
 #endif
     float size = asfloat(world_grid.Load(0x41c + start * 16)) / n.x, most = 6.928203 * size;
-    if (most >= asfloat(tree.Load(28)) || b.z <= most) return;
+    // (One that met nothing asks however long the title's would have been: past our tree there is no other answer. One that met something
+    // farther than that ends there too, but on the levels whose length our tree does not reach.)
+    bool nothing = code == 2 || code == 6;
+    if (!nothing && (most >= asfloat(tree.Load(28)) || b.z <= most)) return;
     world_count(FILL_COUNTS + 20, 1);
     // The texel the ray's way lies in: the title takes that one, unmixed.
     uint2 texel = 1 + min(uint2(world_texel(way) * 16), 15u);
@@ -422,7 +438,9 @@ void world_end(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             if (w == ~0u || (w >> 29 & 5) != 0 || its == 0 || tile >= 4096) continue;
 #endif
             float3 x = world_place(level, c), to = x - seen_from, dir = x - p;
-            if (!world_ours(world_name(level, x))) continue;
+            // (Nor one lit before the clock was set to another hour, `world::hour`: the title keeps those as they were.)
+            uint lit_in = world_lit(world_name(level, x));
+            if (lit_in == 0 || lit_in < world_anew) continue;
             float far = length(to), facing = max(dot(dir, normal) * rsqrt(max(dot(dir, dir), 1e-12)), 0);
             float2 v = world_texel(-to / max(far, 1e-6)) * 16 + 0.5;
             uint2 v0 = min(uint2(v), 16u), corner = uint2(tile & 127, tile >> 7) * 18;

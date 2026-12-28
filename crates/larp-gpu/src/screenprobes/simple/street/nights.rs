@@ -37,20 +37,30 @@ fn ev(a: f32, b: f32) -> f32 {
 fn walk(b: &mut Bench, by: V3, frames: usize, cut: bool) -> Vec<[f32; 2]> {
     // (From the same frame on, whatever was before.)
     b.frame = 1001;
+    // (`LARP_BENCH_CUT`: `early`: told in the jump's own frame; `nopicture`: told late, as in play, and the first frame has no picture.)
+    let asked = std::env::var("LARP_BENCH_CUT").unwrap_or_default();
+    let told = usize::from(asked != "early");
+    if cut && asked == "nopicture" {
+        b.before = None;
+    }
+    if cut && asked == "early" {
+        // (Its own frame does without the picture before it.)
+        b.before = None;
+    }
     (0..frames)
         .map(|i| {
             let y = -12.0 + 0.05 * i as f32;
             b.scene = moved(with_a_man(street(20.0), -1.0, y + 3.0), by);
             let him = b.scene.solids.last().expect("he is the last").clone();
             let seen = b.look(along([-1.0, y, 1.7], by, 1.0), 90.0);
-            b.go(&seen, cut && i == 1);
+            b.go(&seen, cut && i == told);
             let on: Vec<f32> = seen.at.iter().zip(&b.means).filter_map(|(a, m)| a.filter(|(p, _)| (0..3).all(|k| (him.0[k] - 0.03..him.1[k] + 0.03).contains(&p[k]))).map(|_| m * K)).collect();
             assert!(on.len() >= 3, "{} probes on him", on.len());
             [mean(&seen, &b.means), on.iter().sum::<f32>() / on.len() as f32]
         })
         .collect()
 }
-const AT: [usize; 7] = [2, 5, 10, 15, 30, 60, 90];
+const AT: [usize; 9] = [1, 2, 3, 5, 10, 15, 30, 60, 90];
 /// How far `got` is from `own`, in EV, the farthest down and the farthest up from frame `from` on, of the view and of the man alike.
 fn told(what: &str, got: &[[f32; 2]], own: &[[f32; 2]], from: usize) -> [f32; 2] {
     let off: Vec<[f32; 2]> = got.iter().zip(own).map(|(g, o)| [ev(g[0], o[0]), ev(g[1], o[1])]).collect();
@@ -65,7 +75,7 @@ fn told(what: &str, got: &[[f32; 2]], own: &[[f32; 2]], from: usize) -> [f32; 2]
 #[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored simple::street::nights"]
 fn a_walk_by_night_does_not_glow_with_a_room_seen_before() {
     let mut bad = Vec::new();
-    for way in [Way::Now, Way::Simple] {
+    for way in play::lights() {
         let mut b = Bench::of(way, DEEP, street(20.0));
         for cut in [false, true] {
             afresh(&mut b, DEEP, street(20.0), 0.0);
@@ -95,7 +105,7 @@ fn night_shop(lamp: f32) -> Scene {
 #[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored simple::street::nights"]
 fn out_of_a_lit_room_the_street_has_its_own_light() {
     let mut bad = Vec::new();
-    for way in [Way::Now, Way::Simple] {
+    for way in play::lights() {
         let mut b = Bench::of(way, DEEP, night_shop(60.0));
         for (lamp, room) in [(60.0f32, 0.0f32), (4.0, 0.0), (4.0, 4.0)] {
             afresh(&mut b, DEEP, night_shop(lamp), room);
@@ -145,7 +155,9 @@ fn outdoors(b: &Bench, seen: &Seen) -> f32 {
 #[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored simple::street::nights"]
 fn an_hour_skipped_leaves_no_day_in_the_street() {
     let mut bad = Vec::new();
-    for way in [Way::Now, Way::Simple] {
+    // (`LARP_BENCH_WAY=now`: the normal light alone; `simple`: the simple one.)
+    let asked = std::env::var("LARP_BENCH_WAY").unwrap_or_default();
+    for way in play::lights().into_iter().filter(|w| asked != if *w == Way::Now { "simple" } else { "now" }) {
         let mut b = Bench::of(way, 1.0, curtained());
         for by in [[0.0; 3], FAR_OFF] {
             for cut in [true, false] {
@@ -193,7 +205,7 @@ fn with_car_lamps(mut s: Scene) -> Scene {
 #[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored simple::street::nights"]
 fn a_street_at_rest_does_not_climb_and_goes_dark() {
     let mut bad = Vec::new();
-    for way in [Way::Now, Way::Simple] {
+    for way in play::lights() {
         let mut b = Bench::of(way, DEEP, street(20.0));
         let plain: fn(Scene) -> Scene = |s| s;
         for (what, with) in [("a lamp", plain), ("a sign", with_a_sign), ("a car's lamps", with_car_lamps)] {
@@ -221,7 +233,7 @@ fn a_street_at_rest_does_not_climb_and_goes_dark() {
 #[ignore = "needs a D3D12 device: cargo test --release -p larp-gpu --lib -- --ignored simple::street::nights"]
 fn a_sign_and_a_cars_lamps_leave_no_glow() {
     let mut bad = Vec::new();
-    for way in [Way::Now, Way::Simple] {
+    for way in play::lights() {
         let mut b = Bench::of(way, DEEP, street(20.0));
         let plain: fn(Scene) -> Scene = |s| s;
         // (The sign stays; the car has gone when the camera turns away from where it stood.)
@@ -276,7 +288,7 @@ fn before(seen: &Seen, means: &[f32], y: f32) -> f32 {
 fn a_road_by_night_is_as_bright_at_speed_as_at_rest() {
     const HZ: f32 = 30.0;
     let mut bad = Vec::new();
-    for way in [Way::Now, Way::Simple] {
+    for way in play::lights() {
         let mut b = Bench::of(way, DEEP, avenue(0.0));
         let mut own = 0.0;
         for i in 0..10 {

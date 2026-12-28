@@ -209,7 +209,7 @@ mod tests {
     fn what_comes_behind_the_titles_light_leaves_its_means() {
         let of = |text: &'static str, from: &str, to: &str| text.split_once(from).and_then(|t| t.1.split_once(to)).expect("the text").0;
         let lit = of(include_str!("../screenprobes/title.rs"), "pub(super) fn light_rays(", "\n}");
-        assert!(lit.trim_end().ends_with("SetComputeRootUnorderedAccessView(P_MEANS, f.means) };"));
+        assert!(lit.trim_end().trim_end_matches("shaded").trim_end().ends_with("SetComputeRootUnorderedAccessView(P_MEANS, f.means) };"));
         assert!(!of(include_str!("../screenprobes/rays.rs"), "fn keep(list: &HostList", "\n}").contains("P_MEANS"));
         for text in [include_str!("../swrt_cache.hlsli"), include_str!("../swrt_figure.hlsli")] {
             for name in ["means.", "hits."] {

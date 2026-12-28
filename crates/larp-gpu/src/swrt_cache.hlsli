@@ -266,13 +266,13 @@ uint cache_kind(uint3 w) {
     if (!room_at(pixel)) return 0;
     return moves_of(stencil[clamp(pixel, 0, int2(render_size()) - 1)].g) ? 1 : 2;
 }
+// Whether it is night, for the passes that see no light kept (`swrt_fill.hlsli`, `swrt_world.hlsli`): as the last picks found it, or `every_args`.
+#define STREET_NIGHT (FIGURE_AT + 28)
 #ifdef STREET_RAYS
 // The near street by night (`LARP_SWRT_STREET`, `crate::swrtstreet`): what stands outdoors within STREET_ENDS metres of the camera has
 // pieces too, lit by the same rays and the same program as a room's. Their light comes in as they have been lit often enough and goes
 // out towards the end; the rest of each ray is the light the trace gave it. Nothing in it hangs on where the player stands.
 static const uint KIND_OUTDOORS = 3;
-// Whether it is night, for the passes that see no light kept (`swrt_fill.hlsli`, `swrt_world.hlsli`): as the last picks found it.
-#define STREET_NIGHT (FIGURE_AT + 28)
 // Its own picks, apart from the rooms': the probes due, those that could have been, the frames a turn takes, those due in the last
 // frame, the camera's speed, the first of the street's in the rays' list, those picked. The picks lie amid the rooms' and what moves'.
 #define STREET_DUE (FIGURE_AT + 32)
@@ -921,7 +921,7 @@ void cache_sky(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     bool asks = sky_into != CACHE_NONE;
     float3 d = texel_direction_at(float2(gi & 7, gi >> 3) + ray_offset(p + value * 31), n), face;
     float t = asfloat(tree.Load(28));
-    bool closed = tree_walk(gi, asks, head.x, at - eye() + n * 0.01 + tree_shift(), d, true, t, face);
+    bool closed = tree_walk(gi, asks, head.x, at - eye() + n * 0.01 + tree_shift(), d, true, t, face) || tree_unknown;
     float high = smoothstep(WINDOW_SKY_LOW, WINDOW_SKY_HIGH, d.z);
     sky_ways[gi] = float4(d, asks && !closed && !curtained(at, d) ? 1 + high : 0);
     GroupMemoryBarrierWithGroupSync();

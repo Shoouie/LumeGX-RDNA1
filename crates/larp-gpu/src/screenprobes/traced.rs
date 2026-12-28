@@ -58,11 +58,11 @@ impl Traced {
     }
 
     /// The trace of `probes` probes. Its views are bound (`words` what lies at u0), and what they hold was waited for; the
-    /// caller waits for the trace. `rooms`: whether the probes in rooms are traced too, or left to who writes them behind it.
+    /// caller waits for the trace. `left`: so many of the kinds are left to who writes them behind it, rooms first.
     ///
     /// # Safety
     /// An open list with our heap, root signature and live resources bound.
-    pub(super) unsafe fn record(&self, l: &ID3D12GraphicsCommandList, list7: &ID3D12GraphicsCommandList7, probes: u64, words: u64, rooms: bool, wait: impl Fn(), pick: impl Fn()) {
+    pub(super) unsafe fn record(&self, l: &ID3D12GraphicsCommandList, list7: &ID3D12GraphicsCommandList7, probes: u64, words: u64, left: usize, wait: impl Fn(), pick: impl Fn()) {
         let by = &self.by;
         if probes > LISTED {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -86,7 +86,7 @@ impl Traced {
             l.Dispatch(1, 1, 1);
             histfill::use_list(list7, &self.args, true);
             l.SetComputeRootUnorderedAccessView(P_WORDS, words);
-            for (k, pipe) in by.traces.iter().enumerate().skip(usize::from(!rooms)) {
+            for (k, pipe) in by.traces.iter().enumerate().skip(left) {
                 l.SetPipelineState(pipe);
                 l.ExecuteIndirect(&self.dispatch, 1, &self.args, k as u64 * 12, None, 0);
             }

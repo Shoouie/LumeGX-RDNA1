@@ -49,10 +49,24 @@ uint cloth_lit(uint surface, float3 face, float3 place, uint ray, uint wide) {
 // until its rays go out again, a second or so later, and it is judged anew. (The title takes one in sixteen or eight; ours are not to the millimetre where its things are, so a quarter.)
 #define inside_known ((unused3 & 8u) != 0)
 static const float SKY_LEAST = 0;       // how far up, of 1
+// Outdoors a ray that left the tree is taken for the sky's from so steep on. A lower one meets something farther off than the tree knows: a
+// world probe has no answer for it, and a cell of the cache, for which the title has no word that says so, takes something black at the
+// end of what the tree knows (`far_wall`): it brings no light that nobody traced, and no sky under a street's roofs.
+// That is the night's: what is missing then is a lit front, and the sky gives nothing. By day the low sky is half of a street's light and
+// what stands farther off hardly any, so there the sky begins at the level. In between it goes by how far it is night, by the sky's own
+// light (`street_night`): each ray changes over at its own moment, and the light does not step at dusk.
+static const float SKY_STEEP = 0.5;
+#ifdef STREET_RAYS
+float sky_steep() { return SKY_STEEP * saturate(asfloat(tree.Load(STREET_NIGHT))); }
+#else
+float sky_steep() { return SKY_STEEP; }
+#endif
 static const uint FILL_SKY = 60;        // those rays, for the log
 bool sky_from(float3 from) { float most = asfloat(tree.Load(28)) * 0.5; return sky_above && dot(from, from) < most * most; }
 // The entries the title's buffers have (`C_ENTRIES` in `places.rs`): a tile past them is no place of theirs.
-#define title_entries unused5
+#define title_entries (unused5 & 0x7fffffffu)
+// `LARP_SWRT_OUTDOORS=1`: outdoors by day as by night, whatever else runs in the frame. Told with each of these passes.
+#define outdoors_filled ((unused5 >> 31) != 0 || asfloat(tree.Load(STREET_NIGHT)) > 0)
 // Nothing is counted for the log in this frame (`uncounted`).
 #define fill_uncounted ((unused3 & 16u) != 0)
 static const uint FILL_K = 0x00c083c5, FILL_C = 0x3c6ef35f;
@@ -92,8 +106,10 @@ float3 fill_way(float3 at, uint lane) {
 }
 bool fill_numbered(uint room) { return room != 0 && room < 0x1ffd; }
 #ifdef STREET_RAYS
-uint2 open_or(uint said, uint2 word) {
-    if ((said >> 16 & 3) == 0) return uint2(0xffff0000u, 0);
+uint far_wall(float3 way) { return 0x80000000u | title_normal(way.z < -0.1 ? float3(0, 0, 1) : normalize(float3(-way.xy, 1e-3))); }
+bool far_low(uint said) { return (said >> 16 & 3) == 0 && (said >> 20 & 1) != 0; }
+uint2 open_or(uint said, uint2 word, float3 way) {
+    if ((said >> 16 & 3) == 0) return far_low(said) ? uint2(far_wall(way), 0) : uint2(0xffff0000u, 0);
     return uint2(word.x, fill_numbered(word.y) ? word.y : 0);
 }
 #endif
@@ -149,21 +165,27 @@ void fill_walk(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     // From the tree's camera: the title's places are from this frame's.
     float3 from = at + asfloat(fill_grid.Load3(944)) - asfloat(tree.Load3(16));
     float most = on && root != 0 ? tree_open(from, way) : 0, t = most;
+    tree_still = true;
     bool met = tree_walk(gi, most > 0, root, from, way, false, t, face);
+    if (tree_unknown) most = t;
+    met = tree_beyond(gi, met, from, way, most, t, face);
     uint room = met ? tree.Load(tree_own + 56) & 0x1fff : 0;
     uint surface = met ? title_surface(face) : 0;
     [branch] if (cloth_behind) surface = cloth_lit(surface, face, at + asfloat(fill_grid.Load3(944)), gi, 8);
     fill_words[gi] = uint2(surface, room);
     fill_away[gi] = met ? t : max(most, 0.05);
-    fill_said[gi] = room | (met ? 1u << 16 : 0) | (!met && most < asfloat(tree.Load(28)) ? 1u << 17 : 0) | (way.z > SKY_LEAST ? 1u << 18 : 0) | (met && title_from_within ? 1u << 19 : 0);
+    fill_said[gi] = room | (met ? 1u << 16 : 0) | (!met && !tree_left(met, most) ? 1u << 17 : 0) | (way.z > SKY_LEAST ? 1u << 18 : 0) | (met && title_from_within ? 1u << 19 : 0) | (way.z <= sky_steep() ? 1u << 20 : 0);
     GroupMemoryBarrierWithGroupSync();
-    uint hits_all = 0, rooms = 0, unknown = 0, nearest = ~0u, skies = 0, backs = 0;
+    uint hits_all = 0, rooms = 0, unknown = 0, nearest = ~0u, skies = 0, backs = 0, walls = 0;
     [loop] for (uint i = 0; i < 64; i++) {
         uint s = fill_said[i];
         hits_all += s >> 16 & 1;
         unknown += s >> 17 & 1;
         backs += s >> 19 & 1;
         skies += (s >> 16 & 7) == 4 ? 1 : 0;
+#ifdef STREET_RAYS
+        walls += far_low(s) ? 1 : 0;
+#endif
         if ((s >> 16 & 1) != 0 && fill_numbered(s & 0x1fff)) {
             rooms++;
             nearest = min(nearest, f32tof16(fill_away[i]) << 16 | (s & 0x1fff));
@@ -174,7 +196,7 @@ void fill_walk(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     bool walled = on && inside_known && backs >= 16 && unknown <= 8, inside = on && rooms > 31 && unknown <= 8 && !walled, sky = inside && sky_from(from);
 #ifdef STREET_RAYS
     // By night one outdoors too, where the tree reaches as far as the title's own world probes are filled. (Of its room nothing is told.)
-    bool outdoors = on && !walled && rooms <= 31 && unknown <= 8 && asfloat(tree.Load(STREET_NIGHT)) > 0 && length(at) < asfloat(tree.Load(12));
+    bool outdoors = on && !walled && rooms <= 31 && unknown <= 8 && outdoors_filled && length(at) < asfloat(tree.Load(12));
 #endif
     if (gi == 0 && on) {
         fill_own.Store3(FILL_ROWS + nth * 12, uint3(tile, inside ? rooms : 0, nearest));
@@ -184,7 +206,7 @@ void fill_walk(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             fill_count(FILL_OUTDOORS, 1);
             fill_count(FILL_OUTDOORS + 4, hits_all);
             fill_count(FILL_OUTDOORS + 8, 64 - hits_all - unknown);
-            fill_counts.InterlockedAdd(tile * 4, hits_all, was);
+            fill_counts.InterlockedAdd(tile * 4, hits_all + walls, was);
         }
 #endif
         fill_count(FILL_COUNTS, 1);
@@ -231,9 +253,9 @@ void fill_walk(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         uint2 a = fill_words[gi], b = fill_words[gi + 1];
 #ifdef STREET_RAYS
         if (outdoors) {
-            // What leaves the tree has met the sky, as the title's own record of such a ray says it; a thing in no known room stands outdoors.
-            a = open_or(fill_said[gi], a);
-            b = open_or(fill_said[gi + 1], b);
+            // What leaves the tree steeply has met the sky, as the title's own record of such a ray says it; a thing in no known room stands outdoors.
+            a = open_or(fill_said[gi], a, fill_way(at, gi));
+            b = open_or(fill_said[gi + 1], b, fill_way(at, gi + 1));
         }
 #endif
         // (As the title's own record of a ray that met nothing: its program then takes its sky that way.)
@@ -247,7 +269,7 @@ void fill_walk(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     uint2 c = uint2(gi & 7, gi >> 3), corner = uint2(tile & 127, tile >> 7) * 10;
     float away = fill_away[gi];
 #ifdef STREET_RAYS
-    if (outdoors && (fill_said[gi] >> 16 & 3) == 0) away = 10000;
+    if (outdoors && (fill_said[gi] >> 16 & 3) == 0 && !far_low(fill_said[gi])) away = 10000;
 #endif
     if (sky && (fill_said[gi] >> 16 & 7) == 4) away = 10000;
     fill_far[corner + 1 + c] = away;

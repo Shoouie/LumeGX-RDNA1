@@ -199,7 +199,7 @@ pub(crate) fn gathered(list: &HostList, state: &mut State, views: &Views, args: 
         ];
         t.bind(l, Some((&pass.heap_of(table), table)), &views);
         l.SetComputeRoot32BitConstant(ROOT_CONSTANTS, crate::swrt::told_of(bytes) & !31 | sun::told() | if logged { 0 } else { crate::swrttitle::UNCOUNTED }, C_BYTES);
-        l.SetComputeRoot32BitConstant(ROOT_CONSTANTS, places::entries(&[(records.len, 384), (counts.len, 4)], 32768), places::C_ENTRIES);
+        l.SetComputeRoot32BitConstant(ROOT_CONSTANTS, places::entries(&[(records.len, 384), (counts.len, 4)], 32768) | crate::swrtstreet::by_day(), places::C_ENTRIES);
         l.SetPipelineState(&t.walk);
         // (As many groups as the title's own, of which ours need half: the shader leaves the rest.)
         l.ExecuteIndirect(&pass.trace.dispatch, 1, args.0, args.1, None, 0);
@@ -408,7 +408,8 @@ pub(super) mod tests {
         the_corner(super::super::worldcache::tests::Card::software(), small, None, None, true);
     }
     /// The same where the street has light of ours (`LARP_SWRT_STREET`): by night the cell outdoors holds what its rays met, and the sky
-    /// where they left; it has no room, and by day it stays the title's.
+    /// where they left; it has no room, and by day it stays the title's, unless
+    /// it is asked for then too (`LARP_SWRT_OUTDOORS`; here a night below 0).
     #[test]
     fn a_cell_outdoors_is_filled_by_night() {
         let _one = crate::softdevice::one();
@@ -417,10 +418,44 @@ pub(super) mod tests {
             eprintln!("built without a dxc; skipped");
             return;
         }
-        for night in [1.0, 0.0] {
+        // (And at dusk, where the sky begins half as steep.)
+        for night in [1.0, 0.5, 0.0, -1.0] {
             the_corner(super::super::worldcache::tests::Card::software(), small, Some(night), None, false);
             the_corner(super::super::worldcache::tests::Card::software(), small, Some(night), None, true);
         }
+    }
+    /// What stands in the title's cells for long is made as if no vehicle were there: a car that parked and has left leaves no trace, and what
+    /// was behind it is known all the while. The two boxes of the house as vehicles, in rooms and outdoors, against the house without them.
+    #[test]
+    fn a_parked_car_leaves_nothing_in_the_cells() {
+        let _one = crate::softdevice::one();
+        let small: [[&[u8]; 4]; 2] = [include_bytes!(concat!(env!("OUT_DIR"), "/fill_walk_small.dxil")).as_slice(), include_bytes!(concat!(env!("OUT_DIR"), "/fill_walk_street_small.dxil")).as_slice()].map(|w| [w, CODE[1], CODE[1], CODE[3]]);
+        if small[0][0].is_empty() {
+            eprintln!("built without a dxc; skipped");
+            return;
+        }
+        the_corner_with(super::super::worldcache::tests::Card::software(), small[0], None, None, false, true, false);
+        the_corner_with(super::super::worldcache::tests::Card::software(), small[1], Some(1.0), None, false, true, false);
+    }
+
+    #[test]
+    #[ignore = "runs on the default device: cargo test --release -p larp-gpu --lib the_cards_cells_see -- --ignored --nocapture"]
+    fn the_cards_cells_see_what_stands_farther_off() {
+        for night in [1.0, 0.5, -1.0] {
+            the_corner_with(super::super::worldcache::tests::Card::new(), STREET, Some(night), None, false, false, true);
+        }
+    }
+    /// A ray that leaves the tree goes on to what stands farther off, and where that ends it is as it was at the tree's end.
+    #[test]
+    fn a_cell_outdoors_sees_what_stands_farther_off() {
+        let _one = crate::softdevice::one();
+        let small: [&[u8]; 4] = [include_bytes!(concat!(env!("OUT_DIR"), "/fill_walk_street_small.dxil")), CODE[1], CODE[1], CODE[3]];
+        if small[0].is_empty() {
+            eprintln!("built without a dxc; skipped");
+            return;
+        }
+        the_corner_with(super::super::worldcache::tests::Card::software(), small, Some(1.0), None, false, false, true);
+        the_corner_with(super::super::worldcache::tests::Card::software(), small, Some(-1.0), None, false, false, true);
     }
     /// One of the rooms without its ceiling: with `LARP_SWRT_DAYLIGHT` a ray that leaves there has met the title's sky, and the title
     /// is told to take the cells' own bytes for the sun; without it the ray is dark.
@@ -488,6 +523,10 @@ pub(super) mod tests {
 
     /// The tree of `house`, which lies about a camera at `eye`, for one of its own at `about`: the top level's place first, as in play.
     pub(in crate::screenprobes) fn a_tree(house: &[Vec<Triangle>], eye: [f32; 3], about: [f32; 3]) -> Vec<u32> {
+        a_tree_with(house, eye, about, false)
+    }
+    /// `cars`: its two boxes are vehicles.
+    fn a_tree_with(house: &[Vec<Triangle>], eye: [f32; 3], about: [f32; 3], cars: bool) -> Vec<u32> {
         let (mut all, mut instances) = (vec![0u32; crate::swrt::TOP_BYTES as usize / 4], Vec::new());
         // (The second thing is of cloth: a third of the light goes through, whatever its triangles' geometry. The third is of walls with
         // one side, which nothing asks but `LARP_SWRT_INSIDE`.)
@@ -497,7 +536,7 @@ pub(super) mod tests {
             let moved: Vec<Triangle> = part.iter().map(|t| t.map(|p| std::array::from_fn(|k| p[k] + eye[k] - about[k]))).collect();
             let mut w = tree::structure(&moved, true).expect("a tree");
             let root = w.placed(all.len() as u64 * 4);
-            instances.push(Instance { bounds: w.bounds, into: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], root, room, run: if k == 1 || k == 2 { crate::swrt::RUNS_AT as u32 + 1024 * (k as u32 - 1) } else { 0 }, person: false });
+            instances.push(Instance { bounds: w.bounds, into: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], root, room, run: if k == 1 || k == 2 { crate::swrt::RUNS_AT as u32 + 1024 * (k as u32 - 1) } else { 0 }, person: false, car: cars && k >= 3 });
             all.extend(w.words);
             all.resize(all.len().next_multiple_of(64), 0);
         }
@@ -561,13 +600,40 @@ pub(super) mod tests {
     }
 
     fn the_corner(card: super::super::worldcache::tests::Card, code: [&'static [u8]; 4], street: Option<f32>, open: Option<bool>, walls: bool) {
+        the_corner_with(card, code, street, open, walls, false, false);
+    }
+    /// `cars`: the boxes are vehicles, and the cells are to be as if there were none. `ring`: four walls stand 40 m about the house (`swrt/ring.rs`).
+    fn the_corner_with(card: super::super::worldcache::tests::Card, code: [&'static [u8]; 4], street: Option<f32>, open: Option<bool>, walls: bool, cars: bool, ring: bool) {
         // (`walls`: the cell inside the closed box is told to be so, by its walls' backs.)
         let (eye, about) = ([100.0f32, 200.0, 10.0], [100.25f32, 199.75, 10.125]);
         // (`open`: whether what leaves it is the sky's.)
         let (house, sky) = (if open.is_some() { open_house() } else { house() }, open == Some(true));
-        let all = a_tree(&house, eye, about);
-        let all = if let Some(night) = street { by_night(all, night) } else { all };
-        let night = street.is_some_and(|n| n > 0.0);
+        let mut all = a_tree_with(&house, eye, about, cars);
+        let mut yard = Vec::new();
+        if ring {
+            let corner = |k: usize, z: f32| -> [f32; 3] { [[-40.0, 40.0, 40.0, -40.0][k % 4], [-40.0, -40.0, 40.0, 40.0][k % 4], z] };
+            yard = (0..4).flat_map(|k| [[corner(k, -30.0), corner(k + 1, -30.0), corner(k + 1, 30.0)], [corner(k, -30.0), corner(k + 1, 30.0), corner(k, 30.0)]]).collect::<Vec<Triangle>>();
+            // (About another camera than the tree is.)
+            let from = [about[0] + 3.0, about[1] - 1.0, about[2]];
+            let moved: Vec<Triangle> = yard.iter().map(|t| t.map(|p| std::array::from_fn(|k| p[k] + eye[k] - from[k]))).collect();
+            let mut put = |mut w: tree::Words| -> u32 {
+                let (at, root) = (all.len() - 65536 - 128, w.placed((all.len() as u64 - 65536 - 128) * 4));
+                all.splice(at..at, w.words);
+                all.resize(all.len().next_multiple_of(64), 0);
+                root
+            };
+            let (w, one) = (tree::structure(&moved, true).expect("a tree"), [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+            let bounds = w.bounds;
+            let root = put(w);
+            let root = put(tree::top(&[Instance { bounds, into: one, root, room: 0, run: 0, person: false, car: false }]).expect("a top level"));
+            all[655_296 / 4..][..8].copy_from_slice(&tree::header(root, 8, 1, from, 64.0));
+        }
+        let house: Vec<Vec<Triangle>> = house.into_iter().enumerate().map(|(k, part)| if cars && k >= 3 { Vec::new() } else { part }).collect();
+        let all = if let Some(night) = street { by_night(all, night.max(0.0)) } else { all };
+        // (The sky begins the lower the less it is night: by day at the level.)
+        let steep = 0.5 * street.unwrap_or(1.0).max(0.0);
+        let night = street.is_some_and(|n| n != 0.0);
+        let by_day = if street.is_some_and(|n| n < 0.0) { 1 << 31 } else { 0 };
 
         // The title's grid: one level of 8 x 8 x 4 cells of 1.5 x 1.5 x 1 m, and its list: in either room, behind the wall, outdoors.
         let mut grid = vec![0u32; 0x734 / 4];
@@ -617,7 +683,7 @@ pub(super) mod tests {
                 ];
                 t.bind(&card.list, Some((&card.pass.heap_of(table), table)), &views);
                 card.list.SetComputeRoot32BitConstant(ROOT_CONSTANTS, all.len() as u32 * 4 | if sky { 7 } else { 0 } | if walls { 8 } else { 0 } | quiet.get(), C_BYTES);
-                card.list.SetComputeRoot32BitConstant(ROOT_CONSTANTS, entries.get(), places::C_ENTRIES);
+                card.list.SetComputeRoot32BitConstant(ROOT_CONSTANTS, entries.get() | by_day, places::C_ENTRIES);
                 card.list.SetPipelineState(pso);
                 card.list.Dispatch(groups, 1, 1);
             }
@@ -658,20 +724,28 @@ pub(super) mod tests {
             if n == 3 {
                 assert!(rays.iter().filter(|r| r.0.is_finite() && numbered(r.1)).count() <= 31, "outdoors less than half of what is seen is of rooms");
                 if night {
-                    let mut sky = 0;
+                    let (mut sky, mut low, mut yards) = (0, 0, 0);
+                    // (From the ring's camera.)
+                    let farther = |t: f32, i: usize| -> [f32; 3] { std::array::from_fn(|k| from[k] + way(i)[k] * t - [3.25, -1.25, 0.125][k]) };
                     for (i, &(t, k)) in rays.iter().enumerate() {
                         let r = &records[tile as usize * 384 + i * 6..][..6];
                         let got = texel(tile, 1 + i % 8, 1 + i / 8);
                         if t.is_finite() {
                             assert!((got - t).abs() < 0.003 + 0.002 * t && r[3] & 0x80 != 0, "outdoors, ray {i}: {got} m of {t}");
                             assert_eq!(u32::from(r[4] & 63) | u32::from(r[5]) << 6, if k >= 3 { 0 } else { SIDES[k] }, "outdoors, ray {i}");
+                        } else if let Some(t) = yard.iter().filter_map(|t| trees::meets(from, way(i), t)).min_by(f32::total_cmp).filter(|&t| trees::dot(farther(t, i), farther(t, i)) < 64.0 * 64.0) {
+                            assert!((got - t).abs() < 0.003 + 0.002 * t && r[3] == 0xA9 && r[4..] == [0, 0], "outdoors, ray {i} goes on to a wall farther off: {got} m of {t}, {r:?}");
+                            yards += 1;
                         } else {
                             sky += 1;
-                            assert!(got > 9900.0 && r == [0, 0, 0xFF, 0xFF, 0, 0], "outdoors, ray {i} meets the sky: {got} {r:?}");
+                            // (Steep it meets the sky; low it may meet a house farther off: a plain wall where the tree ends.)
+                            low += u32::from(way(i)[2] <= steep);
+                            let is = if way(i)[2] > steep { got > 9900.0 && r == [0, 0, 0xFF, 0xFF, 0, 0] } else { (if ring { 58.0..70.0 } else { 17.0..24.1 }).contains(&got) && (r[2], r[3]) == (0, 0x80) && r[4..] == [0, 0] };
+                            assert!(is, "outdoors, ray {i} leaves the tree: {got} {r:?}");
                         }
                     }
-                    assert!((16..60).contains(&sky), "{sky} of 64 leave the house");
-                    assert_eq!(words(&counts, 4)[tile as usize], 64 - sky, "its hits are counted for the title's light");
+                    assert!((16..60).contains(&(sky + yards)) && (yards > 12) == ring, "{sky} of 64 leave the house, {yards} meet what is farther off");
+                    assert_eq!(words(&counts, 4)[tile as usize], 64 - sky + low, "its hits are counted for the title's light");
                     assert_eq!((rooms[tile as usize], nearest[tile as usize]), (0, u32::MAX), "outdoors has no room");
                     assert_eq!(words(&own, 15)[12..], [1, 64 - sky, sky]);
                     continue;
@@ -696,7 +770,7 @@ pub(super) mod tests {
                 if t.is_infinite() {
                     left += 1;
                     assert!(open.is_some() && way(i)[2] > 0.0, "cell {n}, ray {i} leaves a closed house");
-                    let is = if sky { got > 9900.0 && r == [0, 0, 0xFF, 0xFF, 0, 0] } else { (got - 24.0).abs() < 0.1 && r == [0; 6] };
+                    let is = if sky { got > 9900.0 && r == [0, 0, 0xFF, 0xFF, 0, 0] } else { (17.0..24.1).contains(&got) && r == [0; 6] };
                     assert!(is, "cell {n}, ray {i} leaves upwards: {got} {r:?}");
                     continue;
                 }
@@ -730,7 +804,7 @@ pub(super) mod tests {
         }
         assert!(met_in[0][1] > 0 && met_in[1][0] > 0, "round the corner, either way");
         assert!(met_in[0][2] == 0 && met_in[1][2] == 0 && met_in[2] == [0, 0, if walls { 0 } else { 64 }, 0, 0], "through no wall");
-        assert!(met_in[0][3] > 0 && met_in[0][4] > 0, "both boxes are seen");
+        assert!(cars || (met_in[0][3] > 0 && met_in[0][4] > 0), "both boxes are seen");
         assert_eq!(words(&told, 64)[0x54 / 4], if sky { 0x1050_08E7 } else { 0x0050_08E7 });
         assert_eq!(left > 8, open.is_some(), "{left} rays leave");
         let marks = card.read(&marks, 0, 256);

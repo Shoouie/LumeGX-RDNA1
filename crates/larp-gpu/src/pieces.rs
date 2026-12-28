@@ -1948,7 +1948,7 @@ pub(crate) mod source_tests {
                 id,
                 slot: u32::MAX,
                 offset: 0,
-                len: UNIT,
+                len: UNIT.max(memory.len() as u64),
                 system,
                 used: memory.len(),
                 object: 0,

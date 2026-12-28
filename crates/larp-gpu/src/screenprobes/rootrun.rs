@@ -391,8 +391,8 @@ fn frame(t: &Titles, state: &mut crate::draw::State, sent: &[(ID3D12Resource, u6
     if watched("cached") || worldcache::on() {
         worldcache::noted("", t.of("cached"));
     }
-    assert!(dispatched(&list, state, INJECT, t.of(INJECT)), "ours stands for the title's");
-    assert!(dispatched(&list, state, FILTER, t.of(FILTER)), "ours stands for the title's");
+    assert!(dispatched(&list, state, INJECT, t.of(INJECT)) == Done::Written, "ours stands for the title's");
+    assert!(dispatched(&list, state, FILTER, t.of(FILTER)) == Done::Written, "ours stands for the title's");
     if body_shade_wanted(RESOLVE) {
         light[0] = body_shade_before(&list, t.of("history"));
     }
@@ -616,6 +616,7 @@ const ELSEWHERE: &[(&str, &str)] = &[
     ("mirror_room/ask mirror_room/fill mirror_room/number mirror_room/pick mirror_room/settle mirror_room/turned mirror_room/vote", "the tests of `mirrorroom`: they stand in the title's own tables of a mirror"),
     ("score/copy score/grid score/texel", "no test but those started by hand; off for players: a comparison in the log (`LARP_LIGHT_SCORE`)"),
     ("light_around/main", "the tests of `crate::ambient`, all of its texts; on for players on every card without ray queries"),
+    ("every_args every_walk every_take every_keep", "`rays::tests::every_probe_has_the_light_of_its_own_rays`, at every number of rays; off for players (`LARP_SWRT_EVERY`)"),
     ("swrt_rays none", "the tests' own: rays asked for, and what stands for the title's program"),
 ];
 

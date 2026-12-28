@@ -140,7 +140,7 @@ fn same(what: &str, boxes: &[Box3]) {
 #[test]
 fn the_occupied_bins_alone_give_the_same_tree() {
     let mut d = Draw(2463534242);
-    for n in (2..40).chain([63, 64, 65, 100, 257, 1000, 3000]) {
+    for n in (2..40).chain([63, 64, 65, 100, 257, 1000, 3000, 14_000]) {
         // (Few items often: most of the nodes of any tree.)
         for _ in 0..if n < 40 { 40 } else { 3 } {
             let mut of = |f: &mut dyn FnMut(&mut Draw, usize) -> Box3| -> Vec<Box3> { (0..n).map(|i| f(&mut d, i)).collect() };

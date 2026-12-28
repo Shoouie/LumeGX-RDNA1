@@ -7,7 +7,8 @@
 //! where it is asked for (`LARP_SWRT_NUMBERS`), one word stands behind a leaf's corners (so at 36 bytes a triangle, 48 for two that
 //! share an edge): a byte for each of its triangles, the lowest first, with its geometry's number in the title's build and one
 //! more, 0 for one past 254;
-//! an instance is the 3x4 way from the world into its structure, the structure's word and the instance's number.
+//! an instance is the 3x4 way from the world into its structure, the structure's word and the instance's number. Without a structure (0)
+//! it is a thing that is not built yet: the low corner of its box in the way's first row, the high one in its second.
 
 /// The unit a word counts in.
 pub(crate) const UNIT: u32 = 16;
@@ -22,6 +23,8 @@ const LEAF: usize = 4;
 /// stack).
 const BINS: usize = 16;
 const DEEP: u32 = 24;
+/// Both sides of a split with so many items are built beside each other.
+const APART: usize = 6000;
 
 pub(crate) type V = [f32; 3];
 pub(crate) type Triangle = [V; 3];
@@ -39,14 +42,15 @@ impl Box3 {
 
     pub(crate) fn add(&mut self, p: V) {
         for k in 0..3 {
-            self.lo[k] = self.lo[k].min(p[k]);
-            self.hi[k] = self.hi[k].max(p[k]);
+            // (Written out, which is one instruction each; what is no number is passed by, as by `min` and `max`.)
+            self.lo[k] = if p[k] < self.lo[k] { p[k] } else { self.lo[k] };
+            self.hi[k] = if p[k] > self.hi[k] { p[k] } else { self.hi[k] };
         }
     }
     fn join(&mut self, b: &Box3) {
         for k in 0..3 {
-            self.lo[k] = self.lo[k].min(b.lo[k]);
-            self.hi[k] = self.hi[k].max(b.hi[k]);
+            self.lo[k] = if b.lo[k] < self.lo[k] { b.lo[k] } else { self.lo[k] };
+            self.hi[k] = if b.hi[k] > self.hi[k] { b.hi[k] } else { self.hi[k] };
         }
     }
     fn area(&self) -> f32 {
@@ -137,18 +141,25 @@ impl Split<'_> {
         // The cheapest of the bins' borders: the areas by what they hold.
         let mut best: Option<(f32, usize, usize)> = None;
         if depth < DEEP {
-            for axis in (0..3).filter(|&k| mids.hi[k] > mids.lo[k]) {
-                let mut held = [(Box3::NONE, 0u32); BINS];
-                // (The bins that hold anything, a bit each: most nodes have few items, and a border after an empty bin is the one before it.)
-                let mut used = 0u32;
-                for &i in order.iter() {
-                    let x = &self.boxes[i as usize];
-                    let k = bin(x, axis);
-                    used |= 1 << k;
-                    let h = &mut held[k];
-                    h.0.join(x);
-                    h.1 += 1;
+            // (All three axes in one run over the items, which lie all over the memory. The bins that hold anything, a bit each: most nodes
+            // have few items, and a border after an empty bin is the one before it.)
+            let wide: [bool; 3] = std::array::from_fn(|k| mids.hi[k] > mids.lo[k]);
+            let mut all_held = [[(Box3::NONE, 0u32); BINS]; 3];
+            let mut all_used = [0u32; 3];
+            for &i in order.iter() {
+                let x = &self.boxes[i as usize];
+                for axis in 0..3 {
+                    if wide[axis] {
+                        let k = bin(x, axis);
+                        all_used[axis] |= 1 << k;
+                        let h = &mut all_held[axis][k];
+                        h.0.join(x);
+                        h.1 += 1;
+                    }
                 }
+            }
+            for axis in (0..3).filter(|&k| wide[k]) {
+                let (held, used) = (&all_held[axis], all_used[axis]);
                 let mut right = [(0.0f32, 0u32); BINS];
                 let (mut all, mut n) = (Box3::NONE, 0);
                 let mut rest = used & (used - 1);
@@ -195,8 +206,28 @@ impl Split<'_> {
             order.select_nth_unstable_by(at, |&a, &c| boxes[a as usize].mid(axis).total_cmp(&boxes[c as usize].mid(axis)));
         }
         let (l, r) = order.split_at_mut(at);
-        let left = self.over(l, first, depth + 1);
-        let right = self.over(r, first + at as u32, depth + 1);
+        let (left, right) = if l.len().min(r.len()) >= APART && depth < 4 {
+            // A large part goes to a thread of its own; the nodes then lie as if one had come after the other.
+            let (boxes, most, second) = (self.boxes, self.most, first + at as u32);
+            let part = |order: &mut [u32], first: u32| {
+                let mut s = Split { boxes, nodes: Vec::with_capacity(order.len()), most };
+                s.over(order, first, depth + 1);
+                s.nodes
+            };
+            let (l, r) = std::thread::scope(|s| {
+                let other = s.spawn(|| part(l, first));
+                let r = part(r, second);
+                (other.join().unwrap_or_else(|e| std::panic::resume_unwind(e)), r)
+            });
+            let mut put = |part: Vec<Two>| {
+                let from = self.nodes.len() as u32;
+                self.nodes.extend(part.into_iter().map(|t| if t.leaf { t } else { Two { a: t.a + from, n: t.n + from, ..t } }));
+                from
+            };
+            (put(l), put(r))
+        } else {
+            (self.over(l, first, depth + 1), self.over(r, first + at as u32, depth + 1))
+        };
         let node = &mut self.nodes[me as usize];
         (node.a, node.n, node.leaf) = (left, right, false);
         me
@@ -221,6 +252,26 @@ impl Words {
         }
         self.root += by;
         self.root
+    }
+    /// The same behind a node of its own that holds this tree and `other`, whose places are where they lie: the words
+    /// from `at` on, and that node's.
+    pub(crate) fn beside(&mut self, other: Option<(u32, Box3)>, at: u64) -> (Vec<u32>, u32) {
+        let mine = self.placed(at + NODE as u64 * 4);
+        let mut out = vec![0u32; NODE];
+        for (k, (word, b)) in std::iter::once((mine, self.bounds)).chain(other).enumerate() {
+            out[k] = word;
+            wider(&b, &mut out[4 + 6 * k..][..6]);
+        }
+        out.append(&mut self.words);
+        (out, ((at / u64::from(UNIT)) as u32) << 3 | BOXES)
+    }
+}
+
+/// A node's box of `b`, a hair wider than what it holds: the walk's sums round.
+fn wider(b: &Box3, out: &mut [u32]) {
+    for c in 0..3 {
+        let pad = 1e-6 * b.lo[c].abs().max(b.hi[c].abs()) + 1e-6;
+        (out[c], out[3 + c]) = ((b.lo[c] - pad).to_bits(), (b.hi[c] + pad).to_bits());
     }
 }
 
@@ -247,12 +298,7 @@ fn folded(nodes: &[Two], leaf: &mut dyn FnMut(&mut Vec<u32>, u32, u32) -> u32) -
             let word = if x.leaf { leaf(out, x.a, x.n) } else { node(nodes, kid, out, links, leaf) };
             out[at + k] = word;
             links.push((at + k) as u32);
-            for c in 0..3 {
-                // (A hair wider than what it holds: the walk's sums round.)
-                let pad = 1e-6 * x.b.lo[c].abs().max(x.b.hi[c].abs()) + 1e-6;
-                out[at + 4 + 6 * k + c] = (x.b.lo[c] - pad).to_bits();
-                out[at + 7 + 6 * k + c] = (x.b.hi[c] + pad).to_bits();
-            }
+            wider(&x.b, &mut out[at + 4 + 6 * k..][..6]);
         }
         ((at / 4) as u32) << 3 | BOXES
     }
@@ -333,10 +379,15 @@ pub(crate) struct Instance {
     pub(crate) run: u32,
     /// A person or an animal ([`PERSON`]).
     pub(crate) person: bool,
+    /// A vehicle ([`CAR`]).
+    pub(crate) car: bool,
 }
 /// The bit of an instance's number that says so: a ray that starts on somebody, or in the air about them, leaves out such an instance
 /// about its start, as the shape is not where their skin is.
 pub(crate) const PERSON: u32 = 1 << 31;
+/// The same of a vehicle: a ray that starts on something that moves does not meet its shape from behind right at its start (`tree_least` in
+/// `swrt.hlsl`), as that is coarser here than what is seen.
+pub(crate) const CAR: u32 = 1 << 30;
 
 /// The tree over `instances`; `None` without any.
 pub(crate) fn top(instances: &[Instance]) -> Option<Words> {
@@ -348,8 +399,10 @@ pub(crate) fn top(instances: &[Instance]) -> Option<Words> {
     let (words, links, root) = folded(&nodes, &mut |out, first, _| {
         let at = out.len();
         let i = &instances[order[first as usize] as usize];
-        out.extend(i.into.iter().map(|v| v.to_bits()));
-        out.extend([i.root, order[first as usize] | if i.person { PERSON } else { 0 }, i.room, i.run]);
+        let b = &i.bounds;
+        let box_alone = [b.lo[0], b.lo[1], b.lo[2], 0.0, b.hi[0], b.hi[1], b.hi[2], 0.0, 0.0, 0.0, 0.0, 0.0];
+        out.extend(if i.root == 0 { &box_alone } else { &i.into }.iter().map(|v| v.to_bits()));
+        out.extend([i.root, order[first as usize] | if i.person { PERSON } else { 0 } | if i.car { CAR } else { 0 }, i.room, i.run]);
         ((at / 4) as u32) << 3 | INSTANCE
     });
     Some(Words { words, links, root, bounds: nodes[0].b })
@@ -420,7 +473,9 @@ pub(crate) mod tests {
                     for k in [3, 7, 11] {
                         turn[k] = 0.0;
                     }
-                    left.push((all[at + 12], carried(&m, o), carried(&turn, d)));
+                    if all[at + 12] != 0 {
+                        left.push((all[at + 12], carried(&m, o), carried(&turn, d)));
+                    }
                 }
                 n => {
                     for i in 0..=(if n == PAIR { 1 } else { n as usize }) {
@@ -515,7 +570,7 @@ pub(crate) mod tests {
             let to = if i == 0 { [0.0; 3] } else { [c.next(-3.0, 3.0), c.next(-4.0, 4.0), c.next(-1.2, 0.8)] };
             let way: Way = [cos * big, -sin * big, 0.0, to[0], sin * big, cos * big, 0.0, to[1], 0.0, 0.0, big, to[2]];
             world.extend(structures[s].iter().map(|t| t.map(|p| carried(&way, p))));
-            instances.push(Instance { bounds: made[s].1.carried(&way), into: inverse(&way).expect("a way back"), root: made[s].0, room: 100 + i as u32, run: 0, person: i % 2 == 1 });
+            instances.push(Instance { bounds: made[s].1.carried(&way), into: inverse(&way).expect("a way back"), root: made[s].0, room: 100 + i as u32, run: 0, person: i % 2 == 1, car: false });
         }
         let mut t = top(&instances).expect("a top level");
         let root = t.placed(super::super::TOP_AT);

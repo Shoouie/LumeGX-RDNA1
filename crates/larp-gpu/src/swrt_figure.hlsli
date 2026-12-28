@@ -111,7 +111,7 @@ bool figure_sees(uint lane, bool on, float3 from, float3 to) {
     bool whole = far <= 0.02 || tree_open(start, along) >= most;
     tree_of_person = true;
     bool closed = tree_walk(lane, on && whole && root != 0 && far > 0.02, root, start, along, true, most, unused_face);
-    return on && whole && !closed;
+    return on && whole && !closed && !tree_unknown;
 }
 
 // 1. The place of each probe on what moves: a thread a probe, twice over. The second time is for those whose place another thread

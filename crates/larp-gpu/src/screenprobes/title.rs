@@ -30,6 +30,7 @@ static STREET: [(usize, &[u8]); 7] = [
     (6, include_bytes!(concat!(env!("OUT_DIR"), "/cache_add_street.dxil"))),
     (7, include_bytes!(concat!(env!("OUT_DIR"), "/cache_settle_street.dxil"))),
 ];
+static EVERY: [&[u8]; 4] = [include_bytes!(concat!(env!("OUT_DIR"), "/every_args.dxil")), include_bytes!(concat!(env!("OUT_DIR"), "/every_walk.dxil")), include_bytes!(concat!(env!("OUT_DIR"), "/every_take.dxil")), include_bytes!(concat!(env!("OUT_DIR"), "/every_keep.dxil"))];
 static STREET_LISTS: [&[u8]; 2] = [include_bytes!(concat!(env!("OUT_DIR"), "/cache_list_street.dxil")), include_bytes!(concat!(env!("OUT_DIR"), "/cache_list_places_street.dxil"))];
 pub(super) fn code(k: usize, street: bool) -> &'static [u8] {
     if k == rayweight::OF && rayweight::on() {
@@ -62,6 +63,8 @@ const HEIGHT: u32 = PROBES / 128 * 10;
 const NO_WATER: u16 = 0xE3D0;
 pub(super) const READ: (D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS) = (D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
 
+/// The root constant that says how many rays a probe has (`count`).
+const C_COUNT: u32 = 1;
 /// The entries of the program's own table that [`Passes::views`] names views of ours at.
 const OWN_VIEWS: [u32; 5] = [0, 3, 7, 12, 13];
 
@@ -77,6 +80,9 @@ pub(super) struct Passes {
     pub(super) settle: ID3D12PipelineState,
     pub(super) figure_add: ID3D12PipelineState,
     pub(super) figure_settle: ID3D12PipelineState,
+    /// Those of every probe's own rays (`crate::swrtevery`): the tiles' dispatch, the walk, what they got, and
+    /// the same for the title's filter ([`inject`]).
+    pub(super) every: Option<[ID3D12PipelineState; 4]>,
     /// The rays' list where the street's probes are in it, without and with places for what moves.
     pub(super) lists: Option<[ID3D12PipelineState; 2]>,
     hits: ID3D12Resource,
@@ -129,6 +135,7 @@ impl Passes {
             figure_add: made(8)?,
             figure_settle: made(9)?,
             lists: if street { Some([of(STREET_LISTS[0])?, of(STREET_LISTS[1])?]) } else { None },
+            every: if crate::swrtevery::wanted() != 0 { Some([of(EVERY[0])?, of(EVERY[1])?, of(EVERY[2])?, of(EVERY[3])?]) } else { None },
             hits: stateless(device, BYTES)?,
             light: light(device)?,
             water,
@@ -292,6 +299,8 @@ pub(super) struct Frame<'a> {
     pub(super) constants: u64,
     /// Its sky cube, as this list has made it ready to be read.
     pub(super) cube: Option<&'a Arc<crate::resource::HostTexture>>,
+    /// Every probe's own rays are kept as they are, for the title's filter.
+    keep: bool,
 }
 
 /// How often in a row the title's program could not be bound over our hits, and until which frame it is not tried.
@@ -364,6 +373,9 @@ const GAP: u32 = 30;
 /// A frame of the probes from the main view: whether its rooms are the title's over our hits.
 pub(super) fn traced(titles: bool, simple: bool) {
     crate::swrtstreet::spells::frame(titles, simple);
+    if titles && WITHOUT.load(Relaxed) != 0 {
+        crate::swrtevery::anew();
+    }
     WITHOUT.store(without(WITHOUT.load(Relaxed), titles, simple), Relaxed);
 }
 fn without(before: u32, titles: bool, simple: bool) -> u32 {
@@ -405,17 +417,27 @@ pub(super) fn due(last: &Mutex<Option<std::time::Instant>>, seconds: u64) -> boo
     due
 }
 
+/// Whether the title's frame constants, so many bytes, reach as far as what reads them here goes (the world probes' grid is their last part).
+fn long_enough(constants: u64) -> bool {
+    constants >= super::cloth::CONSTANTS_READ
+}
 impl<'a> Frame<'a> {
     pub(super) fn new((passes, shade): (&'static Passes, &'static Shade), state: &'a mut State, again: &'a dyn Fn(), (means, globals, turn): (u64, u64, Option<u32>), slot: D3D12_CPU_DESCRIPTOR_HANDLE, (probes, constants, cube): (u64, u64, Option<&'a Arc<crate::resource::HostTexture>>)) -> Frame<'a> {
         // (Its readers read [`cloth::CONSTANTS_READ`] bytes, and a root view has no length: fewer are none.)
-        let globals = if constants < super::cloth::CONSTANTS_READ { 0 } else { globals };
-        Frame { state, passes, shade, again, means, globals, turn, slot, probes, constants, cube }
+        let globals = if long_enough(constants) { globals } else { 0 };
+        Frame { state, passes, shade, again, means, globals, turn, slot, probes, constants, cube, keep: false }
+    }
+    /// Every probe's own rays are kept as they are, for the title's filter.
+    pub(super) fn keeping(self, keep: bool) -> Self {
+        Frame { keep, ..self }
     }
 }
 
 /// The rays of the probes in the trace's first list, lit by the title: their light and distances into the rays' buffer. The trace's
 /// bindings stand, with the tree; `set` sets again what [`rays::record`] has beside them.
-pub(super) fn light_rays(list: &HostList, device: &ID3D12Device, pass: &Pass, list7: &ID3D12GraphicsCommandList7, f: &mut Frame, set: &dyn Fn()) {
+/// `every`: the rays each probe of the picture sends (`crate::swrtevery`), None for those of the rooms' list and the street's. Whether
+/// the title's program ran over them: if not, no probe has anything of `every`.
+pub(super) fn light_rays(list: &HostList, device: &ID3D12Device, pass: &Pass, list7: &ID3D12GraphicsCommandList7, f: &mut Frame, every: Option<crate::swrtevery::Rays>, set: &dyn Fn()) -> bool {
     let l = &list.list();
     let t = f.passes;
     for held in [&t.hits, &t.light, &t.water, &t.marks] {
@@ -428,39 +450,70 @@ pub(super) fn light_rays(list: &HostList, device: &ID3D12Device, pass: &Pass, li
         l.SetPipelineState(pipe);
         l.ExecuteIndirect(&pass.trace.dispatch, 1, &pass.trace.args, 0, None, 0);
     };
-    ours(&t.walk);
-    // Rays that go farther than the title's own would end in its world probes (`crate::swrtworld`).
-    world::end(list, device, pass, list7, &t.hits, (f.globals, f.turn));
-    wait(list7, SHADED, READ);
-    // The cells of the title's cache that these hits will ask for light (`crate::swrtfill`). (The title's program behind it is bound anew.)
-    bounce::ask(list, device, pass, list7, &t.hits, f.globals);
-    let binding = titlelamps::span(titlelamps::Part::Shade);
-    let shaded = f.state.shade_ours(list, &f.shade.0, &t.views(), (&pass.trace.dispatch, &pass.trace.args));
-    drop(binding);
-    if shaded {
-        t.seen(device, f.slot);
-    } else {
-        // (Nothing is taken in then: the rays' words, and with them the pieces, keep what they had. After a few such frames the rooms
-        // have today's light, [`Bound`].)
-        static SAID: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-        if due(&SAID, 10) {
-            tracing::error!("title light: the title's program could not be bound over our hits: the rooms keep the light they had, and after {FAILS} such frames have it as without LARP_SWRT_LIGHT for {RESTS}");
+    let every = t.every.as_ref().zip(every);
+    let [walk, take] = every.map_or([&t.walk, &t.take], |([_, walk, take, keep], _)| [walk, if f.keep { keep } else { take }]);
+    // (A frame after a cut has the whole way, and so have those after a set clock: what the world probes hold may be of before it.)
+    let short = f.globals != 0 && crate::swrtworld::on() && every.is_some_and(|(_, rays)| !rays.anew) && world::relit() && f.turn.and_then(world::lit_of).is_some();
+    let mut shaded = true;
+    for turn in 0..every.map_or(1, |(_, rays)| crate::swrtevery::turns(rays.each, f.probes)) {
+        let counted = || {
+            if let Some((_, rays)) = every {
+                // SAFETY: as above.
+                unsafe { l.SetComputeRoot32BitConstant(P_CONSTANTS, crate::swrtevery::told(rays.each, short, turn), C_COUNT) };
+            }
+        };
+        if let Some(([args, ..], _)) = every {
+            wait(list7, SHADED, (READ.0, READ.1 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS));
+            set();
+            counted();
+            // SAFETY: as above; the trace's arguments, which it has run with.
+            unsafe {
+                histfill::use_list(list7, &pass.trace.args, false);
+                l.SetComputeRootUnorderedAccessView(P_WORDS, pass.trace.args.GetGPUVirtualAddress());
+                l.SetPipelineState(args);
+                l.Dispatch(1, 1, 1);
+                histfill::use_list(list7, &pass.trace.args, true);
+            }
+            set();
         }
+        counted();
+        ours(walk);
+        // Rays that go farther than the title's own would end in its world probes (`crate::swrtworld`).
+        world::end(list, device, pass, list7, &t.hits, (f.globals, f.turn));
+        wait(list7, SHADED, READ);
+        // The cells of the title's cache that these hits will ask for light (`crate::swrtfill`). (The title's program behind it is bound anew.)
+        bounce::ask(list, device, pass, list7, &t.hits, f.globals);
+        let binding = titlelamps::span(titlelamps::Part::Shade);
+        shaded = f.state.shade_ours(list, &f.shade.0, &t.views(), (&pass.trace.dispatch, &pass.trace.args));
+        drop(binding);
+        if shaded {
+            t.seen(device, f.slot);
+        } else {
+            // (Nothing is taken in then: the rays' words, and with them the pieces, keep what they had. After a few such frames the rooms
+            // have today's light, [`Bound`]. With every probe's own rays the caller traces the frame as without them.)
+            static SAID: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+            if due(&SAID, 10) {
+                tracing::error!(every_probe = every.is_some(), "title light: the title's program could not be bound over our hits: the rooms keep the light they had, and after {FAILS} such frames have it as without LARP_SWRT_LIGHT for {RESTS}");
+            }
+        }
+        wait(list7, SHADED, (READ.0, READ.1 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS));
+        (f.again)();
+        set();
+        counted();
+        if !shaded {
+            break;
+        }
+        crate::cardzones::own(list, "layer: title light, taken");
+        ours(take);
     }
     BOUND.lock().unwrap_or_else(|e| e.into_inner()).was(shaded, crate::frame::current());
-    wait(list7, SHADED, (READ.0, READ.1 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS));
-    (f.again)();
-    set();
-    crate::cardzones::own(list, "layer: title light, taken");
-    if shaded {
-        ours(&t.take);
-    }
     counts(list, device, list7, &t.hits);
-    if shaded {
+    if shaded && every.is_none() {
         cloth::rays(list, device, pass, list7, f, set);
     }
     // SAFETY: as above.
     unsafe { l.SetComputeRootUnorderedAccessView(P_MEANS, f.means) };
+    shaded
 }
 
 /// The frame up to which what is in view counts as all in rooms (0: it does not), by the last counts from the card.
@@ -634,6 +687,13 @@ fn counts(list: &HostList, device: &ID3D12Device, list7: &ID3D12GraphicsCommandL
 mod tests {
     use super::super::worldcache::tests::Card;
     use super::PROBES;
+
+    /// Constants too short for the probes' grid name none: no ray is short by it, and none is answered by it. The last word read there is the
+    /// number of its levels, at 0x72c.
+    #[test]
+    fn constants_too_short_for_the_grid_are_none() {
+        assert_eq!([0, 956, 1400, 0x72c, 0x733, 0x734, 0x1000].map(super::long_enough), [false, false, false, false, false, true, true]);
+    }
 
     /// A buffer a list still holds, as one the card has not finished does, is lent to no other; one let go is used again.
     #[test]

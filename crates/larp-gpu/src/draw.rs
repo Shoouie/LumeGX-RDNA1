@@ -5581,14 +5581,16 @@ impl State {
         let _census = crate::census::binding(self.pipeline);
         // Before any address is looked up (`HostList::hold_copy` has the commands that bind nothing).
         list.names_pieces.begin();
-        match crate::list::timing().then(std::time::Instant::now) {
+        let bound = match crate::list::timing().then(std::time::Instant::now) {
             Some(started) => {
                 let bound = self.bind_timed(list, p, compute);
                 crate::list::recorded(crate::list::SITE_BIND, started);
                 bound
             }
             None => self.bind_timed(list, p, compute),
-        }
+        };
+        crate::slotsout::bound(bound);
+        bound
     }
 
     fn bind_timed(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
@@ -6069,6 +6071,7 @@ impl State {
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
                 let Some(index) = host.dynamic(1) else {
+                    crate::slotsout::missing();
                     return false;
                 };
                 #[cfg(feature = "diagnostics")]
@@ -10568,7 +10571,13 @@ impl State {
         }
         let (first, n) = match host.dynamic(SINGLES_AT_ONCE) {
             Some(first) => (first, SINGLES_AT_ONCE),
-            None => (host.dynamic(1)?, 1),
+            None => match host.dynamic(1) {
+                Some(first) => (first, 1),
+                None => {
+                    crate::slotsout::missing();
+                    return None;
+                }
+            },
         };
         self.dynamic.push((heap_key, first, n));
         #[cfg(feature = "diagnostics")]
@@ -10945,6 +10954,10 @@ impl State {
         if kind != DISPATCH && self.masked_out() {
             return true;
         }
+        // What writes its counts may just have been left out.
+        if crate::slotsout::rests() {
+            return false;
+        }
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
@@ -11169,6 +11182,11 @@ impl State {
         };
         if !ran {
             why("prepare failed");
+            return false;
+        }
+        // (Asked again: what was recorded since the first look, or on another thread, may have had no slot.)
+        if crate::slotsout::rests() {
+            why("a slot was missing");
             return false;
         }
         if kind == DISPATCH {

@@ -210,6 +210,8 @@ mod cardtrail;
 mod lastword;
 mod listguard;
 mod listpool;
+mod landpile;
+mod slotsout;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;

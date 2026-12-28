@@ -597,33 +597,37 @@ fn idle_list() -> Option<crate::host::HostList> {
 }
 
 /// A host list open for recording on one of this thread's allocators (for
-/// the part after a cut): one that has run, or a new one.
-fn fresh_list() -> Option<crate::host::HostList> {
-    match idle_list() {
+/// the part after a cut) of a title list of `kind`: one that has run, or a new one.
+fn fresh_list(kind: u32) -> Option<crate::host::HostList> {
+    let mut list = match idle_list() {
         Some(list) => {
             list.open();
-            Some(list)
+            list
         }
-        None => crate::host::host().and_then(|h| {
-            let mut list = h.new_list().ok()?;
+        None => {
+            let mut list = crate::host::host()?.new_list().ok()?;
             list.mark_title();
-            Some(list)
-        }),
-    }
+            list
+        }
+    };
+    list.for_queue(crate::queues::for_kind(kind));
+    Some(list)
 }
 
-/// A host list with no list object and on no allocator, for a title list whose host side a
+/// A host list with no list object and on no allocator, for a title list of `kind` whose host side a
 /// submission takes: the title's next call on its list is a reset, which
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
-fn spare_list() -> Option<crate::host::HostList> {
-    idle_list().or_else(|| {
+fn spare_list(kind: u32) -> Option<crate::host::HostList> {
+    let mut list = idle_list().or_else(|| {
         crate::host::host().and_then(|h| {
             let mut list = h.new_closed_list().ok()?;
             list.mark_title();
             Some(list)
         })
-    })
+    })?;
+    list.for_queue(crate::queues::for_kind(kind));
+    Some(list)
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -758,7 +762,8 @@ fn cut(this: This, wait: ValueWait) {
         gate.push(wait);
         return;
     }
-    let Some(fresh) = fresh_list() else {
+    // SAFETY: as above: set when the list was made.
+    let Some(fresh) = fresh_list(unsafe { (*list).kind }) else {
         // shortcut: without a new host list the wait stands before the part
         // it was recorded in.
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -865,7 +870,8 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
         return;
     }
     defer_write_on(current, address, what, bytes);
-    let Some(fresh) = fresh_list() else {
+    // SAFETY: as above: set when the list was made.
+    let Some(fresh) = fresh_list(unsafe { (*list).kind }) else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
             tracing::warn!(
@@ -964,7 +970,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list() else {
+        // SAFETY: one of our lists; set when it was made.
+        let Some(fresh) = spare_list(unsafe { (*place(this)).kind }) else {
             continue;
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
@@ -1064,7 +1071,8 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend_from_slice(places);
             continue;
         }
-        let Some(fresh) = spare_list() else {
+        // SAFETY: one of our lists; set when it was made.
+        let Some(fresh) = spare_list(unsafe { (*place(this)).kind }) else {
             continue;
         };
         // SAFETY: one of our lists, closed and submitted: nothing records
@@ -1186,6 +1194,7 @@ fn new_list(
         host: crate::host::host().and_then(|h| match h.new_closed_list() {
             Ok(mut list) => {
                 list.mark_title();
+                list.for_queue(crate::queues::for_kind(kind));
                 // (Open for the title's calls: its first host command opens it.)
                 list.begin();
                 Some(list)
@@ -3415,6 +3424,18 @@ pub(crate) fn test_list_on_card() -> This {
     list.mark_title();
     // SAFETY: a test list just made, no other thread has it.
     unsafe { (*place(this)).host = Some(list) };
+    this
+}
+
+/// [`test_list_on_card`] of the title's compute lists.
+#[cfg(test)]
+pub(crate) fn test_compute_list_on_card() -> This {
+    let this = test_list_on_card();
+    // SAFETY: as there.
+    unsafe {
+        (*place(this)).kind = 2;
+        (*place(this)).host.as_mut().expect("just given").for_queue(crate::queues::for_kind(2));
+    }
     this
 }
 

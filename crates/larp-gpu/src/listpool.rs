@@ -108,8 +108,11 @@ pub(crate) fn line() -> String {
         "command list objects (given back when {when}): {alive} alive, {idle} idle, {recording} recording, {} recorded and \
          to be sent or in flight; the layer's own beside them {ahead} for sends ahead and {copies} of the copy queue. Host \
          lists {hosts}: {kept} idle, {flights} in flight, {landed} landed and not given back yet, {} with the title's lists \
-         or the layer's",
+         or the layer's; since the start {} given back by the submitting thread (LARP_LAND_HELP), and {} draws and dispatches \
+         left out for want of a descriptor slot",
         alive.saturating_sub(idle + recording),
         hosts.saturating_sub(kept + flights + landed),
+        crate::host::helped(),
+        crate::slotsout::left(),
     )
 }

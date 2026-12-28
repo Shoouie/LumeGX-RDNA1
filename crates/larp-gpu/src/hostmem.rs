@@ -581,6 +581,7 @@ fn card_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
         args >> 10,
         upload >> 10
     );
+    tracing::info!("card memory, {}", crate::budgets::line());
     tracing::info!("card memory, small buffers on 64 KiB: {}", crate::truebytes::line());
     if let Some(written) = crate::ownedslab::line() {
         tracing::info!("card memory, {written}");

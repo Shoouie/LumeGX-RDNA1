@@ -129,6 +129,14 @@ impl Phases {
     }
 }
 
+/// How far the next picture is moved, in steps between pictures. Where two pictures (or three to two frames) go with each
+/// of the title's, as at 20 frames and a target of 40, all of the title's own can be among them; a late frame puts them out
+/// of step for good. They go back a little with each frame, too little to be seen.
+fn back_in_step(owed: f64, times: f64) -> f64 {
+    let Some(parts) = [1.0, 2.0].into_iter().find(|parts| times > NEARLY && (times * parts - (times * parts).round()).abs() < 0.005 * times * parts) else { return 0.0 };
+    ((owed * parts).round() / parts - owed).clamp(-0.03, 0.03)
+}
+
 /// Where the next picture falls.
 #[derive(Debug)]
 pub(crate) struct Steps {
@@ -167,6 +175,8 @@ impl Steps {
         let mut phases = Phases::default();
         // (Also one due just after the title's own is that one: made in the next frame it would be the same picture again.)
         let early = times * (1.0 - OWN);
+        // (Not so far back that the next is the picture before it over again.)
+        self.owed = (self.owed + back_in_step(self.owed, times)).max(self.owed.min(early));
         while self.owed <= times + early + 1e-6 && phases.n < rate.most() as usize {
             let t = (self.owed / times).clamp(0.0, 1.0);
             phases.own = t >= OWN;
@@ -218,6 +228,30 @@ mod tests {
             let even = 10.0 / f64::from(tenths);
             // (Next to the title's own picture that one is shown.)
             assert!(all.windows(2).all(|w| (w[1] - w[0] - even).abs() < 1.0 - OWN + 1e-3), "{rate}");
+        }
+    }
+
+    /// A cap that goes evenly into the target: late frames do not keep the title's own pictures out for long, and the
+    /// pictures stay even.
+    #[test]
+    fn the_titles_own_pictures_come_back_after_a_late_frame() {
+        // (Of the title's frames at the cap, how many are shown.)
+        for (cap, target, part) in [(20, 40, 1.0), (15, 30, 1.0), (30, 60, 1.0), (20, 60, 1.0), (20, 30, 0.5)] {
+            let mut steps = Steps::new();
+            let even = 1000.0 / f64::from(cap);
+            let (mut time, mut own, mut all) = (0.0, 0, Vec::new());
+            for n in 0..4000 {
+                let step = if n % 100 == 50 { even + 7.0 } else { even };
+                let phases = steps.next(Rate::Target(target), Duration::from_secs_f64(step / 1e3));
+                own += u32::from(phases.own);
+                all.extend(phases.at[..phases.n].iter().map(|t| time + f64::from(*t) * step));
+                time += step;
+            }
+            let share = f64::from(own) / 4000.0;
+            assert!(share > 0.6 * part, "{cap} to {target}: {share}");
+            let want = 1000.0 / f64::from(target);
+            let off = all.windows(2).filter(|w| (w[1] - w[0] - want).abs() > 0.06 * want).count();
+            assert!((off as f64) < 0.06 * all.len() as f64, "{cap} to {target}: {off} of {} uneven", all.len());
         }
     }
 

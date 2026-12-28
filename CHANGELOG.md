@@ -108,7 +108,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **`F10` lists only what your card can use.** DLSS frame generation and MFG Unlocker are not listed on cards of other makers. On an NVIDIA card that cannot run DLSS frame generation, the menu says what is missing.
 - **`F5` (on-foot keys in vehicles) shows a notice when it switches.** While it is on, `W` and `S` do not drive. The key is now in [Controls](docs/controls-and-input.md).
 - **The option "Light through thin surfaces" is now called "Glass blur"**, which is what it does.
-- **Launcher:** the upscaler's sharpening has every step of `F10`, *Fullscreen* says that it is a borderless window, and the menu language left alone is named English, which it is.
+- **Launcher:** the upscaler's sharpening has every step of `F10`, and *Fullscreen* says that it is a borderless window.
+- **The menu language *Automatic* now follows Windows** (by WikiDu). It gave the `F10` menu English on every PC. If your Windows is in another language that LumeGX has, `F10` is in that language after this update. A language you picked, in the launcher or in `F10`, stays.
 - **On cards with less than 7 GB, the launcher and `F10` say what takes the card's memory:** frame generation, and the upscaler's modes with the largest pictures. The note stands beside the choice. No setting is changed by it.
 - **The launcher says whether ReBAR (Resizable BAR) is in use**, on the Game page under Status, as the last session found it. Where it is not, a line says what it needs: the BIOS and the graphics driver, or on Windows before 24H2 Windows' Developer Mode, with a button to its page. Cards that may not support it, and another program's file beside LumeGX, have their own line. This takes the place of the line about Developer Mode. LumeGX changes nothing in Windows.
 
@@ -121,10 +122,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **With the upscaler off, F10 shows the size the game really draws.** The game's own upscaler always draws at two thirds of the resolution. The *Render scale* row said 1/1 and the full size, and changed nothing. It is gone; the size now stands beside *Off* in the *Upscaler* row. A value saved for it stays in the settings file.
 - **Launcher: a settings file whose saving was interrupted is put right.** The launcher tries to restore the last good file at the next start, and warns before it goes on if it cannot. If a file cannot be saved, the launcher names it, and the file from before stays.
 - **Launcher: PLAY pressed in two windows at the same moment starts the game once**, and the log of the running game stays.
+- **Small faults found and mended by WikiDu:**
+  - **`F10` in Spanish** is complete, and older texts say what the options do now.
+  - **Keys:** a trigger placed on Mouse3 to Mouse5 also works in vehicles. A key changed in `F10` keeps your note behind it in `controls.ini`. The launcher reads that file as the game does, so your own keys are no longer lost where the profile's name was written another way.
+  - **Settings:** cleaning up `settings.ini` no longer removes a good value that stands above a bad one.
+  - **Launcher:** the *Balanced* profile says 60 FPS, which it sets. The list of reports tells graphics cards from processors with a like number. After a crash inside LumeGX itself the launcher shows the reason.
+  - **Downloads:** one that fails now clears its half-written file away, and one that ends before the length its server gave is no longer taken for complete.
+  - **Achievements:** the time played is no longer set to 0 after `sessions.json` was saved in some editors.
+  - **Button pictures:** a copy of one could take the number of another picture in the game's menus.
 
 ### Documents
 
 #### Fixed
+- **The guides say what the program does now**, and a switch no longer stands twice in the list with two meanings (by WikiDu). His too: building on Windows no longer downloads Rust during its check and works from any folder, and the log tools read today's logs and hide folder names with spaces.
 - **Screens that are not 16:9** (21:9, 32:9, 16:10) show the game's 16:9 picture with black bars. The list of variables promised a native ultrawide picture, which there is not.
 
 ## [1.0.16] - 2026-12-26

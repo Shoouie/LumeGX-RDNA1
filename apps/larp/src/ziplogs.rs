@@ -318,26 +318,34 @@ struct Places {
     root: PathBuf,
     bin: PathBuf,
     data: PathBuf,
-    /// The folder of `logs` and `data` where it is another than `root`: a
-    /// build tree's program, started by the launcher, has them in
-    /// `%LOCALAPPDATA%\larp` and not in `target`.
+    /// The folder of `logs` and `data` of a program in cargo's own folder
+    /// ([`built_here`]), which the launcher starts with them in
+    /// `%LOCALAPPDATA%\larp` and not in `target`. Never a release's.
     home: Option<PathBuf>,
 }
 
+/// Whether a program in `bin` is where cargo made it: cargo marks its folder.
+fn built_here(bin: &Path) -> bool {
+    bin.parent().is_some_and(|target| target.join("CACHEDIR.TAG").is_file())
+}
+
+/// Whether `name` is a log that LumeGX writes into a `logs` folder: of a
+/// folder that is not the program's own nothing else is taken, whatever lies
+/// there. The zip may be sent without being looked at.
+fn own_log(name: &str) -> bool {
+    use larp_core::runlog::valid;
+    const OWN: [&str; 5] = ["play.log", "play-out.log", "rdnative.log", "rdnative-lost.log", "rdnative-check.log"];
+    OWN.contains(&name) || name.strip_prefix("play-").and_then(|n| n.strip_suffix(".log")).is_some_and(valid)
+}
+
 impl Places {
-    /// `named` is `LARP_DATA_DIR`; `usual` the data folder of a run without it.
-    fn of(bin: &Path, named: Option<PathBuf>, usual: Option<PathBuf>) -> Self {
+    /// `named` is `LARP_DATA_DIR`.
+    fn of(bin: &Path, named: Option<PathBuf>) -> Self {
         let root = bin.parent().unwrap_or(bin).to_path_buf();
-        let beside = root.join("data");
-        let data = match (named, usual) {
-            (Some(named), _) => named,
-            (None, Some(usual)) if !beside.is_dir() => usual,
-            _ => beside,
-        };
-        // Only a folder with a play log: a data folder chosen by hand may lie beside anything.
+        let data = named.unwrap_or_else(|| root.join("data"));
         let home = data
             .parent()
-            .filter(|home| *home != root && home.join("logs").join("play.log").is_file())
+            .filter(|home| built_here(bin) && *home != root && home.join("logs").join("play.log").is_file())
             .map(Path::to_path_buf);
         Self { root, bin: bin.to_path_buf(), data, home }
     }
@@ -355,18 +363,21 @@ fn gather(places: &Places, private: &Private) -> Vec<(String, Vec<u8>)> {
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     // Two folders may each have a file of one name: the first, the last runs' own, is taken.
     let mut add_file = |zip_name: String, path: &Path| {
-        if !entries.iter().any(|(name, _)| *name == zip_name) {
+        if !entries.iter().any(|(name, _)| name.eq_ignore_ascii_case(&zip_name)) {
             add_text_file(&mut entries, private, zip_name, path);
         }
     };
 
     // 1. logs\*.log of the last runs
-    for dir in home.iter().chain([root, bin]).map(|dir| dir.join("logs")) {
-        if let Ok(rd) = fs::read_dir(&dir) {
+    for of in home.iter().chain([root, bin]) {
+        let all = home.as_ref() != Some(of);
+        if let Ok(rd) = fs::read_dir(of.join("logs")) {
             for ent in rd.flatten() {
                 let p = ent.path();
                 if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("log")) {
-                    if let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
+                    if let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned())
+                        && (all || own_log(&name))
+                    {
                         add_file(format!("logs/{name}"), &p);
                     }
                 }
@@ -374,12 +385,11 @@ fn gather(places: &Places, private: &Private) -> Vec<(String, Vec<u8>)> {
         }
     }
 
-    // 2. options.ini & controls.ini (a build tree's lies beside the program)
+    // 2. options.ini & controls.ini
     for name in ["options.ini", "controls.ini"] {
-        for p in [root, bin].map(|dir| dir.join(name)) {
-            if p.is_file() {
-                add_file(name.to_owned(), &p);
-            }
+        let p = root.join(name);
+        if p.is_file() {
+            add_file(name.to_owned(), &p);
         }
     }
 
@@ -410,9 +420,7 @@ fn gather(places: &Places, private: &Private) -> Vec<(String, Vec<u8>)> {
 pub fn run() -> Result<()> {
     let exe = std::env::current_exe().context("locating larp.exe")?;
     let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
-    let named = std::env::var_os("LARP_DATA_DIR").filter(|v| !v.is_empty()).map(PathBuf::from);
-    let usual = larp_core::Config::load().ok().map(|c| c.data_dir);
-    let places = Places::of(bin_dir, named, usual);
+    let places = Places::of(bin_dir, std::env::var_os("LARP_DATA_DIR").map(PathBuf::from));
     let entries = gather(&places, &Private::of_this_pc());
 
     let stamp = SystemTime::now()
@@ -536,48 +544,47 @@ mod places_tests {
 
     /// A program built here and started by the launcher has its logs in the
     /// folder of its data, not in `target`: `play.log` was left out of the zip.
+    /// Of that folder only LumeGX's own logs are taken.
     #[test]
     fn the_logs_of_a_build_tree_are_taken_from_its_home() {
         let d = Dir::new("tree");
-        d.put(&["target/release/larp.exe", "target/release/controls.ini", "larp/logs/play.log", "larp/data/T/settings.ini"]);
-        let (bin, data) = (d.0.join("target/release"), d.0.join("larp/data"));
-        let want = pairs(&[
-            ("controls.ini", "target/release/controls.ini"),
-            ("data/T/settings.ini", "larp/data/T/settings.ini"),
-            ("logs/play.log", "larp/logs/play.log"),
+        d.put(&[
+            "target/CACHEDIR.TAG", "target/release/larp.exe", "target/release/controls.ini", "larp/data/T/settings.ini",
+            "larp/logs/play.log", "larp/logs/play-out.log", "larp/logs/play-20261222-084348.log", "larp/logs/rdnative.log",
+            "larp/logs/bank.log", "larp/logs/play-notes.log", "larp/logs/rdnative.log.log", "larp/logs/play.txt",
         ]);
-        // By the launcher, which names the folder, and by hand.
-        for places in [Places::of(&bin, Some(data.clone()), None), Places::of(&bin, None, Some(data))] {
-            assert_eq!(packed(&places), want);
-            assert_eq!(places.out(), d.0.join("larp/logs"));
-        }
+        let places = Places::of(&d.0.join("target/release"), Some(d.0.join("larp/data")));
+        assert_eq!(
+            packed(&places),
+            pairs(&[
+                ("data/T/settings.ini", "larp/data/T/settings.ini"),
+                ("logs/play-20261222-084348.log", "larp/logs/play-20261222-084348.log"),
+                ("logs/play-out.log", "larp/logs/play-out.log"),
+                ("logs/play.log", "larp/logs/play.log"),
+                ("logs/rdnative.log", "larp/logs/rdnative.log"),
+            ])
+        );
+        assert_eq!(places.out(), d.0.join("larp/logs"));
+        // By hand, with no folder named: what is in `target`, as ever.
+        assert!(packed(&Places::of(&d.0.join("target/release"), None)).is_empty());
     }
 
-    /// A release has everything in its own folder, whatever another copy left in the usual one.
+    /// A player's install packs its own folder and the data folder named, and never a log that lies beside that one,
+    /// a play log among them or not; nor a settings file from beside the program.
     #[test]
-    fn a_release_packs_its_own_folder_alone() {
+    fn a_release_packs_what_it_always_did() {
         let d = Dir::new("release");
-        d.put(&["Larp/bin/larp.exe", "Larp/logs/play.log", "Larp/controls.ini", "Larp/data/T/crashes.log", "larp2/logs/play.log", "larp2/data/T/crashes.log"]);
-        let (root, usual) = (d.0.join("Larp"), d.0.join("larp2/data"));
-        for named in [None, Some(root.join("data"))] {
-            let places = Places::of(&root.join("bin"), named, Some(usual.clone()));
-            assert_eq!(
-                packed(&places),
-                pairs(&[("controls.ini", "Larp/controls.ini"), ("data/T/crashes.log", "Larp/data/T/crashes.log"), ("logs/play.log", "Larp/logs/play.log")])
-            );
+        d.put(&[
+            "Larp/bin/larp.exe", "Larp/bin/controls.ini", "Larp/logs/play.log", "Larp/controls.ini", "Larp/data/T/crashes.log",
+            "disk/logs/play.log", "disk/logs/play-out.log", "disk/logs/bank.log", "disk/data/T/crashes.log",
+        ]);
+        let root = d.0.join("Larp");
+        for (named, data) in [(None, "Larp"), (Some(root.join("data")), "Larp"), (Some(d.0.join("disk/data")), "disk")] {
+            let places = Places::of(&root.join("bin"), named);
+            let crashes = format!("{data}/data/T/crashes.log");
+            assert_eq!(packed(&places), pairs(&[("controls.ini", "Larp/controls.ini"), ("data/T/crashes.log", crashes.as_str()), ("logs/play.log", "Larp/logs/play.log")]));
             assert_eq!(places.out(), root.join("logs"));
         }
-    }
-
-    /// Logs beside a data folder chosen by hand are someone else's where no play log is among them.
-    #[test]
-    fn logs_that_are_not_larps_stay_out() {
-        let d = Dir::new("other");
-        d.put(&["Larp/bin/larp.exe", "Larp/logs/play.log", "disk/logs/bank.log", "disk/data/T/crashes.log"]);
-        let places = Places::of(&d.0.join("Larp/bin"), Some(d.0.join("disk/data")), None);
-        assert_eq!(packed(&places), pairs(&[("data/T/crashes.log", "disk/data/T/crashes.log"), ("logs/play.log", "Larp/logs/play.log")]));
-        assert_eq!(places.out(), d.0.join("Larp/logs"));
-        assert!(Path::new(&places.root).ends_with("Larp"));
     }
 
     /// One name in two folders is one entry: an unzip would write the second over the first.
@@ -585,7 +592,7 @@ mod places_tests {
     fn a_name_is_packed_once() {
         let d = Dir::new("twice");
         d.put(&["Larp/bin/larp.exe", "Larp/logs/play.log", "Larp/bin/logs/play.log", "Larp/bin/logs/old.log"]);
-        let places = Places::of(&d.0.join("Larp/bin"), None, None);
+        let places = Places::of(&d.0.join("Larp/bin"), None);
         assert_eq!(packed(&places), pairs(&[("logs/old.log", "Larp/bin/logs/old.log"), ("logs/play.log", "Larp/logs/play.log")]));
     }
 }

@@ -56,10 +56,12 @@ class Current(unittest.TestCase):
     def test_texture_levels_dropped_by_the_layer(self):
         # crates/larp-gpu/src/cardmem.rs, `Act::Drop`: the only line that says the levels the layer took off
         line = ("card memory: full, 5600 MB in use of a budget of 5335 MB for 12 s: the system moves what is past the budget to the PC's memory and the card's frames take many times longer. Streamed textures are now 1 levels below the title's choice, for this run (LARP_TEXTURE_AUTO=0 leaves them as set); a lower upscaler mode or texture detail in the settings keeps the card under its budget")
-        log = report.parse_log([line])
-        self.assertEqual(len(log["full_events"]), 1)
-        self.assertEqual(log["context"].get("stream_levels_below"), 1)
-        self.assertTrue(any("quality cut" in w for w in report.summarise(log)["warnings"]))
+        for said in (line, line.replace("now 1 levels", "now one level")):
+            log = report.parse_log([said])
+            self.assertEqual(len(log["full_events"]), 1)
+            self.assertEqual(log["context"].get("stream_levels_below"), 1)
+            self.assertTrue(any("quality cut" in w for w in report.summarise(log)["warnings"]))
+
     def test_current_frame_generation_line(self):
         # crates/larp-gpu/src/dlssfg.rs: the rate is `times()`, a whole number, a fraction or automatic
         for name, rate in (("MVFG", "3x"), ("FSR", "2x"), ("MVFG", "1.2x"), ("MVFG", "auto 30"), ("HelixSR", "2x")):

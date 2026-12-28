@@ -57,6 +57,10 @@ pub fn split(url: &str) -> Result<(String, u16, String)> {
         Some((h, p)) => (h, p.parse::<u16>().with_context(|| format!("port of {url}"))?),
         None => (authority, INTERNET_DEFAULT_HTTPS_PORT),
     };
+    // (Before Windows sees it, which would end the name at a zero.)
+    if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')) {
+        bail!("no host in {url}");
+    }
     let path = if path.starts_with('/') { path.to_owned() } else { format!("/{path}") };
     Ok((host.to_owned(), port, path))
 }
@@ -135,7 +139,9 @@ fn ask_with(url: &str, verb: &str, follow: bool, limits: Limits, headers: &str, 
         }
         if !follow {
             let never: u32 = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-            WinHttpSetOption(request.0, WINHTTP_OPTION_REDIRECT_POLICY, (&raw const never).cast(), size_of::<u32>() as u32);
+            if WinHttpSetOption(request.0, WINHTTP_OPTION_REDIRECT_POLICY, (&raw const never).cast(), size_of::<u32>() as u32) == 0 {
+                return Err(last_error("WinHttpSetOption"));
+            }
         }
         let headers_w = wide(headers);
         let (head, head_len) = if headers.is_empty() { (std::ptr::null(), 0) } else { (headers_w.as_ptr(), u32::MAX) };
@@ -510,6 +516,9 @@ mod tests {
         assert_eq!(split("https://example.org:8443?x=1#y").unwrap(), ("example.org".into(), 8443, "/?x=1".into()));
         assert_eq!(split("https://example.org/a#b?c").unwrap(), ("example.org".into(), 443, "/a".into()));
         assert!(split("https://?x=1").is_err());
+        for bad in ["https://:443/a", "https://git hub.com/a", "https://github.com\0.example.org/a", "https://example.org\\.github.com/a", "https://github.com\r\n/a"] {
+            assert!(split(bad).is_err(), "{bad:?}");
+        }
         assert!(split("http://github.com/a").is_err());
         assert!(split("https:///a").is_err());
         assert!(split("https://user@host/a").is_err());

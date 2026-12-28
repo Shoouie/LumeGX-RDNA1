@@ -204,6 +204,7 @@ const PANIC: &str = "larp: panic on thread ";
 /// What the record at `at` (its `unix time` line) says ended the run. A panic has its place on that
 /// line and its message on the next. One that nothing catches ends the run as an exception, which is
 /// recorded behind it by its number alone: the panic of the same process says why.
+/// (For the launcher's own window: a message may name a player's folder, so it goes into no link and no report.)
 fn what_ended(lines: &[&str], at: usize) -> String {
     let said = |at: usize| lines.get(at + 1).map_or("", |l| l.trim());
     let process = |at: usize| lines[at].strip_prefix("unix time ")?.split_once(", process ")?.1.split([',', ' ']).next();

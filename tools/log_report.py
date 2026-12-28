@@ -69,7 +69,7 @@ CARD_STALL = re.compile(
     r"card memory: the card stalls near its budget, (\d+) MB in use of (\d+) MB with the "
     r"layer waiting on it (\d+) ms of the last second, for (\d+) s")
 # The player's setting, or what the layer took off by itself once the card was full.
-STREAM_LEVELS = re.compile(r"[Ss]treamed textures (?:are now )?(\d+) levels? below the title's choice")
+STREAM_LEVELS = re.compile(r"[Ss]treamed textures (?:are now )?(\d+|one) levels? below the title's choice")
 SHOWN = re.compile(
     r"frame generation: (?:pictures shown|shown pictures \(generated and the title's own, not title fps\)) "
     r"([\d.]+) a second; between them shortest ([\d.]+) ms, "
@@ -275,7 +275,8 @@ def parse_log(lines):
             })
             continue
         if m := STREAM_LEVELS.search(line):
-            ctx["stream_levels_below"] = max(ctx.get("stream_levels_below", 0), int(m[1]))
+            levels = 1 if m[1] == "one" else int(m[1])
+            ctx["stream_levels_below"] = max(ctx.get("stream_levels_below", 0), levels)
         if m := CARD_FULL.search(line):
             log["full_events"].append({"used": int(m[1]), "budget": int(m[2]),
                                        "seconds": int(m[3]), "at": at})

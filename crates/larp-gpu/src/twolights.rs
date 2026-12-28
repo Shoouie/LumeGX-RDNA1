@@ -21,7 +21,6 @@ type Switches = &'static [(&'static str, &'static str)];
 /// The default light on a card that traces no rays itself.
 const OWN_RAYS: Switches = &[
     ("LARP_RT_LOWERED", "1"),
-    ("LARP_FOG_LOCAL_LIGHTS", "1"),
     ("LARP_RAY_QUERIES", "0"),
     ("LARP_RT_PHASE", "run"),
     ("LARP_EMPTY_WALKS", "0"),
@@ -37,17 +36,20 @@ const OWN_RAYS: Switches = &[
     ("LARP_NODE_READS", "1"),
     // The probes' light summed for every second pixel, in turn.
     ("LARP_GATHER_HALF", "1"),
-    // The rays for the light of smoke, glass and leaves sent for every second cell, in turn.
-    ("LARP_GRID_HALF", "1"),
-    // The light of small lamps kept in the probes over a frame whose rays miss them.
-    ("LARP_LAMP_HOLD", "1"),
     // (Only where the player takes the indirect light down to its lowest level.)
     ("LARP_LIGHT_LOW_HISTORY", "1"),
 ];
 
 /// The simple light. That the simple one of our lights is drawn comes from the setting itself (`crate::lighting::ask`): its
 /// variable would hold the `F10` row.
-const FLAT_FILL: Switches = &[("LARP_RAY_QUERIES", "0"), ("LARP_SIMPLE_FLAT", "1"), ("LARP_SWRT", "0")];
+const FLAT_FILL: Switches = &[
+    ("LARP_RAY_QUERIES", "0"),
+    ("LARP_SIMPLE_FLAT", "1"),
+    ("LARP_SWRT", "0"),
+    // As in the default light: longer fog steps, and the light summed for every second pixel, in turn.
+    ("LARP_FOG_STEPS", "20"),
+    ("LARP_GATHER_HALF", "1"),
+];
 
 /// What [`choose`] set, for a run this one starts in its place: that one inherits the variables, and would take them for the
 /// player's after the light was changed.
@@ -351,7 +353,8 @@ mod tests {
         let set = wanted(false, vars(&[("LARP_ROOM_CELLS", "0"), ("LARP_FOG_STEPS", " ")]), || false, || true);
         assert_eq!(set.len(), OWN_RAYS.len() - 1);
         assert!(set.contains(&("LARP_FOG_STEPS", "20")) && set.iter().all(|(n, _)| *n != "LARP_ROOM_CELLS"));
-        assert_eq!(wanted(true, vars(&[("LARP_SIMPLE_FLAT", "0")]), unasked, unasked), [("LARP_RAY_QUERIES", "0"), ("LARP_SWRT", "0")]);
+        let set = wanted(true, vars(&[("LARP_SIMPLE_FLAT", "0")]), unasked, unasked);
+        assert!(set.len() == FLAT_FILL.len() - 1 && set.iter().all(|(n, _)| *n != "LARP_SIMPLE_FLAT"));
         // A card told not to trace is one that does not; one told to run the game's programs is not asked either.
         assert_eq!(wanted(false, vars(&[("LARP_RAY_QUERIES", "0")]), unasked, || true).len(), OWN_RAYS.len() - 1);
         assert_eq!(wanted(false, vars(&[("LARP_RT_LOWERED", "1")]), unasked, unasked).len(), OWN_RAYS.len() - 1);

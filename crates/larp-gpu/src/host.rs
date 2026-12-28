@@ -3260,6 +3260,8 @@ pub(crate) struct HostList {
     /// [`HostList::skippable_after_steps`] does not skip submitting a list that
     /// carries barriers.
     has_barrier: std::sync::atomic::AtomicBool,
+    /// The stand-in addresses its shaders are given ([`crate::memory::stand_in`]), its own until it is cleared.
+    pub(crate) stands: Mutex<Vec<crate::memory::Stood>>,
     /// Its commands were lost ([`HostList::closed_without_memory`]).
     lost: std::sync::atomic::AtomicBool,
     /// It draws or dispatches: known at its close.
@@ -8713,6 +8715,7 @@ impl Host {
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
+                stands: Mutex::default(),
                 lost: std::sync::atomic::AtomicBool::new(false),
                 works: std::sync::atomic::AtomicBool::new(false),
                 structures: Default::default(),
@@ -13640,6 +13643,7 @@ impl HostList {
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
+        self.stands.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.lost.store(false, Ordering::Relaxed);
         self.works.store(false, Ordering::Relaxed);
         self.structures.clear();

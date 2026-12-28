@@ -101,7 +101,7 @@ struct Memory {
     frame: u64,
     /// The frame now, for `Numbered::used`.
     now: u64,
-    /// Pages of stand-in addresses handed out so far ([`stand_in`]).
+    /// The page of the stand-in addresses to look from for the next ([`stand_in`]).
     stood: u64,
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
@@ -121,9 +121,23 @@ struct Numbered {
     /// copy and its bytes; the directory's offsets and the
     /// raw view are the section's.
     section: Option<(u64, u64)>,
+    /// Held by the lists with stand-ins that show it ([`Stood`]), besides here.
+    held: Arc<Held>,
+    /// Its title buffer is released ([`let_go_of`]), but such a list has not run yet: let go once it has.
+    leaving: std::cell::Cell<bool>,
 }
 
 impl Numbered {
+    /// Whether no list names it any more: nothing for [`IDLE_FRAMES`] frames, and no stand-in of it in use.
+    fn idle(&self, now: u64) -> bool {
+        self.used.get() + IDLE_FRAMES <= now && self.unheld(now)
+    }
+
+    /// Whether every list with a stand-in of it has run, the last [`IDLE_FRAMES`] frames ago.
+    fn unheld(&self, now: u64) -> bool {
+        Arc::strong_count(&self.held) == 1 && over(self.held.0.load(std::sync::atomic::Ordering::Acquire), now)
+    }
+
     /// The title memory the number stands for: the copy's, or its section's.
     fn span(&self) -> (u64, u64) {
         let (start, len) = self.shadow.span();
@@ -148,6 +162,65 @@ struct HeapRun {
 /// reaches the copy through the directory (they find the page empty, note
 /// a fault, and it gets a number again).
 const IDLE_FRAMES: u64 = 8;
+
+/// Whether what ended in frame `end` (as frame + 1; 0: never was) did so [`IDLE_FRAMES`] frames ago. (A title list recorded in
+/// parts has its stand-ins with the part they were asked in: the later parts run with it, and have these frames to end.)
+fn over(end: u64, now: u64) -> bool {
+    end == 0 || end - 1 + IDLE_FRAMES <= now
+}
+
+/// The frame + 1 in which the last list that held a copy's number by a stand-in let it go.
+#[derive(Default)]
+struct Held(std::sync::atomic::AtomicU64);
+
+/// A stand-in address a list's shaders are given: its pages, and the number of the copy they show, are nobody else's until
+/// the list is cleared, which is after its last submission has finished.
+pub(crate) struct Stood {
+    place: usize,
+    pages: usize,
+    copy: Arc<Held>,
+}
+
+impl Stood {
+    fn new(place: u64, pages: u64, copy: &Arc<Held>) -> Stood {
+        let stood = Stood { place: place as usize, pages: pages as usize, copy: copy.clone() };
+        for page in &STAND_PAGES[stood.place..stood.place + stood.pages] {
+            page.store(TAKEN, std::sync::atomic::Ordering::Release);
+        }
+        stood
+    }
+}
+
+impl Drop for Stood {
+    /// (Takes no lock: lists are cleared under their own.)
+    fn drop(&mut self) {
+        let end = crate::frame::current() + 1;
+        self.copy.0.fetch_max(end, std::sync::atomic::Ordering::Release);
+        for page in &STAND_PAGES[self.place..self.place + self.pages] {
+            page.store(end, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// The first of `all` pages in a row of `pages` that are free in frame `now`, from `from` on and round; none if there are none.
+fn free_run(pages: &[std::sync::atomic::AtomicU64], from: usize, all: usize, now: u64) -> Option<usize> {
+    let (mut at, mut looked) = (from, 0);
+    while looked < pages.len() + all {
+        if at + all > pages.len() {
+            looked += pages.len() - at;
+            at = 0;
+        }
+        let taken = pages.get(at..at + all)?.iter().rposition(|p| {
+            let end = p.load(std::sync::atomic::Ordering::Acquire);
+            end == TAKEN || !over(end, now)
+        });
+        match taken {
+            None => return Some(at),
+            Some(k) => (at, looked) = (at + k + 1, looked + k + 1),
+        }
+    }
+    None
+}
 
 /// Per frame: numbers given back, pages left without a copy for want of a
 /// number (diagnostics).
@@ -434,6 +507,8 @@ impl Memory {
                     used: std::cell::Cell::new(self.now),
                     pages,
                     section,
+                    held: Arc::default(),
+                    leaving: std::cell::Cell::new(false),
                 });
                 n
             }
@@ -443,7 +518,7 @@ impl Memory {
 
     /// An address of the layer's for `[at, at + len)` of title memory that `shadow` holds: pages of
     /// their own in the directory ([`stand_in`]).
-    fn stand(&mut self, base: u64, shadow: &Arc<Shadow>, at: u64, len: u64) -> Result<u64, &'static str> {
+    fn stand(&mut self, base: u64, shadow: &Arc<Shadow>, at: u64, len: u64) -> Result<(u64, Stood), &'static str> {
         let (n, section) = self.numbered(shadow, at)?;
         let c = self.copies[n].as_ref().ok_or("no number left for another copy")?;
         c_used(c, self.now);
@@ -461,11 +536,10 @@ impl Memory {
         if all > STANDS / 8 {
             return Err("it is too long");
         }
-        if self.stood % STANDS + all > STANDS {
-            self.stood = self.stood.next_multiple_of(STANDS);
-        }
-        let place = self.stood % STANDS;
-        self.stood += all;
+        // Never pages, nor a copy's number, that a list not run yet still names, however long it waits.
+        let place = free_run(&STAND_PAGES, self.stood as usize, all as usize, self.now).ok_or("all stand-ins are in use")? as u64;
+        self.stood = (place + all) % STANDS;
+        let stood = Stood::new(place, all, &c.held);
         let number = CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES");
         for k in 0..all {
             let page = base / PAGE + place + k;
@@ -476,7 +550,7 @@ impl Memory {
                 self.fill(page, number, offset as u32);
             }
         }
-        Ok(base + (place + 1) * PAGE + low)
+        Ok((base + (place + 1) * PAGE + low, stood))
     }
 
     /// The page of the title's own ray structures (`crate::trees`) shows their copy, whatever it
@@ -502,6 +576,8 @@ impl Memory {
                     used: std::cell::Cell::new(PINNED),
                     pages: Vec::new(),
                     section: Some((at, SECTION.min(len - at))),
+                    held: Arc::default(),
+                    leaving: std::cell::Cell::new(false),
                 });
                 n
             }
@@ -582,7 +658,7 @@ impl Memory {
             .iter()
             .enumerate()
             .filter_map(|(n, c)| c.as_ref().map(|c| (n, c)))
-            .filter(|(_, c)| c.used.get() + IDLE_FRAMES <= self.now)
+            .filter(|(_, c)| c.idle(self.now))
             .min_by_key(|(_, c)| c.used.get())
             .map(|(n, _)| n)?;
         self.give_back(n);
@@ -627,7 +703,7 @@ impl Memory {
             .iter()
             .enumerate()
             .filter_map(|(n, c)| c.as_ref().map(|c| (n, c)))
-            .filter(|(_, c)| orphaned(Arc::strong_count(&c.shadow), c.used.get(), now))
+            .filter(|(_, c)| c.unheld(now) && orphaned(Arc::strong_count(&c.shadow), c.used.get(), now))
             .map(|(n, _)| n)
             .collect();
         let gone: Vec<Arc<Shadow>> = numbers.into_iter().filter_map(|n| self.take_back(n)).map(|c| c.shadow).collect();
@@ -644,11 +720,18 @@ impl Memory {
 
     /// Takes the numbers from the copies whose host buffer is one of `stale`
     /// (by interface pointer), as [`Memory::orphans`] does from those no one
-    /// else holds.
+    /// else holds. One a list still has a stand-in of goes later ([`Memory::left`]).
     fn numbered_of(&mut self, stale: &std::collections::HashSet<usize>) -> Vec<Arc<Shadow>> {
-        let numbers: Vec<usize> = (0..self.copies.len())
-            .filter(|&n| self.copies[n].as_ref().is_some_and(|c| stale.contains(&(c.shadow.buffer.as_raw() as usize))))
-            .collect();
+        for c in self.copies.iter().flatten().filter(|c| stale.contains(&(c.shadow.buffer.as_raw() as usize))) {
+            c.leaving.set(true);
+        }
+        self.left(crate::frame::current())
+    }
+
+    /// Those of [`Memory::numbered_of`] no list has a stand-in of any more.
+    fn left(&mut self, now: u64) -> Vec<Arc<Shadow>> {
+        let numbers: Vec<usize> =
+            (0..self.copies.len()).filter(|&n| self.copies[n].as_ref().is_some_and(|c| c.leaving.get() && c.unheld(now))).collect();
         let gone: Vec<Arc<Shadow>> = numbers.into_iter().filter_map(|n| self.take_back(n)).map(|c| c.shadow).collect();
         self.handed += u64::from(!gone.is_empty());
         gone
@@ -701,9 +784,12 @@ impl Memory {
     }
 }
 
-/// Pages of stand-in addresses: 4 GiB of address space that no memory is behind, used in turn. A
-/// frame takes some hundred, so one comes round long after the lists that name it have run.
+/// Pages of stand-in addresses: 4 GiB of address space that no memory is behind, used in turn, each again only
+/// when the list that names it has run ([`Stood`]).
 const STANDS: u64 = 1 << 16;
+/// Of each: [`TAKEN`], or the frame + 1 it was let go in (0: not used yet).
+static STAND_PAGES: [std::sync::atomic::AtomicU64; STANDS as usize] = [const { std::sync::atomic::AtomicU64::new(0) }; STANDS as usize];
+const TAKEN: u64 = u64::MAX;
 /// The title's address behind each of them.
 static ORIGINS: [std::sync::atomic::AtomicU64; STANDS as usize] = [const { std::sync::atomic::AtomicU64::new(0) }; STANDS as usize];
 /// Where they begin (0: not taken yet, or none free).
@@ -764,7 +850,10 @@ fn stand_in_copy(list: &HostList, base: u64, copy: &Arc<Shadow>, at: u64, len: u
     }
     let m = guard.as_mut().ok_or("no directory")?;
     m.now = crate::frame::current();
-    m.stand(base, copy, at, len)
+    let (stand, stood) = m.stand(base, copy, at, len)?;
+    drop(guard);
+    list.stands.lock().unwrap_or_else(|e| e.into_inner()).push(stood);
+    Ok(stand)
 }
 
 /// The title's address behind a stand-in ([`stand_in`]); any other as it is.
@@ -942,6 +1031,7 @@ pub(crate) fn ready(
         }
         m.refused.clear();
         m.take_faults();
+        let_go.0.extend(m.left(frame));
         if orphans_let_go() {
             let_go.0.extend(m.orphans());
         }
@@ -1186,6 +1276,41 @@ mod tests {
         crate::shadow::register(0x1234_5679, at + len - 0x1000, 0x800);
         crate::shadow::register(0x1234_567A, at + len - 0x800, 0x800);
         assert!(stand_in_with_views(&list, at, len).is_err());
+    }
+
+    /// Pages are given out in turn, never ones a list has or one let go of just now, and none if there are none.
+    #[test]
+    fn stand_ins_pages_are_free_ones() {
+        use std::sync::atomic::AtomicU64;
+        let pages: Vec<AtomicU64> = (0..16).map(|_| AtomicU64::new(0)).collect();
+        let set = |r: std::ops::Range<usize>, v: u64| pages[r].iter().for_each(|p| p.store(v, std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(free_run(&pages, 0, 4, 100), Some(0));
+        assert_eq!(free_run(&pages, 14, 4, 100), Some(0)); // never over the end
+        set(0..6, TAKEN);
+        assert_eq!(free_run(&pages, 0, 4, 100), Some(6));
+        assert_eq!(free_run(&pages, 14, 4, 100), Some(6));
+        set(8..9, 101 - IDLE_FRAMES + 1); // let go one frame too late to be free
+        assert_eq!(free_run(&pages, 0, 4, 100), Some(9));
+        assert_eq!(free_run(&pages, 0, 4, 101), Some(6));
+        assert_eq!(free_run(&pages, 0, 8, 100), None);
+        set(0..16, TAKEN);
+        assert_eq!(free_run(&pages, 3, 1, u64::MAX / 2), None);
+        assert_eq!(free_run(&pages, 0, 17, 100), None);
+    }
+
+    /// A copy with a stand-in in a list keeps its number, and the pages stay the list's, until the list is cleared.
+    #[test]
+    fn a_lists_stand_in_holds_its_pages_and_its_copys_number() {
+        let held = Arc::new(Held::default());
+        let (place, pages) = (STANDS - 40, 3);
+        let stood = Stood::new(place, pages, &held);
+        let page = |k: u64| STAND_PAGES[(place + k) as usize].load(std::sync::atomic::Ordering::Relaxed);
+        assert!((0..3).all(|k| page(k) == TAKEN));
+        assert_eq!(Arc::strong_count(&held), 2);
+        drop(stood);
+        let end = held.0.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(end > 0 && Arc::strong_count(&held) == 1 && (0..3).all(|k| page(k) == end));
+        assert!(!over(end, end - 1) && !over(end, end + IDLE_FRAMES - 2) && over(end, end + IDLE_FRAMES - 1));
     }
 
     /// A range that begins and ends inside pages, and goes over a page's end, is reached byte for

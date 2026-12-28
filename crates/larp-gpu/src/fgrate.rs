@@ -305,8 +305,8 @@ mod tests {
         (all.len() as f64 / time * 1e3, f64::from(own) / time * 1e3, short, long)
     }
 
-    /// The target is met in even steps; how many are the title's own goes by the two rates, and a late frame
-    /// moves the steps off its pictures for good, except from 15 to 30.
+    /// The target is met in even steps; how many are the title's own goes by the two rates. What a late frame
+    /// does to that is for the steps to say; from 15 to 30 it does nothing.
     #[test]
     fn what_a_steady_cap_gives_with_a_target() {
         for target in [30, 40, 60] {

@@ -6,7 +6,9 @@
 //! The cap is held in two places:
 //!
 //! - **Before each present** ([`super::wait`], the flip event): the frames go out one interval
-//!   apart and never sooner to catch up. This alone keeps the cap, also outside the game's tick.
+//!   apart and never sooner to catch up. This alone keeps the cap. Only while the game ticks
+//!   ([`holds`]): loading screens and the films before the game go by the title's own cap, as what
+//!   is loaded there may be taken on frame by frame.
 //! - **At the start of the game's tick** ([`Start`]), before the pads are read: else the title
 //!   works ahead, its finished frames stand in line for their presents, and their input ages
 //!   there. The tick starts one interval after the last, and a little later where every frame of
@@ -16,7 +18,7 @@
 //! [`Start`] is pure: no clock is read and nothing sleeps in it.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use super::pace::Pace;
@@ -24,12 +26,17 @@ use super::pace::Pace;
 /// Frames a second; 0: off.
 static CAP: AtomicU32 = AtomicU32::new(0);
 static START: Mutex<Option<Start>> = Mutex::new(None);
+/// The title's game tick calls [`tick_begins`].
+static HOOKED: AtomicBool = AtomicBool::new(false);
 
 /// Frames looked at before the tick's start moves.
 const LOOK: u32 = 32;
 /// Frames without a move after one that came late to its present: what waits in line is what
 /// evens such frames out.
 const REST: u32 = 256;
+
+/// Without a game tick for this long the title is not in the game. (Longer than a hitch.)
+const AWAY: Duration = Duration::from_secs(1);
 
 /// Asks for a cap of `rate` frames a second (0: none), from any thread at any time.
 pub fn set(rate: u32) {
@@ -39,8 +46,32 @@ pub fn set(rate: u32) {
 }
 
 /// The interval of the cap, if there is one.
-pub(super) fn interval() -> Option<Duration> {
+fn interval() -> Option<Duration> {
     interval_of(CAP.load(Relaxed))
+}
+
+/// The title's game tick is hooked: [`tick_begins`] comes with each one.
+pub fn tick_hooked() {
+    HOOKED.store(true, Relaxed);
+}
+
+/// Whether the next present is held to the cap: there is one, and the game runs. A build of the title
+/// whose tick is not hooked never says so: there each present is held.
+pub(super) fn holds() -> bool {
+    CAP.load(Relaxed) != 0 && {
+        let ticked = START.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|s| s.ticked);
+        in_game(HOOKED.load(Relaxed), ticked, Instant::now())
+    }
+}
+
+/// `ticked`: when the last tick under a cap began.
+fn in_game(hooked: bool, ticked: Option<Instant>, now: Instant) -> bool {
+    !hooked || ticked.is_some_and(|t| now.saturating_duration_since(t) < AWAY)
+}
+
+/// The cap's interval where it is longer than the title's `clock`, else that.
+pub(super) fn over(clock: Duration) -> Duration {
+    interval().map_or(clock, |own| own.max(clock))
 }
 
 fn interval_of(rate: u32) -> Option<Duration> {
@@ -66,10 +97,16 @@ pub fn tick_begins() {
     if CAP.load(Relaxed) == 0 {
         return;
     }
-    let due = START.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().due(Instant::now());
+    // As it is now: the player may have moved the slider since the last present.
+    let interval = super::flip_interval();
+    let due = START.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().due(Instant::now(), interval);
     // (Not under the lock: the submit thread takes it.)
     std::thread::sleep(due.saturating_duration_since(Instant::now()));
-    START.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().pace.ended(due, Instant::now());
+    let mut start = START.lock().unwrap_or_else(|e| e.into_inner());
+    let start = start.get_or_insert_default();
+    let now = Instant::now();
+    start.pace.ended(due, now);
+    start.ticked = Some(now);
 }
 
 /// How long before its present's time a frame should be ready: for frames that take longer.
@@ -89,13 +126,20 @@ struct Start {
     rest: u32,
     /// Still to be added to the ticks' intervals.
     later: Duration,
+    /// When the last tick began.
+    ticked: Option<Instant>,
 }
 
 impl Start {
-    fn waited(&mut self, early: Duration, interval: Duration) {
+    /// Another interval: what was learnt at the one before goes.
+    fn go_by(&mut self, interval: Duration) {
         if interval != self.interval {
-            (self.interval, self.seen, self.later) = (interval, 0, Duration::ZERO);
+            (self.interval, self.seen, self.rest, self.later) = (interval, 0, 0, Duration::ZERO);
         }
+    }
+
+    fn waited(&mut self, early: Duration, interval: Duration) {
+        self.go_by(interval);
         if early.is_zero() {
             (self.rest, self.seen, self.later) = (REST, 0, Duration::ZERO);
         } else if self.rest > 0 {
@@ -110,8 +154,12 @@ impl Start {
         }
     }
 
-    /// When the tick that would start `now` may.
-    fn due(&mut self, now: Instant) -> Instant {
+    /// When the tick that would start `now` may, by the frames' `interval` as it is now. None is held before
+    /// the first present.
+    fn due(&mut self, now: Instant, interval: Duration) -> Instant {
+        if !self.interval.is_zero() {
+            self.go_by(interval);
+        }
         // A twentieth of a frame at most each time: the game's own steps stay even.
         let step = self.later.min(self.interval / 20);
         self.later -= step;
@@ -172,7 +220,7 @@ mod tests {
         for work in work {
             let mut tick = free[0];
             if at_the_tick {
-                let due = start.due(at(tick));
+                let due = start.due(at(tick), interval);
                 tick = ms(due);
                 start.pace.ended(due, due);
             }
@@ -253,13 +301,44 @@ mod tests {
         assert!(near(&with.0, &without.0) && near(&with.1, &without.1));
     }
 
+    /// A loading screen or a film: no tick, so the title's own cap alone. The slowest cap's ticks and a hitch
+    /// are still the game.
+    #[test]
+    fn the_present_is_held_only_while_the_game_ticks() {
+        let now = Instant::now();
+        assert!(!in_game(true, None, now), "loading before the first tick");
+        assert!(in_game(false, None, now), "no hook: the present is the only place to hold");
+        for (ms, held) in [(0, true), (67, true), (730, true), (1000, false), (60_000, false)] {
+            assert_eq!(in_game(true, Some(now), now + Duration::from_millis(ms)), held, "{ms}");
+        }
+    }
+
+    /// The slider moved in play: the very next tick goes by the new rate, one whole interval of it after the last,
+    /// and nothing learnt at the old one is left. (Off in between leaves the last held tick, long past or not.)
+    #[test]
+    fn another_cap_counts_from_the_next_tick() {
+        let zero = Instant::now();
+        let [slow, fast] = [15, 60].map(|rate| interval_of(rate).unwrap());
+        for (was, now) in [(slow, fast), (fast, slow)] {
+            let mut start = Start::default();
+            start.waited(Duration::ZERO, was);
+            start.pace.ended(zero, zero);
+            start.later = Duration::from_millis(9);
+            assert_eq!(start.due(zero + Duration::from_millis(5), now), zero + now);
+            assert_eq!((start.interval, start.rest, start.seen, start.later), (now, 0, 0, Duration::ZERO));
+            // One that is late already starts at once, and not sooner.
+            let late = zero + Duration::from_millis(80);
+            assert_eq!(start.due(late, now), late);
+        }
+    }
+
     #[test]
     fn no_present_yet_holds_no_tick() {
         let now = Instant::now();
         let mut start = Start::default();
         for n in 0..3 {
             let now = now + Duration::from_millis(n);
-            assert_eq!(start.due(now), now);
+            assert_eq!(start.due(now, Duration::from_millis(50)), now);
             start.pace.ended(now, now);
         }
     }

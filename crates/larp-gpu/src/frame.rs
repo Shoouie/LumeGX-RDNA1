@@ -169,7 +169,8 @@ pub(crate) fn presented(chain: &IDXGISwapChain3) {
     if !pacer_on() {
         return;
     }
-    let interval = flip_interval();
+    // (By what the wait before it went by: the title's clock alone where the real frame cap does not hold.)
+    let interval = if real::holds() { flip_interval() } else { clock_interval() };
     let now = Instant::now();
     pacer(|p| {
         p.line(now, interval);
@@ -271,7 +272,7 @@ fn clock_interval() -> Duration {
 
 /// The interval between two presents: the clock's, or that of the real frame cap ([`real`]) where it is longer.
 fn flip_interval() -> Duration {
-    real::interval().map_or(clock_interval(), |own| own.max(clock_interval()))
+    real::over(clock_interval())
 }
 
 /// Device method: events are scheduled at every tick.
@@ -348,8 +349,10 @@ pub(crate) extern "system" fn wait(
     let origin = kind == ORIGIN;
     let (mut tick, mut wait) = next_tick(kind);
     let mut limit = Duration::from_millis(u64::from(timeout_ms));
+    // (Looked at once: a change of the cap meanwhile counts from the next wait.)
+    let each = clock_interval();
     // A poll: its time is up before the clock's next tick can come.
-    let _timed = crate::framewaits::call(if limit < clock_interval() {
+    let _timed = crate::framewaits::call(if limit < each {
         crate::framewaits::Call::EventPoll
     } else {
         crate::framewaits::Call::EventWait
@@ -361,8 +364,8 @@ pub(crate) extern "system" fn wait(
     // time-out shorter than a tick) answer as before.
     // (The title polls the origin and blocks on the flip before each present: that one paces it.)
     // (The real frame cap is held here too, whatever the pacing.)
-    let capped = kind == FLIP && real::interval().is_some();
-    let even = (even_pacing() || capped) && limit >= clock_interval();
+    let capped = kind == FLIP && real::holds();
+    let even = (even_pacing() || capped) && limit >= each;
     let mut due = None;
     if even {
         // Even pacing: this wait ends one interval after the last one, or at once if it is
@@ -370,7 +373,7 @@ pub(crate) extern "system" fn wait(
         // to catch up (presents 14 ms apart after 45 ms ones at a 33 ms cap): over the
         // player's cap for that moment, and a judder with frame generation.
         let now = Instant::now();
-        let interval = if capped { flip_interval() } else { clock_interval() };
+        let interval = if capped { real::over(each) } else { each };
         let paced = kind == FLIP && pacer_on() && !generating();
         let mut end = pacer(|p| p.due(kind, now, interval, paced));
         if paced && end - now > limit {

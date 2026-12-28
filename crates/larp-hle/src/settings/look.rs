@@ -1347,7 +1347,8 @@ fn view(s: &State) -> View {
                 })
                 .collect();
             // A slider shows its own; a list of them all would fill the page.
-            let options = if is_slider(opt) { Vec::new() } else { options };
+            // (So it would of the real frame cap where the variable fixes it; the note below says its value.)
+            let options = if is_slider(opt) || opt.def.target == Target::RealFrameCap { Vec::new() } else { options };
             let mut notes = Vec::new();
             if opt.def.target == Target::FrameGeneration && is_slider(opt) && !larp_gpu::dlssfg::makes_any_rate() {
                 let kind = opt_of(s, "frame_generator").map_or("", |o| menu::setting_label(o.def));

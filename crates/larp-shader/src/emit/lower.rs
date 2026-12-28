@@ -3086,6 +3086,14 @@ fn host_widest_32() -> bool {
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
 }
 
+/// Whether a lane's number in a pixel or vertex program for waves of 32 is its place within 32
+/// lanes: where the host's waves may be wider, unless `LARP_HALF_LANES=0`. The key of a kept
+/// translation takes it for the programs it changes (`by_hash::HALF_LANES`).
+pub(super) fn lanes_in_halves() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !host_widest_32() && *ON.get_or_init(|| !std::env::var("LARP_HALF_LANES").is_ok_and(|v| v.trim() == "0"))
+}
+
 /// Whether the host is taken for an NVIDIA card: its widest wave is 32 lanes and it is not
 /// AMD's. Intel's cards answer to it too; what is done for NVIDIA's here gives the same
 /// values there. Both halves are among the settings the shader cache keys on.
@@ -14081,7 +14089,17 @@ impl<'a> Lower<'a> {
                 } else if self.s.mesh.is_none() {
                     self.cross_lane(false)?;
                 }
-                let lane = self.console_lane();
+                let mut lane = self.console_lane();
+                if self.mask_data == MaskData::Host && !self.x.native.wave64 && lanes_in_halves() {
+                    // A program for waves of 32 in a wave that may be of 64: each half of it is
+                    // such a wave, and the number is the lane's place in its half. (As it stood the
+                    // upper half's lanes all counted 32, one number for all.)
+                    let all = matches!(&inst.fields, Fields::Valu(v) if matches!(v.src.first(), Some(&Operand::Const(193))));
+                    if all {
+                        let k31 = k(self, 31);
+                        lane = self.s.m.bin(c, Bin::And, lane, k31);
+                    }
+                }
                 let below = if name == "v_mbcnt_lo_u32_b32" {
                     lane
                 } else {

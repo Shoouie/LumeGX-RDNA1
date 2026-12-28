@@ -871,6 +871,12 @@ mod reflection_tests;
 mod water_fog_tests;
 
 #[cfg(test)]
+mod light_tile_tests;
+
+#[cfg(test)]
+mod milky_glass_tests;
+
+#[cfg(test)]
 mod cascade_tests {
     use super::*;
 
@@ -936,7 +942,7 @@ mod picture_rules_tests {
             assert!(!LEGACY_ZERO[..i].contains(&h), "{h:016x} twice");
             assert!(lowering_of(h).legacy_zero);
         }
-        assert_eq!(LEGACY_ZERO.len(), 23);
+        assert_eq!(LEGACY_ZERO.len(), 26);
         assert_eq!(lowering_of(0), super::Lowering::default());
     }
 

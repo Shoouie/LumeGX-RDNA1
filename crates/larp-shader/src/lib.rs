@@ -200,7 +200,7 @@ mod switches_tests {
     /// selection and diagnostics, and the build-time source digest.
     const NOT_TRANSLATION_OUTPUT: &[&str] = &[
         "LARP_D3D12_DEBUG", "LARP_DXIL", "LARP_HOST_ADAPTER", "LARP_OWN_HITS", "LARP_SHADER_CORPUS", "LARP_SHADER_SOURCES",
-        "LARP_SHADER_SOURCE_FILES", "LARP_TEST_GBV", "LARP_WARP",
+        "LARP_SHADER_SOURCE_FILES", "LARP_TEST_GBV", "LARP_TEST_NEEDS_PROGRAMS", "LARP_WARP",
     ];
     fn larp_names(dir: &std::path::Path, out: &mut std::collections::BTreeSet<String>) {
         for entry in std::fs::read_dir(dir).unwrap() {

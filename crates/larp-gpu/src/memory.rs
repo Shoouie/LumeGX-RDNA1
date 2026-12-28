@@ -127,6 +127,8 @@ struct Numbered {
     leaving: std::cell::Cell<bool>,
     /// A shader came to it by a pointer it had read, when it had no number: it keeps this one ([`Memory::windows`]).
     missed: std::cell::Cell<bool>,
+    /// The frame its pages were emptied in, before its number goes ([`Memory::windows`]); 0: it is shown.
+    closed: std::cell::Cell<u64>,
 }
 
 impl Numbered {
@@ -167,6 +169,48 @@ const IDLE_FRAMES: u64 = 8;
 
 /// Frames nothing named a window of title memory for, after which it gives its number back ([`Memory::windows`]).
 const WINDOW_FRAMES: u64 = 300;
+
+/// The lists not yet cleared whose programs read title memory by address: the frame of each one's first ask ([`ready`]),
+/// by a number of its own.
+struct Readers(Mutex<std::collections::BTreeMap<u64, u64>>);
+
+static READERS: Readers = Readers(Mutex::new(std::collections::BTreeMap::new()));
+
+impl Readers {
+    fn open(&self) -> std::sync::MutexGuard<'_, std::collections::BTreeMap<u64, u64>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether one began to read in `frame` or before: it may have named what was named by then, and read what the
+    /// directory showed then.
+    fn since(&self, frame: u64) -> bool {
+        self.open().values().any(|&first| first <= frame)
+    }
+}
+
+/// A list's place among [`READERS`], until it is cleared, which is after its last submission has finished.
+pub(crate) struct Reading {
+    id: u64,
+    of: &'static Readers,
+}
+
+impl Reading {
+    /// The list reads in frame `now`.
+    fn note(reading: &mut Option<Reading>, of: &'static Readers, now: u64) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if reading.is_none() {
+            let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            of.open().insert(id, now);
+            *reading = Some(Reading { id, of });
+        }
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.of.open().remove(&self.id);
+    }
+}
 
 /// `LARP_WINDOWS_LET_GO` (on; 0: not): [`Memory::windows`] runs.
 fn windows_let_go() -> bool {
@@ -472,7 +516,10 @@ impl Memory {
         });
         let key = (Arc::as_ptr(shadow) as usize, section.map_or(u64::MAX, |s| s.0));
         let n = match self.by_shadow.get(&key) {
-            Some(&n) => usize::from(n),
+            Some(&n) => {
+                self.shown_again(usize::from(n));
+                usize::from(n)
+            }
             None => {
                 let Some(n) = self.number() else {
                     NO_NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -495,23 +542,8 @@ impl Memory {
                 // for: a structure is more than 64 KiB.
                 // shortcut: a page of a title buffer inside this one that
                 // has a copy of its own is given this copy too.
-                let mut pages = Vec::new();
-                let (first, len) = {
-                    let (first, len) = shadow.span();
-                    section.map_or((first, len), |(at, n)| (first + at, n))
-                };
-                let mut at = first.next_multiple_of(PAGE);
-                while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
-                    if self.copy_number(at / PAGE) == 0 {
-                        self.fill(
-                            at / PAGE,
-                            CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
-                            (at - first) as u32,
-                        );
-                        pages.push((at / PAGE) as u32);
-                    }
-                    at += PAGE;
-                }
+                let (first, len) = shadow.span();
+                let pages = self.show(n, section.map_or((first, len), |(at, n)| (first + at, n)));
                 self.copies[n] = Some(Numbered {
                     shadow: shadow.clone(),
                     id: self.handed,
@@ -521,11 +553,51 @@ impl Memory {
                     held: Arc::default(),
                     leaving: std::cell::Cell::new(false),
                     missed: std::cell::Cell::new(false),
+                    closed: std::cell::Cell::new(0),
                 });
                 n
             }
         };
         Ok((n, section))
+    }
+
+    /// Every whole page of `[first, first + len)` that shows nothing shows number `n` (an index): those pages.
+    fn show(&mut self, n: usize, (first, len): (u64, u64)) -> Vec<u32> {
+        let number = CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES");
+        let mut pages = Vec::new();
+        let mut at = first.next_multiple_of(PAGE);
+        while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
+            if self.copy_number(at / PAGE) == 0 {
+                self.fill(at / PAGE, number, (at - first) as u32);
+                pages.push((at / PAGE) as u32);
+            }
+            at += PAGE;
+        }
+        pages
+    }
+
+    /// Number `n` is asked for again before it went ([`Memory::windows`]): its pages show it as before.
+    fn shown_again(&mut self, n: usize) {
+        let Some(c) = self.copies[n].as_ref().filter(|c| c.closed.get() != 0) else { return };
+        c.closed.set(0);
+        let span = c.span();
+        // (A list that passed it over as named by none looks at it again.)
+        self.handed += 1;
+        let id = self.handed;
+        let pages = self.show(n, span);
+        if let Some(c) = self.copies[n].as_mut() {
+            (c.pages, c.id) = (pages, id);
+        }
+    }
+
+    /// The pages that show number `n` (an index) show nothing.
+    fn hide(&mut self, n: usize, pages: &[u32]) {
+        let number = CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES");
+        for &page in pages {
+            if self.copy_number(u64::from(page)) == number {
+                self.empty(u64::from(page));
+            }
+        }
     }
 
     /// An address of the layer's for `[at, at + len)` of title memory that `shadow` holds: pages of
@@ -591,6 +663,7 @@ impl Memory {
                     held: Arc::default(),
                     leaving: std::cell::Cell::new(false),
                     missed: std::cell::Cell::new(false),
+                    closed: std::cell::Cell::new(0),
                 });
                 n
             }
@@ -671,7 +744,8 @@ impl Memory {
             .iter()
             .enumerate()
             .filter_map(|(n, c)| c.as_ref().map(|c| (n, c)))
-            .filter(|(_, c)| c.idle(self.now))
+            // (Not one on its way out: a list may still read by its number.)
+            .filter(|(_, c)| c.closed.get() == 0 && c.idle(self.now))
             .min_by_key(|(_, c)| c.used.get())
             .map(|(n, _)| n)?;
         self.give_back(n);
@@ -690,12 +764,7 @@ impl Memory {
     /// [`Memory::give_back`], with the copy that had the number.
     fn take_back(&mut self, n: usize) -> Option<Numbered> {
         let c = self.copies.get_mut(n).and_then(Option::take)?;
-        let number = CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES");
-        for &page in &c.pages {
-            if self.copy_number(u64::from(page)) == number {
-                self.empty(u64::from(page));
-            }
-        }
+        self.hide(n, &c.pages);
         self.by_shadow.remove(&c.key());
         self.free
             .push(CopyNumber::try_from(n).expect("copy index is bounded by COPIES"));
@@ -748,12 +817,33 @@ impl Memory {
     /// window of 4 MiB. The number, and the view of it in each heap's run, kept the window from
     /// `crate::shadow::let_go_idle` until all [`COPIES`] numbers were out: 350 windows, 1.4 GB of the PC's
     /// memory, after ten minutes, and 4 GB in the end. One the card alone holds (`Shadow::owned`) stays.
-    fn windows(&mut self) -> Vec<Arc<Shadow>> {
+    ///
+    /// In two steps. Once the lists that named it have run (`readers`) its pages are emptied. The number, its view in the
+    /// heaps and the copy stay as they are until every list that began to read by address up to then has run too: one that
+    /// had looked the page up reads on in the same copy, never in another that has the number since. What names it or
+    /// misses a page of it meanwhile has it back.
+    ///
+    /// A program that comes to it by a pointer alone, and hit, is not seen: the directory's read leaves no mark. Its first
+    /// read after this gives 0, or its write is dropped, for the frames until its fault is seen; then it stays for good.
+    fn windows(&mut self, readers: &Readers) -> Vec<Arc<Shadow>> {
         let now = self.now;
-        let goes = |c: &Numbered| {
-            c.shadow.window() && !c.shadow.owned() && !c.missed.get() && c.used.get() + WINDOW_FRAMES <= now && c.idle(now)
+        let cold = |c: &Numbered| {
+            c.closed.get() == 0
+                && c.shadow.window()
+                && !c.shadow.owned()
+                && !c.missed.get()
+                && c.used.get() + WINDOW_FRAMES <= now
+                && c.idle(now)
+                && !readers.since(c.used.get())
         };
-        let numbers: Vec<usize> = (0..self.copies.len()).filter(|&n| self.copies[n].as_ref().is_some_and(goes)).collect();
+        for n in 0..self.copies.len() {
+            let Some(c) = self.copies[n].as_mut().filter(|c| cold(c)) else { continue };
+            c.closed.set(now.max(1));
+            let pages = std::mem::take(&mut c.pages);
+            self.hide(n, &pages);
+        }
+        let over = |c: &Numbered| c.closed.get() != 0 && c.idle(now) && !readers.since(c.closed.get());
+        let numbers: Vec<usize> = (0..self.copies.len()).filter(|&n| self.copies[n].as_ref().is_some_and(over)).collect();
         let gone: Vec<Arc<Shadow>> = numbers.into_iter().filter_map(|n| self.take_back(n)).map(|c| c.shadow).collect();
         // (The heaps' slots of them show the null view from their next look on.)
         self.handed += u64::from(!gone.is_empty());
@@ -797,8 +887,12 @@ impl Memory {
             }
         }
         for page in pages {
+            // (Past the directory: no page of the title's, and the last entry is nobody's.)
+            if page >= MEMORY_PAGES - 1 {
+                continue;
+            }
             let outcome = self.map(u64::from(page) * PAGE);
-            let n = usize::from(self.copy_number(u64::from(page).min(u64::from(MEMORY_PAGES) - 1)));
+            let n = usize::from(self.copy_number(u64::from(page)));
             if let Some(Some(c)) = n.checked_sub(1).and_then(|n| self.copies.get(n)) {
                 c.missed.set(true);
             }
@@ -1059,8 +1153,10 @@ pub(crate) fn ready(
     let m = guard.as_mut()?;
     let frame = crate::frame::current();
     m.now = frame;
+    Reading::note(&mut list.reading.lock().unwrap_or_else(|e| e.into_inner()), &READERS, frame);
     m.trees();
-    if m.frame != frame {
+    let begins = m.frame != frame;
+    if begins {
         m.frame = frame;
         if larp_shader::emit::lowered_walks() {
             crate::trees::line();
@@ -1068,9 +1164,6 @@ pub(crate) fn ready(
         m.refused.clear();
         m.take_faults();
         let_go.0.extend(m.left(frame));
-        if windows_let_go() {
-            let_go.0.extend(m.windows());
-        }
         if orphans_let_go() {
             let_go.0.extend(m.orphans());
         }
@@ -1091,6 +1184,10 @@ pub(crate) fn ready(
         if c >= 0x0100_0000 {
             m.name(u64::from(c) << 8);
         }
+    }
+    // (Behind the names: what this dispatch asks for is not among them.)
+    if begins && windows_let_go() {
+        let_go.0.extend(m.windows(&READERS));
     }
     let key = std::ptr::from_ref(heap) as usize;
     if !m.heaps.contains_key(&key) {
@@ -1334,18 +1431,54 @@ mod tests {
                 (!got.is_null()).then_some(got as u64)
             })
             .expect("addresses below 64 GiB");
+        // (Of the test's own: other tests' lists are none of its.)
+        static LISTS: Readers = Readers(Mutex::new(std::collections::BTreeMap::new()));
+        let reads = |now: u64| {
+            let mut list = None;
+            Reading::note(&mut list, &LISTS, now);
+            list
+        };
         let mut m = Memory::new().expect("the directory");
         (m.now, m.stood) = (1000, STANDS / 2);
+        let named_it = reads(m.now);
         m.map(at).expect("a copy");
         let copy = crate::shadow::find(at, 1).expect("the window");
         assert!(copy.window() && !copy.owned());
         m.now += WINDOW_FRAMES - 1;
-        assert!(m.windows().is_empty());
+        assert!(m.windows(&LISTS).is_empty());
         m.now += 1;
         let held = m.copies[0].as_ref().unwrap().held.clone();
-        assert!(m.windows().is_empty(), "a list has a stand-in of it");
+        assert!(m.windows(&LISTS).is_empty() && m.copy_number(at / PAGE) != 0, "a list has a stand-in of it");
         drop(held);
-        let (gone, handed) = (m.windows(), m.handed);
+        // A list that named it has not run: its pages stay.
+        assert!(m.windows(&LISTS).is_empty() && m.copy_number(at / PAGE) != 0);
+        drop(named_it);
+        // One that reads by address now may have looked the page up: the number stays with the copy until it has run.
+        let looked = reads(m.now);
+        assert!(m.windows(&LISTS).is_empty() && m.copy_number(at / PAGE) == 0);
+        assert!(m.copies[0].is_some() && m.free.is_empty());
+        // Named meanwhile, it is there again, with the same number.
+        let id = m.handed;
+        m.now += 1;
+        m.map(at).expect("the same copy");
+        assert!(m.copy_number(at / PAGE) == 1 && m.handed == id + 1 && Arc::ptr_eq(&m.copies[0].as_ref().unwrap().shadow, &copy));
+        m.now += WINDOW_FRAMES;
+        // (That list may have named it too.)
+        assert!(m.windows(&LISTS).is_empty() && m.copy_number(at / PAGE) != 0);
+        drop(looked);
+        let looked = reads(m.now);
+        assert!(m.windows(&LISTS).is_empty() && m.copy_number(at / PAGE) == 0);
+        // No number to spare: not that one, on its way out.
+        while m.copies.len() < COPIES as usize {
+            m.copies.push(None);
+        }
+        assert!(m.number().is_none() && m.copies[0].is_some());
+        m.now += 1;
+        let later = reads(m.now);
+        assert!(m.windows(&LISTS).is_empty());
+        drop(looked);
+        let (gone, handed) = (m.windows(&LISTS), m.handed);
+        drop(later);
         assert!(gone.len() == 1 && Arc::ptr_eq(&gone[0], &copy) && m.copy_number(at / PAGE) == 0);
         drop(gone);
         // (Its table's, and this one.)
@@ -1356,7 +1489,12 @@ mod tests {
         m.take_faults();
         assert!(m.copy_number(at / PAGE) != 0 && m.handed == handed + 1);
         m.now += 10 * WINDOW_FRAMES;
-        assert!(m.windows().is_empty() && m.copy_number(at / PAGE) != 0);
+        assert!(m.windows(&LISTS).is_empty() && m.copy_number(at / PAGE) != 0);
+        // Past the directory's end is no page.
+        // SAFETY: as above.
+        unsafe { m.faults.1.add(1).write_volatile(u32::MAX) };
+        m.take_faults();
+        assert_eq!(m.copy_number(u64::from(MEMORY_PAGES) - 1), 0);
     }
 
     /// Pages are given out in turn, never ones a list has or one let go of just now, and none if there are none.

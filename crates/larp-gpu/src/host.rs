@@ -3262,6 +3262,8 @@ pub(crate) struct HostList {
     has_barrier: std::sync::atomic::AtomicBool,
     /// The stand-in addresses its shaders are given ([`crate::memory::stand_in`]), its own until it is cleared.
     pub(crate) stands: Mutex<Vec<crate::memory::Stood>>,
+    /// Its programs read title memory by address, and since when.
+    pub(crate) reading: Mutex<Option<crate::memory::Reading>>,
     /// Its commands were lost ([`HostList::closed_without_memory`]).
     lost: std::sync::atomic::AtomicBool,
     /// It draws or dispatches: known at its close.
@@ -8716,6 +8718,7 @@ impl Host {
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
                 stands: Mutex::default(),
+                reading: Mutex::default(),
                 lost: std::sync::atomic::AtomicBool::new(false),
                 works: std::sync::atomic::AtomicBool::new(false),
                 structures: Default::default(),
@@ -13644,6 +13647,7 @@ impl HostList {
         self.has_away.store(false, Ordering::Relaxed);
         self.has_barrier.store(false, Ordering::Relaxed);
         self.stands.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.reading.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.lost.store(false, Ordering::Relaxed);
         self.works.store(false, Ordering::Relaxed);
         self.structures.clear();

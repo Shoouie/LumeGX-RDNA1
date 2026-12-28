@@ -69,6 +69,37 @@ struct Held {
     /// The title's memory of its header, while the word is not back.
     header: Option<usize>,
     span: Option<Span>,
+    /// The frame the title gave it back to its arena in ([`Room`]).
+    freed: Option<u64>,
+}
+
+/// The block of the title's structure arena (250 MB). The title's allocator hands out ranges of it, and only those have
+/// memory on the card: from the first structure put there ([`taken`]) until [`GRACE`] frames after the title's free.
+struct Room {
+    start: u64,
+    end: u64,
+    /// Held as one block: a structure went to a place the allocator does not know.
+    whole: bool,
+}
+
+static ROOMS: Mutex<Vec<Room>> = Mutex::new(Vec::new());
+/// Ranges of an arena the title gave back: the frame, and where.
+static FREED: Mutex<VecDeque<(u64, u64)>> = Mutex::new(VecDeque::new());
+
+/// The least size of a block taken for the arena's: the others are one top level each, 2 MB at most.
+const ROOM: u64 = 64 << 20;
+/// How many frames a range given back stays: lists recorded before the free still read it, the copy into a compacted
+/// structure among them.
+const GRACE: u64 = 120;
+
+fn rooms() -> std::sync::MutexGuard<'static, Vec<Room>> {
+    ROOMS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `LARP_TREE_ARENA` (on; 0: the arena's block has memory on the card whole, as before).
+fn by_range() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_TREE_ARENA").is_ok_and(|v| v.trim() == "0"))
 }
 
 struct Table {
@@ -226,7 +257,7 @@ fn hold(start: u64, len: u64, header: Option<usize>) -> Option<u64> {
     let gone: Vec<(u64, Held)> = over.into_iter().filter_map(|s| t.held.remove(&s).map(|h| (s, h))).collect();
     let id = t.next;
     t.next += 1;
-    t.held.insert(start, Held { end, id, header, span: Some(span) });
+    t.held.insert(start, Held { end, id, header, span: Some(span), freed: None });
     REACH[0].fetch_min(start, Ordering::AcqRel);
     REACH[1].fetch_max(end, Ordering::AcqRel);
     let mut c = changes();
@@ -356,6 +387,17 @@ pub(crate) fn block(at: u64, size: u64) {
     if at == 0 || size == 0 {
         return;
     }
+    if size >= ROOM && by_range() && space(at, size).is_some() {
+        rooms().push(Room { start: at, end: at + size, whole: false });
+        add(BLOCKS, 1);
+        add(BLOCK_BYTES, size);
+        tracing::info!(
+            at = format_args!("{at:#x}"),
+            size,
+            "the title's ray structures: their arena; what the title puts there has memory on the card, the rest none (LARP_TREE_ARENA)"
+        );
+        return;
+    }
     if hold(at, size, None).is_some() {
         add(BLOCKS, 1);
         add(BLOCK_BYTES, size);
@@ -366,9 +408,102 @@ pub(crate) fn block(at: u64, size: u64) {
     }
 }
 
-/// The title gives structure memory back at `at`: a range its arena handed out stays the arena's.
+/// A structure of the title's goes to `at` (`new`: built or copied there, not updated): where that is in its arena, the
+/// range its allocator gave it (`handed`: the size, 0 for none) has memory on the card from now on. Takes a lock of the
+/// title's: with none of the layer's held.
+pub(crate) fn taken(at: u64, new: bool, handed: impl FnOnce(u64) -> u64) {
+    let Some((start, end)) = rooms().iter().find(|r| r.start <= at && at < r.end && !r.whole).map(|r| (r.start, r.end)) else {
+        return;
+    };
+    // (Looked at and taken back from [`sweep`] under one lock.)
+    let there = |len: Option<u64>| {
+        let mut t = table_mut();
+        let Some(h) = t.held.get_mut(&at).filter(|h| len.is_none_or(|len| h.end == at + len)) else { return false };
+        h.freed = None;
+        true
+    };
+    if !new && there(None) {
+        return;
+    }
+    let len = handed(at);
+    if len == 0 || at + len > end {
+        if hold(start, end - start, None).is_some() {
+            rooms().iter_mut().filter(|r| r.start == start).for_each(|r| r.whole = true);
+        } else {
+            add(REFUSED, 1);
+        }
+        tracing::warn!(
+            at = format_args!("{at:#x}"),
+            len,
+            "the title's ray structures: one goes to a place of the arena its allocator does not know; the arena is held whole"
+        );
+        return;
+    }
+    if there(Some(len)) || hold(at, len, None).is_some() {
+        return;
+    }
+    let n = add(REFUSED, 1);
+    if n < 8 {
+        tracing::error!(at = format_args!("{at:#x}"), len, "the title's ray structures: no memory on the card for a new one");
+    }
+}
+
+/// `at` lies in an arena that is held by its ranges: the one there, if any, goes [`GRACE`] frames after `frame`.
+fn freed_in_room(at: u64, frame: u64) -> bool {
+    if !rooms().iter().any(|r| r.start <= at && at < r.end && !r.whole) {
+        return false;
+    }
+    if let Some(h) = table_mut().held.get_mut(&at) {
+        h.freed = Some(frame);
+        FREED.lock().unwrap_or_else(|e| e.into_inner()).push_back((frame, at));
+    }
+    true
+}
+
+/// Lets go what the title gave back [`GRACE`] frames before `now` and has not taken again.
+fn sweep(now: u64) {
+    loop {
+        let (frame, at) = {
+            let mut freed = FREED.lock().unwrap_or_else(|e| e.into_inner());
+            if freed.front().is_none_or(|(frame, _)| frame + GRACE > now) {
+                return;
+            }
+            freed.pop_front().expect("looked at")
+        };
+        // That very one, looked at and taken out under one lock: what lies there by now may be another's.
+        let end = {
+            let mut t = table_mut();
+            let Some(h) = t.held.get(&at).is_some_and(|h| h.freed == Some(frame)).then(|| t.held.remove(&at)).flatten() else {
+                continue;
+            };
+            let end = h.end;
+            let mut c = changes();
+            note_pages(&mut c.0, at, end);
+            c.1.push(h);
+            end
+        };
+        add(GONE, 1);
+        crate::descriptor::stage::changed(at, end);
+    }
+}
+
+/// The title gives structure memory back at `at`: a range its arena handed out stays the arena's where that is held whole.
 pub(crate) fn freed(at: u64) {
-    if at == 0 || (crate::bvh::in_arena(at) && crate::bvh::handed_out(at) != 0) {
+    if at == 0 {
+        return;
+    }
+    let ranged = crate::bvh::in_arena(at) && crate::bvh::handed_out(at) != 0;
+    if ranged {
+        freed_in_room(at, crate::frame::current());
+        return;
+    }
+    // (The arena's own block, at the title's end.)
+    let room = {
+        let mut rooms = rooms();
+        rooms.iter().position(|r| r.start == at).map(|i| rooms.swap_remove(i))
+    };
+    if let Some(room) = room {
+        let_go(room.start, room.end);
         return;
     }
     let block = table().held.get(&at).map(|h| h.end);
@@ -731,8 +866,9 @@ pub(crate) fn mirrored_write(bytes: u64) {
     add(MIRRORED_WRITE_BYTES, bytes);
 }
 
-/// Every ten seconds a line of what was done since the last.
+/// Once a frame: what was given back goes; and every ten seconds a line of what was done since the last.
 pub(crate) fn line() {
+    sweep(crate::frame::current());
     static LAST: Mutex<(Option<std::time::Instant>, [u64; N])> = Mutex::new((None, [0; N]));
     let Ok(mut last) = LAST.try_lock() else { return };
     let now = std::time::Instant::now();
@@ -742,14 +878,21 @@ pub(crate) fn line() {
     let ever: [u64; N] = std::array::from_fn(|i| EVER[i].load(Relaxed));
     let d: [u64; N] = std::array::from_fn(|i| ever[i] - last.1[i]);
     *last = (Some(now), ever);
-    let (held, waiting) = {
+    let arena = rooms().iter().find(|r| !r.whole).map_or((0, 0), |r| (r.start, r.end));
+    let (held, waiting, bytes, (in_arena, arena_bytes)) = {
         let t = table();
-        (t.held.len(), t.held.values().filter(|h| h.header.is_some()).count())
+        let sum = |(n, bytes), (s, h): (&u64, &Held)| (n + 1, bytes + h.end - s);
+        (
+            t.held.len(),
+            t.held.values().filter(|h| h.header.is_some()).count(),
+            t.held.iter().map(|(s, h)| h.end - s).sum::<u64>(),
+            t.held.range(arena.0..arena.1).fold((0u64, 0u64), sum),
+        )
     };
     tracing::info!(
         "the title's ray structures: {} sent up packed ({} KB), {} unpacked by the card ({} since the start), {} still packed \
          behind it, {} asked for again meanwhile; {} built or updated, {} copied; {} stages of its builder run, {} lost; {} sizes \
-         asked, {} given; now {held} held, {waiting} waiting for their header; {} given back; not taken: {} not packed, {} unreadable, {} without memory, {} \
+         asked, {} given; now {held} held ({} MB; {in_arena} of them, {} MB, in the arena), {waiting} waiting for their header; {} given back; not taken: {} not packed, {} unreadable, {} without memory, {} \
          calls refused, {} without a list, {} headers not read; {} views written of memory the processor has too ({} KB); \
          triangle data read by address: {} ranges with their own copy, {} by page",
         d[SENT],
@@ -764,6 +907,8 @@ pub(crate) fn line() {
         d[STAGES_LOST],
         d[SIZES_ASKED],
         d[SIZES_GIVEN],
+        bytes >> 20,
+        arena_bytes >> 20,
         d[GONE],
         d[NOT_PACKED],
         d[UNREADABLE],
@@ -802,7 +947,7 @@ mod tests {
         let mut t = Table { spaces: Vec::new(), held: BTreeMap::new(), next: 1 };
         assert!(t.at(5).is_none() && t.meeting(0, u64::MAX).is_empty());
         for (start, end) in [(0x1_0100, 0x1_0200), (0x1_0200, 0x3_0000)] {
-            t.held.insert(start, Held { end, id: 1, header: None, span: None });
+            t.held.insert(start, Held { end, id: 1, header: None, span: None, freed: None });
         }
         assert_eq!(t.at(0x1_01FF).map(|h| h.end), Some(0x1_0200));
         assert_eq!(t.at(0x1_0200).map(|h| h.end), Some(0x3_0000));
@@ -846,6 +991,50 @@ mod tests {
         assert_eq!(pages.iter().copied().collect::<Vec<_>>(), [1]);
         note_pages(&mut pages, 0x2_0000, 0x3_0001);
         assert_eq!(pages.into_iter().collect::<Vec<_>>(), [1, 2, 3]);
+    }
+
+    /// Of the arena only what the title's allocator handed out has memory: from a build on, over a free for as long as lists
+    /// may read it, and for good if it is taken again meanwhile. An address the allocator does not know has it all held.
+    #[test]
+    #[ignore = "requires D3D12, no title (LARP_WARP=1: the software device)"]
+    fn an_arena_has_memory_where_a_structure_was_put() {
+        if crate::host::host().is_none() {
+            assert!(std::env::var_os("LARP_WARP").is_none(), "LARP_WARP is set, and no software device was made");
+            return;
+        }
+        let base = 0xE_0000_0000u64;
+        let (_, sparse) = new_space(base, base + ROOM).expect("a reserved buffer");
+        block(base, ROOM);
+        let has = |at: u64| table().at(base + at).map(|h| h.end - base);
+        assert!(has(0).is_none());
+        let (a, b) = (0x100u64, 0x5_0000u64);
+        taken(base + a, true, |_| 0x2_0000);
+        taken(base + b, true, |_| 0x1_0000);
+        assert_eq!((has(a), has(a + 0x1_FFFF), has(b)), (Some(a + 0x2_0000), Some(a + 0x2_0000), Some(b + 0x1_0000)));
+        assert!(has(0).is_none() && has(a + 0x2_0000).is_none());
+        taken(base + b, false, |_| panic!("an update asks nothing"));
+        // Given back, both; one is taken again before its time, in the same size.
+        assert!(freed_in_room(base + a, 10) && freed_in_room(base + b, 10));
+        sweep(10 + GRACE - 1);
+        assert!(has(a).is_some() && has(b).is_some());
+        taken(base + b, true, |_| 0x1_0000);
+        sweep(10 + GRACE);
+        assert!(has(a).is_none() && has(b).is_some());
+        // The free of one that is not there any more takes nothing of what lies there now.
+        taken(base + a, true, |_| 0x2_0000);
+        assert!(freed_in_room(base + a, 300));
+        taken(base + a + 0x1_0000, true, |_| 0x8000);
+        sweep(300 + GRACE);
+        assert_eq!((has(a), has(a + 0x1_0000)), (None, Some(a + 0x1_8000)));
+        // Taken again over the end of another: the other goes.
+        taken(base + b - 0x100, true, |_| 0x8000);
+        assert_eq!((has(b - 1), has(b + 0x7F00)), (Some(b + 0x7F00), None));
+        taken(base + 0x9_0000, true, |_| 0);
+        assert_eq!((has(0), has(ROOM - 1)), (Some(ROOM), Some(ROOM)));
+        assert!(!freed_in_room(base + a, 20));
+        rooms().clear();
+        let_go(base, base + ROOM);
+        drop(sparse);
     }
 
     /// Two packed structures that share a page, from the title's call to its next look at their

@@ -27,7 +27,9 @@
 //! own: it creates each of its few thousand before its world. They are the
 //! slowest to make again from a blob, a thread that dispatches with one not
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
-//! passes and frames read ([`Pending::lasting`]).
+//! passes and frames read ([`Pending::lasting`]). With
+//! `LARP_COMPUTE_KEPT=dispatched` only those earlier runs dispatched, or the
+//! shipped list has ([`computes_kept`]).
 //!
 //! With `LARP_PIPELINE_HOLD=drawn` ([`hold_drawn`]) the title is held only
 //! for the pipelines draws and dispatches of earlier runs asked for (the
@@ -421,7 +423,8 @@ impl Pending {
         // recently drawn of them, the others as those nothing asked for
         // ([`kept_from_the_start`]).
         let drawn = !self.computes() && self.keys().any(kept_from_the_start);
-        let warming = !self.computes() && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        let lasts = self.computes() && computes_kept(only_dispatched(), dispatched_list(), &self.key);
+        let warming = !lasts && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
         // (while the driver has the code those blobs are for, `super::lost`)
         super::blobs::lacked();
         super::dynbias::take_refused();
@@ -485,7 +488,7 @@ impl Pending {
         if drawn && made.is_some() {
             KEPT_DRAWN.fetch_add(1, Ordering::Relaxed);
         }
-        let keep = made.is_none() || compute || drawn || {
+        let keep = made.is_none() || lasts || drawn || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -1127,6 +1130,32 @@ fn dispatched_list() -> &'static HashSet<String> {
         dispatched.extend(super::shipped::list().dispatched.iter().cloned());
         dispatched
     })
+}
+
+/// `LARP_COMPUTE_KEPT=dispatched` (`all`, the default): of the compute pipelines only those of [`dispatched_list`] are kept
+/// from the start.
+///
+/// The title creates 2,614 with its own ray-traced light, 980 of them the hits' shading, one for each kind of material; a
+/// drive through the city dispatched 1,026. Each kept one holds its driver code in the card's memory, some 0.17 MB. One
+/// let go is made from its blob at its first dispatch, which waits for it: a millisecond or so where the driver still has
+/// the code, a whole compile where it has lost it unnoticed ([`KEPT_6GB`]'s RX 7600). So it is asked for, not the default.
+fn only_dispatched() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_COMPUTE_KEPT").is_ok_and(|v| v.trim().eq_ignore_ascii_case("dispatched"));
+        if on {
+            tracing::info!(
+                listed = dispatched_list().len(),
+                "pipelines: of the compute ones only those dispatched before are kept from the start (LARP_COMPUTE_KEPT)"
+            );
+        }
+        on
+    })
+}
+
+/// Whether the compute pipeline with `key` is kept once made though nothing has asked for it. With nothing listed, all are.
+fn computes_kept(only_dispatched: bool, dispatched: &HashSet<String>, key: &str) -> bool {
+    !only_dispatched || dispatched.is_empty() || dispatched.contains(key)
 }
 
 /// `LARP_PIPELINE_HOLD` (`all`, the default, or `drawn`): what the title is
@@ -5436,7 +5465,7 @@ mod glass_tests {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{KEPT_4GB, KEPT_6GB, kept_cap, kept_of};
+    use super::{KEPT_4GB, KEPT_6GB, computes_kept, kept_cap, kept_of};
     use crate::cardmem::CardSize::{Gb4, Gb6, Gb8, Larger};
     use std::collections::HashSet;
 
@@ -5450,6 +5479,15 @@ mod kept_cap_tests {
         }
         let by_size = [Gb4, Gb6, Gb8, Larger].map(|s| kept_cap(Some(" Auto "), s));
         assert_eq!(by_size, [Some(KEPT_4GB), Some(KEPT_6GB), None, None]);
+    }
+
+    #[test]
+    fn compute_pipelines_are_kept_unless_only_the_dispatched_are_asked_for() {
+        let listed: HashSet<String> = ["seen".to_owned()].into();
+        assert!(computes_kept(false, &listed, "new") && computes_kept(true, &listed, "seen"));
+        assert!(!computes_kept(true, &listed, "new"));
+        // A first start without a list keeps all.
+        assert!(computes_kept(true, &HashSet::new(), "new"));
     }
 
     #[test]

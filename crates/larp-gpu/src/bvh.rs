@@ -373,6 +373,12 @@ pub extern "system" fn own_build(this: usize, list: usize, count: u32, descs: *c
         let slots = crate::rt::post_asks(entry);
         // Type and flags; the scratch memory.
         let new = read::<u32>(entry + 12).is_some_and(|flags| flags & UPDATE == 0);
+        // Its memory, and its scratch memory where that is the arena's too.
+        for (word, at) in [0, SCRATCH as u64].into_iter().filter_map(|word| Some((word, read::<u64>(entry + 8 * word)?))) {
+            if at != 0 && (word == 0 || new) {
+                crate::trees::taken(at, new, handed_out);
+            }
+        }
         let centres = new && centres_met() && read::<u64>(entry + 8 * SCRATCH as u64).is_some_and(|at| at != 0);
         if slots.is_empty() && !centres {
             continue;
@@ -411,6 +417,7 @@ pub extern "system" fn own_rehydrate(this: usize, list: usize, count: u32, descs
 /// The title has its own builder copy a structure: counted, as the title asked.
 pub extern "system" fn own_copy(this: usize, list: usize, dest: u64, source: u64, mode: u32) {
     crate::trees::copied();
+    crate::trees::taken(dest, true, handed_out);
     // SAFETY: as in `own_build`.
     let own: extern "system" fn(usize, usize, u64, u64, u32) = unsafe { std::mem::transmute(OWN[2].load(Ordering::Acquire)) };
     own(this, list, dest, source, mode);

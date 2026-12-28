@@ -291,6 +291,11 @@ fn font_for(c: &mut Canvas, geo: Geo, text: &str, px: f32, room: f32) -> Font {
 }
 
 impl Impacts {
+    /// Whether nothing at all is known of what the row picked costs.
+    pub(super) fn unmeasured(&self) -> bool {
+        self.picked.as_ref().is_some_and(|m| m.impact.weight == Weight::Unmeasured)
+    }
+
     #[cfg(test)]
     pub(super) fn has_meter(&self) -> bool {
         self.picked.is_some()
@@ -315,6 +320,34 @@ impl Impacts {
     /// `choosing` in place of the row's own. How high it is.
     pub(super) fn draw_meter(&self, c: &mut Canvas, geo: Geo, (x0, x1): (f32, f32), y: f32, choosing: Option<usize>) -> f32 {
         let Some(m) = &self.picked else { return 0.0 };
+        // Without a rating there is nothing to say of it, only what was measured of the memory here.
+        let rated = m.impact.weight.bars() > 0;
+        if rated {
+            self.draw_rating(c, geo, (x0, x1), y, choosing);
+        }
+        let mut high = if rated { 78.0 } else { 0.0 };
+        if let Some(text) = &m.memory.logged {
+            let font = (BODY_FACE, geo.px(21.0), 400);
+            for l in c.wrap(text, font, geo.s(x1 - x0)) {
+                c.text(geo.x(x0), geo.y(y + high), &l, font, SUB);
+                high += (27.0 * geo.text).max(28.0);
+            }
+        }
+        let total = m.memory.totals.get(choosing.unwrap_or(m.now)).and_then(Option::as_ref);
+        let text = total.map(|mb| larp_core::i18n::format("look.vram.total", &[mb])).or_else(|| m.memory.line.map(|key| t(key).to_owned()));
+        if let Some(text) = text {
+            let font = (BODY_FACE, geo.px(21.0), 400);
+            for l in c.wrap(&text, font, geo.s(x1 - x0)) {
+                c.text(geo.x(x0), geo.y(y + high), &l, font, if total.is_some() { TEXT } else { SUB });
+                high += (27.0 * geo.text).max(28.0);
+            }
+        }
+        if high > 0.0 { high + 10.0 } else { 0.0 }
+    }
+
+    /// The bars and their word, with what the row loads and how the value compares with the default.
+    fn draw_rating(&self, c: &mut Canvas, geo: Geo, (x0, x1): (f32, f32), y: f32, choosing: Option<usize>) {
+        let Some(m) = &self.picked else { return };
         // What it is, and at the right what it loads, each in a frame.
         let mid = geo.y(y);
         let mut right = geo.x(x1);
@@ -336,8 +369,7 @@ impl Impacts {
             c.capsule(geo.x(x0 + step * n as f32), mid - thick / 2.0, geo.s(step - 6.0), thick, rgb);
         }
         let word = t(match m.impact.weight {
-            Weight::Unmeasured => "look.impact.unmeasured",
-            Weight::None => "look.impact.none",
+            Weight::Unmeasured | Weight::None => return,
             Weight::Low => "look.impact.low",
             Weight::Medium => "look.impact.medium",
             Weight::High => "look.impact.high",
@@ -349,7 +381,7 @@ impl Impacts {
             // Leave half the remaining line for the comparison and its arrow.
             strong = c.fit_font(word, strong, (geo.x(x1) - left - geo.s(44.0)) / 2.0);
         }
-        c.text(left, mid, word, strong, if m.impact.weight == Weight::Unmeasured { SUB } else { TEXT });
+        c.text(left, mid, word, strong, TEXT);
         if let Some(than) = comparison {
             let text = t(match than {
                 Ordering::Less => "look.impact.lighter",
@@ -367,24 +399,6 @@ impl Impacts {
             c.text(at, mid, text, font, rgb);
             arrow(c, geo, at - geo.s(16.0), mid, than);
         }
-        let mut high = 78.0;
-        if let Some(text) = &m.memory.logged {
-            let font = (BODY_FACE, geo.px(21.0), 400);
-            for l in c.wrap(text, font, geo.s(x1 - x0)) {
-                c.text(geo.x(x0), geo.y(y + high), &l, font, SUB);
-                high += (27.0 * geo.text).max(28.0);
-            }
-        }
-        let total = m.memory.totals.get(choosing.unwrap_or(m.now)).and_then(Option::as_ref);
-        let text = total.map(|mb| larp_core::i18n::format("look.vram.total", &[mb])).or_else(|| m.memory.line.map(|key| t(key).to_owned()));
-        if let Some(text) = text {
-            let font = (BODY_FACE, geo.px(21.0), 400);
-            for l in c.wrap(&text, font, geo.s(x1 - x0)) {
-                c.text(geo.x(x0), geo.y(y + high), &l, font, if total.is_some() { TEXT } else { SUB });
-                high += (27.0 * geo.text).max(28.0);
-            }
-        }
-        high + 10.0
     }
 
     /// The widths of the two columns beside the help's list of values, the card's time and its memory (0: none), with
@@ -506,6 +520,16 @@ mod tests {
         s.opts.iter_mut().find(|o| o.def.key == "lod_scale").unwrap().title = Some(1.0);
         let m = view(&s).impact.picked.unwrap();
         assert_eq!(m.values[m.now], Some(Ordering::Less));
+    }
+
+    /// Only a row nobody measured is called untested, and the word stands alone.
+    #[test]
+    fn untested_is_only_said_of_what_was_not_measured() {
+        let _one = RATES.lock().unwrap_or_else(|e| e.into_inner());
+        larp_core::i18n::initialize(Some("en"));
+        let says = |key: &str| view(&picked(key, None, "small")).notes.iter().any(|n| n.trim() == "Untested");
+        assert!(says("tree_quality") && says("water_quality"));
+        assert!(!says("local_shadow_quality") && !says("draw_scale"));
     }
 
     /// The marks stand on their own lines, and an option that is not one of graphics has neither mark nor meter.

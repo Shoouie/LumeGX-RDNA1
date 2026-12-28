@@ -1363,8 +1363,9 @@ fn view(s: &State) -> View {
         }
         None => (String::new(), String::new(), Vec::new(), Vec::new()),
     };
-    if matches!(list.get(at), Some(&Item::Opt(o)) if s.opts[o].def.page == Page::Untested) {
-        notes.push(format!("\t{}", t("menu.page_about.untested")));
+    let impact = meter::of(s, &tabs[tab], at);
+    if impact.unmeasured() && matches!(list.get(at), Some(&Item::Opt(o)) if s.opts[o].def.page == Page::Untested) {
+        notes.push(format!("\t{}", t("menu.page.untested")));
     }
     for l in &mut lines {
         if let Line::Row { value, values, .. } = l {
@@ -1386,7 +1387,7 @@ fn view(s: &State) -> View {
     drop(scrolls);
     let pressable = list.get(at).is_some_and(|i| values_of(s, i).is_some());
     View {
-        impact: meter::of(s, &tabs[tab], at),
+        impact,
         scroll,
         pressable,
         chinese,

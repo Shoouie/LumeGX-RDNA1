@@ -178,7 +178,7 @@ pub(super) fn mix(list: &HostList, device: &ID3D12Device, pass: &Pass, list7: &I
 /// The constant `count` of the shaders' text.
 const C_COUNT: u32 = 1;
 
-/// The counts, back from the card every few seconds: a line of what a frame had.
+/// The counts, back from the card in the frames that are counted: a line of what one had.
 struct Told(ID3D12Resource, u64);
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Told {}
@@ -198,17 +198,16 @@ impl Drop for Told {
         let last = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace((now, self.1));
         let Some((before, frame)) = last.filter(|l| l.1 < self.1) else { return };
         let of = self.1 - frame;
-        let each = |k: usize| (f64::from(now[k].wrapping_sub(before[k])) / of as f64).round() as u64;
+        // (One of them is counted, `crate::swrttitle::counts`.)
+        let each = |k: usize| now[k].wrapping_sub(before[k]);
         tracing::info!("cloth: a frame of the last {of} has {} probes on cloth in rooms (room for {MOST}); of their back rays {} met something, {} left the tree, {} of those have the sky, {} have no answer", each(4), each(0), each(1), each(3), each(2));
     }
 }
 fn told(list: &HostList, device: &ID3D12Device, list7: &ID3D12GraphicsCommandList7, kept: &ID3D12Resource) {
-    static FRAMES: AtomicU64 = AtomicU64::new(0);
-    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    let frame = FRAMES.fetch_add(1, Relaxed) + 1;
-    if !title::due(&LAST, 5) {
+    if !crate::swrttitle::counts() {
         return;
     }
+    let frame = crate::frame::current();
     let Some(back) = readback(device, SUMS as u64 * 4) else { return };
     wait(list7, SHADED, COPIED_FROM);
     // SAFETY: an open list; both buffers live, the range inside them.
@@ -442,6 +441,7 @@ mod tests {
                     (c[0], c[C_COUNT as usize], c[2], c[3], c[4], c[5]) = (frame, frame & 1, 64, 64, probes, tiles);
                     (c[7], c[12], c[16], c[20], c[23], c[24]) = (1, 8, 32, self.tree.1, probes.div_ceil(tiles), flags);
                     card.list.SetComputeRoot32BitConstants(P_CONSTANTS, CONSTANTS, c.as_ptr().cast(), 0);
+                    card.list.SetComputeRoot32BitConstant(P_G4, 0, rays::G4_FILL);
                     card.list.SetPipelineState(&self.pipes[k]);
                     card.list.Dispatch([probes.div_ceil(64), 1, groups[0], groups[0], groups[1]][k], 1, 1);
                 }

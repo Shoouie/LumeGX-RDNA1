@@ -650,8 +650,8 @@ static const uint CAR_STEPS = 8;
 bool behind_vehicle(float3x3 inv, float3 o, float3 d, float2 size) {
     [loop] for (uint i = 1; i <= CAR_STEPS; i++) {
         float f = float(i) / CAR_STEPS;
-        float3 q = project(inv, o + d * (CAR_REACH * f * sqrt(f) + 0.03), size);
-        if (q.z <= 0.05 || any(q.xy < 0) || any(q.xy > size - 1)) return false;
+        float3 q = project_on(inv, o + d * (CAR_REACH * f * sqrt(f) + 0.03), size);
+        if (q.z <= 0.05 || any(q.xy < 0) || any(q.xy > size - PIXEL_LAST)) return false;
         float s = depth[int2(q.xy)];
         if (s <= 0) continue;
         float zs = lin_depth(s);

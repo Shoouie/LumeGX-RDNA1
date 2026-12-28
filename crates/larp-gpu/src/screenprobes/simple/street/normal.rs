@@ -164,7 +164,7 @@ fn a_shop_open_to_the_street_is_not_dark() {
                 for v in &SHOP[..2] {
                     let view = b.look(v.1, v.2);
                     let l = settle(&mut b, &view, 60);
-                    let should = should(&b.scene, &view);
+                    let should = should(&b.scene, &view, 1.0);
                     let (bright, due) = (picture(&view, &l), picture(&view, &should));
                     let inside: Vec<usize> = (0..PROBES as usize).filter(|i| view.at[*i].is_some_and(|(p, _)| p[1] > 0.3)).collect();
                     let mean = |m: &[f32]| inside.iter().map(|i| m[*i]).sum::<f32>() / inside.len() as f32;
@@ -196,11 +196,11 @@ fn a_shop_open_to_the_street_is_not_dark() {
 }
 
 /// Each probe's light, followed ray by ray.
-fn should(scene: &Scene, seen: &Seen) -> Vec<f32> {
+pub(super) fn should(scene: &Scene, seen: &Seen, day: f32) -> Vec<f32> {
     let points = &seen.at;
     let at: Vec<usize> = (0..PROBES as usize).collect();
     std::thread::scope(|s| {
-        let parts: Vec<_> = at.chunks(at.len().div_ceil(8)).map(|c| s.spawn(move || c.iter().map(|i| points[*i].map_or(0.0, |(p, n)| scene.truth(p, n, 1.0))).collect::<Vec<_>>())).collect();
+        let parts: Vec<_> = at.chunks(at.len().div_ceil(8)).map(|c| s.spawn(move || c.iter().map(|i| points[*i].map_or(0.0, |(p, n)| scene.truth(p, n, day))).collect::<Vec<_>>())).collect();
         parts.into_iter().flat_map(|p| p.join().unwrap()).collect()
     })
 }
@@ -216,7 +216,7 @@ fn a_man_before_a_sunlit_window_is_no_shadow() {
         b.openings = vec![WINDOW];
         let looks = VIEWS.map(|(_, e, y)| b.look(e, y));
         let view = &looks[0];
-        let due = should(&b.scene, view);
+        let due = should(&b.scene, view, 1.0);
         for turns in [0, 1] {
             if turns > 0 {
                 looks.iter().for_each(|seen| drop(settle(&mut b, seen, 40)));

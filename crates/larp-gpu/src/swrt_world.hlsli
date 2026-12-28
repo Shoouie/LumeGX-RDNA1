@@ -255,16 +255,19 @@ void world_settle(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     if (ray == 0) {
         world_own.Store3(FILL_ROWS + nth * 12, stays ? uint3(tile, held.zw & uint2(0xffff, ~0u)) : uint3(tile, inside ? tally.y : 0, nearest));
 #endif
-        world_tag(world_name(item.x >> 29, world_place(item.x >> 29, world_cell(item.x, level))), inside ? max(world_frame, 1u) : 0);
-        world_own.InterlockedAdd(FILL_COUNTS, 1, was);
+        if (partly) world_count(WORLD_HALVES, 1);
+        world_tag(name, inside || (stays && (held.z & WORLD_IS_PARTLY) == 0) ? max(world_frame, 1u) : 0);
+        if (same && !inside && !partly) world_count(stays ? WORLD_KEPT : WORLD_BACK, 1);
+        if (stays) world_counts.InterlockedAdd(tile * 4, world_own.Load(slot + 16), was);
+        world_count(FILL_COUNTS, 1);
         // (512: the higher digit in the title's count.)
         if (walled) {
             world_counts.InterlockedAdd(tile * 4, backs * 512 + tally.x - backs, was);
-            world_own.InterlockedAdd(WORLD_WALLED, 1, was);
+            world_count(WORLD_WALLED, 1);
         } else if (inside) {
-            world_own.InterlockedAdd(FILL_COUNTS + 4, 1, was);
-            world_own.InterlockedAdd(FILL_COUNTS + 8, tally.x, was);
-            world_own.InterlockedAdd(FILL_COUNTS + 12, 256 - tally.x - tally.z, was);
+            world_count(FILL_COUNTS + 4, 1);
+            world_count(FILL_COUNTS + 8, tally.x);
+            world_count(FILL_COUNTS + 12, 256 - tally.x - tally.z);
             world_counts.InterlockedAdd(tile * 4, tally.x, was);
         } else if (partly) world_counts.InterlockedAdd(tile * 4, tally.y, was);
         else if (tally.y >= 128) world_count(FILL_COUNTS + 16, 1);
@@ -303,7 +306,7 @@ void world_settle(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     sky = sky && sky_from(world_place(item.x >> 29, world_cell(item.x, of)) + asfloat(world_grid.Load3(944)) - asfloat(tree.Load3(16)));
     if (sky && (r.y & WORLD_UP) != 0) {
         r = uint3(0xffff0000u, 0, asuint(10000.0));
-        world_own.InterlockedAdd(WORLD_SKY, 1, was);
+        world_count(WORLD_SKY, 1);
     }
     r.y &= 0x1fff;
     if ((ray & 1) == 0) {
@@ -377,7 +380,7 @@ void world_end(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             uint cell = c.z + n.y * (c.y + n.x * (c.x + n.x * start));
             world_marks[cell] = WORLD_MARK;
             world_marks_too[cell] = WORLD_MARK;
-            world_own.InterlockedAdd(WORLD_ASKED, 1, was);
+            world_count(WORLD_ASKED, 1);
         }
     }
 #ifdef STREET_RAYS
@@ -387,7 +390,7 @@ void world_end(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 #endif
     float size = asfloat(world_grid.Load(0x41c + start * 16)) / n.x, most = 6.928203 * size;
     if (most >= asfloat(tree.Load(28)) || b.z <= most) return;
-    world_own.InterlockedAdd(FILL_COUNTS + 20, 1, was);
+    world_count(FILL_COUNTS + 20, 1);
     // The texel the ray's way lies in: the title takes that one, unmixed.
     uint2 texel = 1 + min(uint2(world_texel(way) * 16), 15u);
     float4 sum = 0;
@@ -426,8 +429,8 @@ void world_end(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     }
     if (sum.w <= 0) return;
     float3 light = sum.xyz / sum.w;
-    world_own.InterlockedAdd(FILL_COUNTS + 24, 1, was);
-    world_own.InterlockedAdd(FILL_COUNTS + 28, uint(min(dot(light, LUMA), 16.0) * 65536 + 0.5), was);
+    world_count(FILL_COUNTS + 24, 1);
+    world_count(FILL_COUNTS + 28, uint(min(dot(light, LUMA), 16.0) * 65536 + 0.5));
     world_hits.Store3(at, asuint(light));
 #ifdef STREET_RAYS
     world_hits.Store4(at + 24, uint4(asuint(10000.0), 0, 0, street ? 7 : 4));

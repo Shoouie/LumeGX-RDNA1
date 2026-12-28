@@ -536,6 +536,8 @@ groupshared float3 cache_light[64];
 groupshared float3 cache_way[64];
 groupshared uint cache_into;
 #ifdef TITLE_LIGHT
+// The brightness of each, for the level by which a switch is told.
+groupshared float cache_bright[64];
 groupshared bool cache_lost;
 #endif
 #ifdef STREET_RAYS
@@ -580,6 +582,9 @@ void cache_add(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         none = got_light == 0;
         tree.Store(from, 0);
     }
+#endif
+#ifdef TITLE_LIGHT
+    cache_bright[gi] = dot(cache_light[gi], LUMA);
 #endif
     cache_way[gi] = texel_direction_at(float2(gi & 7, gi >> 3) + ray_offset_of(p, w), n);
 #ifdef RAY_WEIGHT
@@ -663,11 +668,15 @@ void cache_add(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             // comes out, and those that end in the dark not at all: the level of what most rays with light meet, which one ray more or
             // less hardly moves, and which goes down with a lamp that goes off as all it lit does.
             float plain = 1e20, with_light = 0;
-            for (uint d = 0; d < 64; d++) with_light += dot(cache_light[d], LUMA) > 0 ? 1 : 0;
-            [loop] for (uint turn = 0; turn < SWITCH_TURNS; turn++) {
+            // (From the brightnesses each thread has worked out for itself.) A turn that comes out as the one before it ends
+            // them: every other would too. (Where no ray is held, as in most looks, that is the second.)
+            for (uint d = 0; d < 64; d++) with_light += cache_bright[d] > 0 ? 1 : 0;
+            float before = 0;
+            [loop] for (uint turn = 0; turn < SWITCH_TURNS && plain != before; turn++) {
+                before = plain;
                 float most = SWITCH_HOLD * plain;
                 plain = 0;
-                for (uint r = 0; r < 64; r++) plain += min(dot(cache_light[r], LUMA), most);
+                for (uint r = 0; r < 64; r++) plain += min(cache_bright[r], most);
                 plain /= max(with_light, 1);
             }
             tree.InterlockedAdd(at + 76, uint(clamp(plain / cache_unit(), 0, 2000) * CACHE_UNIT + 0.5), was);
@@ -709,7 +718,7 @@ void cache_settle(uint3 id : SV_DispatchThreadID)
     uint lit = tree.Load(at + 72);
 #ifdef TITLE_LIGHT
     // (How full the table is: places no other piece could have now.)
-    {
+    [branch] if (!uncounted) {
 #ifdef STREET_RAYS
         bool street = id.x >= CACHE_SLOTS;
         uint life = street ? STREET_LIFE : CACHE_SPARE;

@@ -23,6 +23,58 @@ pub(crate) fn summed() -> bool {
     on() && *ON.get_or_init(|| std::env::var("LARP_SWRT_LIGHT_LOG").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// Whether our passes over the rooms' rays count what their lines in the log say: in one frame of four seconds, the same for all of them,
+/// which is the frame a line tells of. (An atomic add a ray or a probe, for nobody in every other frame.) The rays' own count of probes and
+/// whether the view is all in rooms are had of every frame all the same: more than the log asks for them.
+pub(crate) fn counts() -> bool {
+    static TURN: std::sync::Mutex<Turn> = std::sync::Mutex::new(Turn { last: None, frame: None });
+    // (The tests' frames follow each other by no clock.)
+    #[cfg(test)]
+    {
+        if let Some(counted) = COUNTED.get() {
+            return counted;
+        }
+    }
+    TURN.lock().unwrap_or_else(|e| e.into_inner()).of(crate::frame::current(), std::time::Instant::now())
+}
+/// When a frame was counted last, and what the newest frame was told: whatever asks later in it is told the same, though the time may
+/// run out between the two. (A pass that has not counted, and a copy of its counts for the log, would say of a sound frame that no ray ran.)
+struct Turn {
+    last: Option<std::time::Instant>,
+    frame: Option<(u64, bool)>,
+}
+impl Turn {
+    fn of(&mut self, frame: u64, at: std::time::Instant) -> bool {
+        if let Some((_, told)) = self.frame.filter(|f| f.0 == frame) {
+            return told;
+        }
+        let due = self.last.is_none_or(|last| at.saturating_duration_since(last) >= std::time::Duration::from_secs(4));
+        if due {
+            self.last = Some(at);
+        }
+        self.frame = Some((frame, due));
+        due
+    }
+}
+#[cfg(test)]
+#[test]
+fn a_frame_has_one_answer() {
+    let (start, after) = (std::time::Instant::now(), |ms| std::time::Duration::from_millis(ms));
+    let mut turn = Turn { last: None, frame: None };
+    assert!(turn.of(1, start) && turn.of(1, start + after(5000)), "the first frame is counted, to its end");
+    assert!(!turn.of(2, start + after(3990)));
+    assert!(!turn.of(2, start + after(4010)), "the time runs out within a frame that was told no");
+    assert!(turn.of(3, start + after(4020)) && turn.of(3, start + after(4030)), "the next one is counted, all of it");
+    assert!(!turn.of(4, start + after(4040)));
+}
+#[cfg(test)]
+thread_local! {
+    /// What [`counts`] says in a test (None: as in play).
+    pub(crate) static COUNTED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(Some(true)) };
+}
+/// What says "not counted" in the low bits beside the tree's bytes, for the title's cache and its sun (`fill_uncounted`, `sun_uncounted`).
+pub(crate) const UNCOUNTED: u32 = 16;
+
 /// What the switches ask for: the rooms' light by the title (`LARP_SWRT_LIGHT=title`), and our rays' ends in its world probes
 /// (`LARP_SWRT_WORLD=1`). Read here and nowhere else, by [`settle`] and, before there is a device, by [`may`].
 fn asked(var: impl Fn(&str) -> Option<String>) -> (bool, bool) {

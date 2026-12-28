@@ -21,9 +21,12 @@ Texture2D<float3> title_light : register(t14);
 // What stands in the title's record of a hit where no room is known.
 static const uint NO_ROOM = 0x1ffd;
 
-void title_count(uint k, bool one) {
+void title_count_always(uint k, bool one) {
     uint n = WaveActiveCountBits(one), was;
     if (WaveIsFirstLane() && n != 0) hits.InterlockedAdd(TITLE_COUNTS + k * 4, n, was);
+}
+void title_count(uint k, bool one) {
+    [branch] if (!uncounted) title_count_always(k, one);
 }
 // A unit vector as the record has it: the octahedron's y in bits 6 to 10, its x in 11 to 15.
 uint title_normal(float3 n) {
@@ -144,7 +147,8 @@ void title_walk(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     title_count(TITLE_STREET, street);
     title_count(TITLE_STREET + 1, street && left);
 #endif
-    title_count(4, active && gi == 0);
+    // (More than the log asks for these: `crate::rthold`, `title::indoors`.)
+    title_count_always(4, active && gi == 0);
     title_count(5, none);
     title_count(7, none && title_numbered(room));
 }

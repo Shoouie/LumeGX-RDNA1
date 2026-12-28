@@ -94,7 +94,7 @@ void exits_near(uint3 id : SV_DispatchThreadID)
         float3 dir = reflect(normalize(p), n);
         // The ray as the eye sees it, a straight line: a step is no more than a multiply and a division.
         float3 v0 = mul(inv, p + n * (0.02 + 0.004 * z)), vd = mul(inv, dir);
-        float2 by = float2(0.5, -0.5) * size, add = 0.5 * size - 0.5;
+        float2 by = float2(0.5, -0.5) * size, add = 0.5 * size - PIXEL_OFF;
         // Its first step and its last, or where it comes to the eye's plane; a pixel more on each side for the rounding.
         float t1 = vd.z < 0 ? min(12.03, (v0.z - 0.05) / -vd.z) : 12.03;
         float3 e0 = v0 + vd * 0.03, e1 = v0 + vd * max(t1, 0.03);
@@ -111,13 +111,13 @@ void exits_near(uint3 id : SV_DispatchThreadID)
                 float t = 12 * f * f + 0.03;
                 float3 q = v0 + vd * t;
                 q.xy = q.xy / q.z * by + add;
-                if (q.z <= 0.05 || any(q.xy < 0) || any(q.xy > size - 1)) break;
+                if (q.z <= 0.05 || any(q.xy < 0) || any(q.xy > size - PIXEL_LAST)) break;
                 uint lane = (i - 1) & 3;
                 [branch] if (lane == 0) {
                     [unroll] for (uint m = 0; m < 4; m++) {
                         float fm = float(i + m) / 32;
                         float3 qm = v0 + vd * (12 * fm * fm + 0.03);
-                        int2 at = int2(clamp(qm.xy / qm.z * by + add, 0, size - 1));
+                        int2 at = int2(clamp(qm.xy / qm.z * by + add, 0, size - PIXEL_LAST));
                         ahead[m] = depth[at];
                         ahead_g[m] = stencil[at].g;
                     }

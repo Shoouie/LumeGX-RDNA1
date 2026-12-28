@@ -1,6 +1,9 @@
 // The light kept (`sky`, past the lamps' level): for each cell of the occupancy grid six slots of 8 bytes, one a side its surface may face
 // (+x, -x, +y, -y, +z, -z), so the two sides of a wall are kept apart. A slot is its light (R9G9B9E5, the scene's units)
 // and which of the cells that share it (each axis' cell / 64, 4 bits) wrote it when (the clock in 8 ticks, 20 bits).
+// reach sky in kept_find, kept_means, kept_groups: SKY_END
+// reach words in kept_groups: 12
+// reach sky in kept_air: SKY_END
 static const uint KEPT_AT = LAMP_AT + 96;
 static const uint KEPT_SLOTS = occ_cells * occ_cells * occ_cells * 6;
 // Behind them, for up to KEPT_PROBES of the probes, the mean light of the air about them (as a slot's) and where
@@ -35,6 +38,8 @@ static const uint KEPT_DROPPED = KEPT_STATE + 120;
 // - how many of last frame's probes near the camera (TOLD_NEAR) stood outside (low half) and in rooms (high half), lit or not:
 //   with SIMPLE_GLARE, for the processor (`simple::glare`).
 static const uint KEPT_VIEW = KEPT_STATE + 124;
+// - while no surface takes light from the air: which quarters of its places have been let go since (`kept_groups`, a bit each).
+static const uint KEPT_AIR_GONE = KEPT_STATE + 128;
 // The share of the light kept that a probe takes (under 1: our own light in it cannot grow without end).
 static const float KEPT_SHARE = 0.9;
 // A slot's share of the new light a tick, and what bounds that: a pixel's to so many times the mean of its slot's others
@@ -617,6 +622,21 @@ groupshared float rest_share;   // what the new look counts (1: nothing held bef
 groupshared uint rest_word;     // the sets' light with it
 #endif
 
+// Whether any surface takes light from the air in this frame.
+bool air_wanted() { return (g4_flags & G4_OCC) != 0 && sky.Load(KEPT_AIR_ON) != 0; }
+// The dispatch of `kept_air` (`words`). Where the air is not wanted each place is looked at once more, a quarter of them a frame, which
+// lets go what it holds; from then on every look would write the nothing that is there, and none is started. So the first frame that wants
+// the air again finds every place empty, as if all had been looked at all the time, and fills them as after that.
+[numthreads(1, 1, 1)]
+void kept_groups()
+{
+    bool all_of_them = (hygiene & HY_RESET) != 0, wanted = air_wanted();
+    uint all_gone = (1u << AIR_EVERY) - 1, gone = sky.Load(KEPT_AIR_GONE);
+    bool starts = wanted || gone != all_gone;
+    sky.Store(KEPT_AIR_GONE, wanted ? 0 : all_of_them ? all_gone : (gone | 1u << value % AIR_EVERY) & all_gone);
+    words.Store3(0, uint3(starts ? 2 * AIR_PLACES / (all_of_them ? 1 : AIR_EVERY) : 0, 1, 1));
+}
+
 // A group a place, a thread a way.
 [numthreads(64, 1, 1)]
 void kept_air(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
@@ -629,7 +649,7 @@ void kept_air(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     int3 k = low + ((int3(id & 31, (id >> 5) & 31, (id >> 10) & 15) - low) & (AIR_CELLS - 1));
     int3 c = k * s;
     // Not where nothing is looked up: by full day outside no surface takes light from the air.
-    bool wanted = (g4_flags & G4_OCC) != 0 && sky.Load(KEPT_AIR_ON) != 0;
+    bool wanted = air_wanted();
     int own = occ_at(c, origin);
     wanted = wanted && own >= 0 && occ.Load(own) == OCC_EMPTY;
     if (gi == 0) air_near = 0;

@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::Pass;
+use super::{P_WORDS, Pass, histfill};
 use crate::lighting::Light;
 
 const SOURCE: &str = include_str!("../screenprobes_simple.hlsl");
@@ -178,14 +178,59 @@ fn text(signs: bool, on: bool, log: bool) -> String {
     format!("{signs}{before}{}{between}\r\n{SOURCE}", super::source())
 }
 
-/// The probes' program, where [`on`]; none if it or the light kept by place could not be made (the trace runs then,
+/// The probes' programs: two make the list of the placed ones and start the third over it. (About four slots in ten hold a probe in play.)
+pub(super) struct Probes {
+    probes: ID3D12PipelineState,
+    lists: [ID3D12PipelineState; 2],
+}
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Probes {}
+// SAFETY: as above.
+unsafe impl Sync for Probes {}
+const LISTS: [windows::core::PCSTR; 2] = [windows::core::s!("simple_lists"), windows::core::s!("simple_groups")];
+/// `text` for the list, as it runs in play. (Without it `simple_probes` takes a slot a group, as most benches start it.)
+pub(super) fn listed(text: &str) -> String {
+    format!("#define SIMPLE_LISTED 1\r\n{text}")
+}
+
+impl Probes {
+    pub(super) fn new(device: &ID3D12Device, root: &ID3D12RootSignature, root_bytes: &[u8], text: &str) -> windows::core::Result<Probes> {
+        let codes = crate::ours::codes(&listed(text), &[ENTRY, LISTS[0], LISTS[1]], windows::core::s!("cs_5_1"))?;
+        let made = |i: usize| crate::pipeline::ours_compute(device, root, root_bytes, &codes[i]);
+        Ok(Probes { probes: made(0)?, lists: [made(1)?, made(2)?] })
+    }
+
+    /// Each probe's light. `args`: the buffer of the trace's dispatches, which does not run, and the dispatch; `words`: what lies at u0.
+    ///
+    /// # Safety
+    /// An open list with our heap, root signature and live resources bound; the caller waits for the last pass.
+    pub(super) unsafe fn record(&self, l: &ID3D12GraphicsCommandList, list7: &ID3D12GraphicsCommandList7, probes: u64, (args, dispatch): (&ID3D12Resource, &ID3D12CommandSignature), words: u64, wait: impl Fn()) {
+        // SAFETY: the function's.
+        unsafe {
+            let [lists, groups] = &self.lists;
+            l.SetPipelineState(lists);
+            l.Dispatch(probes.div_ceil(64) as u32, 1, 1);
+            wait();
+            histfill::use_list(list7, args, false);
+            l.SetComputeRootUnorderedAccessView(P_WORDS, args.GetGPUVirtualAddress());
+            l.SetPipelineState(groups);
+            l.Dispatch(1, 1, 1);
+            histfill::use_list(list7, args, true);
+            wait();
+            l.SetComputeRootUnorderedAccessView(P_WORDS, words);
+            l.SetPipelineState(&self.probes);
+            l.ExecuteIndirect(dispatch, 1, args, 0, None, 0);
+        }
+    }
+}
+
+/// The probes' programs, where [`on`]; none if they or the light kept by place could not be made (the trace runs then,
 /// without the lighting set).
-pub(super) fn pipe(device: &ID3D12Device, pass: &Pass) -> Option<&'static ID3D12PipelineState> {
+pub(super) fn pipe(device: &ID3D12Device, pass: &Pass) -> Option<&'static Probes> {
     pass.kept.as_ref().filter(|_| on())?;
-    static PIPE: OnceLock<Option<ID3D12PipelineState>> = OnceLock::new();
+    static PIPE: OnceLock<Option<Probes>> = OnceLock::new();
     PIPE.get_or_init(|| {
-        crate::ours::codes(&source(), &[ENTRY], windows::core::s!("cs_5_1"))
-            .and_then(|c| crate::pipeline::ours_compute(device, &pass.root, &pass.root_bytes, &c[0]))
+        Probes::new(device, &pass.root, &pass.root_bytes, &source())
             .map_err(|e| tracing::error!("screen probes: the simple light's pipeline could not be made ({e})"))
             .ok()
     })

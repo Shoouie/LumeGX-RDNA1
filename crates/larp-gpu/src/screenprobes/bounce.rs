@@ -180,6 +180,7 @@ pub(crate) fn gathered(list: &HostList, state: &mut State, views: &Views, args: 
     let l = &list.list();
     let (cpu, table) = pass.table_for(list, device);
     let slot = |k: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + (k * pass.step) as usize };
+    let logged = crate::swrttitle::counts();
     // SAFETY: slots of our heap; live resources, which the list keeps below; an open list.
     unsafe {
         device.CreateUnorderedAccessView(&marks.shadow.buffer, None::<&ID3D12Resource>, Some(&marks_view(&marks)), slot(0));
@@ -197,13 +198,17 @@ pub(crate) fn gathered(list: &HostList, state: &mut State, views: &Views, args: 
             (ROOT_WRITTEN + 3, told.gpu()),
         ];
         t.bind(l, Some((&pass.heap_of(table), table)), &views);
-        l.SetComputeRoot32BitConstant(ROOT_CONSTANTS, crate::swrt::told_of(bytes) & !31 | sun::told(), C_BYTES);
+        l.SetComputeRoot32BitConstant(ROOT_CONSTANTS, crate::swrt::told_of(bytes) & !31 | sun::told() | if logged { 0 } else { crate::swrttitle::UNCOUNTED }, C_BYTES);
+        l.SetComputeRoot32BitConstant(ROOT_CONSTANTS, places::entries(&[(records.len, 384), (counts.len, 4)], 32768), places::C_ENTRIES);
         l.SetPipelineState(&t.walk);
         // (As many groups as the title's own, of which ours need half: the shader leaves the rest.)
         l.ExecuteIndirect(&pass.trace.dispatch, 1, args.0, args.1, None, 0);
         wait(&list7, ALL, ALL);
     }
-    counted(list, device, &list7, &t.own);
+    if logged {
+        counted(list, device, &list7, &t.own);
+        SUMS.store(true, Relaxed);
+    }
     list.keep(tree);
     list.keep(&t.own);
     list.keep(&t.spare);
@@ -256,8 +261,17 @@ pub(super) fn told(list: &HostList, state: &mut State, views: &Views, own: &ID3D
     state.after_foreign(list);
 }
 
-/// The title has just made the harmonics of its cache's light: what the cells filled have come to.
+/// Whether the light of the cells filled in this frame is to be summed up ([`summed`]): a frame that is counted.
+static SUMS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn sums() -> bool {
+    SUMS.load(Relaxed)
+}
+/// The title has just made the harmonics of its cache's light: what the cells filled have come to, for the log alone. (The mark it takes
+/// off a row, "told", is only that no cell counts twice there and says its rooms twice in [`told`]; the next gather's rows are new ones.)
 pub(crate) fn summed(list: &HostList, state: &mut State, views: &Views) {
+    if !SUMS.swap(false, Relaxed) {
+        return;
+    }
     let Some(t) = crate::host::host().and_then(|h| passes(&h.device)) else { return };
     let Some(kept) = words(views, 1, 3, true).filter(|w| w.len >= CACHE_LEAST * 56) else { return missing("harmonics (only for this log's light)") };
     let Ok(list7) = list.list().cast::<ID3D12GraphicsCommandList7>() else { return };
@@ -329,7 +343,7 @@ fn missing(what: &str) {
     MISSING.say(PASS, &format!("cache: {what}"), SO);
 }
 
-/// The counts, back from the card every few seconds.
+/// The counts, back from the card in the frames that are counted.
 struct Counted(ID3D12Resource, u64);
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Counted {}
@@ -349,8 +363,9 @@ impl Drop for Counted {
         static LAST: Mutex<Option<([u32; WORDS], u64)>> = Mutex::new(None);
         let Some((before, frame)) = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace((now, self.1)).filter(|l| l.1 < self.1) else { return };
         let of = self.1 - frame;
-        let each = |k: usize| f64::from(now[k].wrapping_sub(before[k])) / of as f64;
+        // (One of them is counted, `crate::swrttitle::counts`; of the light the one before it, which is summed behind the copy.)
         let since: [u32; WORDS] = std::array::from_fn(|k| now[k].wrapping_sub(before[k]));
+        let each = |k: usize| f64::from(since[k]);
         let mean = f64::from(since[LIGHT + 1]) / 65536.0 / f64::from(since[LIGHT].max(1));
         tracing::info!(
             "bounce: a frame of the last {of}: {:.0} cells of the title's cache walked, {:.1} of them in rooms and filled; {:.0} of their rays met a surface, {:.1} left the tree (dark, but for {:.1} up to the sky: LARP_SWRT_DAYLIGHT=1); {:.1} cells in rooms left out, the tree is not whole there. \
@@ -364,17 +379,7 @@ impl Drop for Counted {
     }
 }
 fn counted(list: &HostList, device: &ID3D12Device, list7: &ID3D12GraphicsCommandList7, own: &ID3D12Resource) {
-    const EVERY: std::time::Duration = std::time::Duration::from_secs(4);
-    static FRAMES: AtomicU64 = AtomicU64::new(0);
-    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    let frame = FRAMES.fetch_add(1, Relaxed) + 1;
-    {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_some_and(|l| l.elapsed() < EVERY) {
-            return;
-        }
-        *last = Some(std::time::Instant::now());
-    }
+    let frame = crate::frame::current();
     let Some(back) = readback(device, 4 * WORDS as u64) else { return };
     // SAFETY: an open list; both buffers live, the range inside them.
     unsafe { list.list().CopyBufferRegion(&back, 0, own, 0, 4 * WORDS as u64) };
@@ -601,6 +606,7 @@ pub(super) mod tests {
             card.device.CreateUnorderedAccessView(&marks, None::<&ID3D12Resource>, Some(&view), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu });
             card.device.CreateUnorderedAccessView(&far, None::<&ID3D12Resource>, Some(&uav(DXGI_FORMAT_R16_FLOAT)), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + card.pass.step as usize });
         }
+        let (entries, quiet) = (std::cell::Cell::new(0u32), std::cell::Cell::new(0u32));
         let run = |pso: &ID3D12PipelineState, records: &ID3D12Resource, groups: u32| {
             let at = |r: &ID3D12Resource| unsafe { r.GetGPUVirtualAddress() };
             // SAFETY: an open list; live buffers and pipelines.
@@ -610,7 +616,8 @@ pub(super) mod tests {
                     (ROOT_WRITTEN + 1, at(&counts)), (ROOT_WRITTEN + 2, at(&own)), (ROOT_WRITTEN + 3, at(&told)), (ROOT_WRITTEN + 4, at(&rooms)), (ROOT_WRITTEN + 5, at(&nearest)),
                 ];
                 t.bind(&card.list, Some((&card.pass.heap_of(table), table)), &views);
-                card.list.SetComputeRoot32BitConstant(ROOT_CONSTANTS, all.len() as u32 * 4 | if sky { 7 } else { 0 } | if walls { 8 } else { 0 }, C_BYTES);
+                card.list.SetComputeRoot32BitConstant(ROOT_CONSTANTS, all.len() as u32 * 4 | if sky { 7 } else { 0 } | if walls { 8 } else { 0 } | quiet.get(), C_BYTES);
+                card.list.SetComputeRoot32BitConstant(ROOT_CONSTANTS, entries.get(), places::C_ENTRIES);
                 card.list.SetPipelineState(pso);
                 card.list.Dispatch(groups, 1, 1);
             }
@@ -735,13 +742,29 @@ pub(super) mod tests {
         assert!((f64::from(own[LIGHT + 1]) / 65536.0 - if walls { 0.75 } else { 1.75 }).abs() < 0.005);
         assert_eq!(own[LIGHT + 2..].iter().sum::<u32>(), 3 - u32::from(walls));
 
+        // A frame in which nothing is counted for the log has the same records, rows and hits for the title, and its counts stay.
+        let sides = [0, crate::swrttitle::UNCOUNTED].map(|bit| {
+            let (before, had) = (words(own_at, WORDS), words(&counts, 4));
+            let records = buffer(&[7; 384]);
+            quiet.set(bit);
+            run(&t.walk, &records, 8);
+            let (now, has) = (words(own_at, BYTES as usize / 4), words(&counts, 4));
+            let added: Vec<u32> = (0..WORDS).map(|k| now[k].wrapping_sub(before[k])).collect();
+            let hits: Vec<u32> = (0..4).map(|k| has[k] - had[k]).collect();
+            (card.read(&records, 0, 4 * 384), now[WORDS..].to_vec(), hits, added)
+        });
+        quiet.set(0);
+        let [counted, uncounted] = &sides;
+        assert!((&counted.0, &counted.1, &counted.2) == (&uncounted.0, &uncounted.1, &uncounted.2), "what is not counted changes the light");
+        assert!(counted.3[0] == 4 && uncounted.3.iter().all(|&n| n == 0), "{:?}", uncounted.3);
+
         // More cells than there is room for: as many as there is, and nothing is written behind our buffer's end.
         let more = buffer(&[(PROBES as u32 + 8) * 2, 1, 1, 0]);
         // SAFETY: an open list; live buffers.
         unsafe { card.list.CopyBufferRegion(&args, 0, &more, 0, 16) };
         card.run();
         run(&t.walk, &buffer(&[7; 384]), (PROBES as u32 + 8) * 2);
-        assert_eq!(words(own_at, 1)[0], 4 + PROBES as u32);
+        assert_eq!(words(own_at, 1)[0], 8 + PROBES as u32);
         assert!(card.read(own_at, BYTES, 4096 * 4).iter().all(|&b| b == 0xAB), "written behind the end");
     }
 

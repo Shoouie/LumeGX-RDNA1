@@ -125,6 +125,10 @@ void fill_mark(float3 at, float3 way) {
     }
     if (cell >= 0) fill_marks[cell] = 64;
 }
+void fill_count(uint at, uint n) {
+    uint was;
+    [branch] if (!fill_uncounted) fill_own.InterlockedAdd(at, n, was);
+}
 [WaveSize(32)]
 [numthreads(64, 1, 1)]
 void fill_walk(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
@@ -177,36 +181,36 @@ void fill_walk(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         uint was;
 #ifdef STREET_RAYS
         if (outdoors) {
-            fill_own.InterlockedAdd(FILL_OUTDOORS, 1, was);
-            fill_own.InterlockedAdd(FILL_OUTDOORS + 4, hits_all, was);
-            fill_own.InterlockedAdd(FILL_OUTDOORS + 8, 64 - hits_all - unknown, was);
+            fill_count(FILL_OUTDOORS, 1);
+            fill_count(FILL_OUTDOORS + 4, hits_all);
+            fill_count(FILL_OUTDOORS + 8, 64 - hits_all - unknown);
             fill_counts.InterlockedAdd(tile * 4, hits_all, was);
         }
 #endif
-        fill_own.InterlockedAdd(FILL_COUNTS, 1, was);
+        fill_count(FILL_COUNTS, 1);
         // (128: the higher digit in the title's count.)
         if (walled) fill_counts.InterlockedAdd(tile * 4, backs * 128 + hits_all - backs, was);
         else if (inside) {
-            fill_own.InterlockedAdd(FILL_COUNTS + 4, 1, was);
-            fill_own.InterlockedAdd(FILL_COUNTS + 8, hits_all, was);
-            fill_own.InterlockedAdd(FILL_COUNTS + 12, 64 - hits_all - unknown, was);
+            fill_count(FILL_COUNTS + 4, 1);
+            fill_count(FILL_COUNTS + 8, hits_all);
+            fill_count(FILL_COUNTS + 12, 64 - hits_all - unknown);
             fill_counts.InterlockedAdd(tile * 4, hits_all, was);
-            if (sky) fill_own.InterlockedAdd(FILL_SKY, skies, was);
+            if (sky) fill_count(FILL_SKY, skies);
             // Where those are whose rays leave: far from the tree's middle, more than a quarter of a cell's, on the grid's coarser levels.
             uint left_it = 64 - hits_all - unknown;
             if (dot(from, from) > 16.0 * 16.0) {
-                fill_own.InterlockedAdd(FILL_COUNTS + 20, 1, was);
-                fill_own.InterlockedAdd(FILL_COUNTS + 24, left_it, was);
+                fill_count(FILL_COUNTS + 20, 1);
+                fill_count(FILL_COUNTS + 24, left_it);
             }
             if (left_it > 16) {
-                fill_own.InterlockedAdd(FILL_COUNTS + 28, 1, was);
-                fill_own.InterlockedAdd(FILL_COUNTS + 36, left_it, was);
+                fill_count(FILL_COUNTS + 28, 1);
+                fill_count(FILL_COUNTS + 36, left_it);
             }
             if (level > 0) {
-                fill_own.InterlockedAdd(FILL_COUNTS + 40, 1, was);
-                fill_own.InterlockedAdd(FILL_COUNTS + 44, left_it, was);
+                fill_count(FILL_COUNTS + 40, 1);
+                fill_count(FILL_COUNTS + 44, left_it);
             }
-        } else if (rooms > 31) fill_own.InterlockedAdd(FILL_COUNTS + 16, 1, was);
+        } else if (rooms > 31) fill_count(FILL_COUNTS + 16, 1);
         if (nth == 0) {
             fill_own.Store(FILL_PROBES, probes_now);
             // The sun at a hit from the cascades: the title's bit for it says "lit" everywhere without its sun ray. Where those are ours

@@ -3037,7 +3037,7 @@ pub(crate) fn fill() -> Fill {
 }
 /// What the passes are told of it, and of [`night`] above it.
 pub(crate) fn fill_word() -> u32 {
-    fill().word | night() | u32::from(crate::swrttitle::summed()) << 21 | by_picture()
+    fill().word | night() | crate::swrtstreet::drives() | u32::from(crate::swrttitle::summed()) << 21 | by_picture() | u32::from(!crate::swrttitle::counts()) << 23
 }
 /// `LARP_SWRT_SWITCH=0`: with the title's light too a lamp counts as switched when the picture says so, not when the surfaces' own light
 /// does (`switch_by_pieces` in `swrt_cache.hlsli`).

@@ -96,10 +96,17 @@ void street_cells(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     int3 world = base + local;
     uint tag = 0x80000000u | (world.x & 1023) | (world.y & 1023) << 10 | (world.z & 1023) << 20;
     uint slot = SL_CELLS + (group * 32 + k) * SL_BYTES;
-    uint2 head = sky.Load2(slot);
-    float3 light = asfloat(sky.Load3(slot + 8));
-    uint4 sum = sky.Load4(slot + 20);
-    float2 state = asfloat(sky.Load2(SL_HEAD + 16));
+    // (By day the cells rest: nothing of them is read.)
+    uint2 head = 0;
+    float3 light = 0;
+    uint4 sum = 0;
+    float2 state = 0;
+    [branch] if (night) {
+        head = sky.Load2(slot);
+        light = asfloat(sky.Load3(slot + 8));
+        sum = sky.Load4(slot + 20);
+        state = asfloat(sky.Load2(SL_HEAD + 16));
+    }
     bool held = state.x == 1 && head.x == tag && asfloat(head.y) > 0 && all(abs(light) < 1e20);
     float weight = held ? asfloat(head.y) * exp2(-steps_now() / SL_LIFE) : 0;
     if (night && sum.w > 0) {
@@ -139,7 +146,11 @@ groupshared float4 sl_group_place[256];
 void street_levels(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 {
     float night = sl_on() ? street_night() : 0;
-    float4 a = asfloat(sky.Load4(SL_GROUPS + gi * 32)), b = asfloat(sky.Load4(SL_GROUPS + gi * 32 + 16));
+    float4 a = 0, b = 0;
+    [branch] if (night > 0) {
+        a = asfloat(sky.Load4(SL_GROUPS + gi * 32));
+        b = asfloat(sky.Load4(SL_GROUPS + gi * 32 + 16));
+    }
     sl_group_light[gi] = a;
     sl_group_place[gi] = float4(a.w > 0 ? b.xyz / a.w : 0, b.w);
     GroupMemoryBarrierWithGroupSync();

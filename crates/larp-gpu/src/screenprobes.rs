@@ -787,13 +787,35 @@ const SOURCE: &str = include_str!("screenprobes.hlsl");
 fn source() -> &'static str {
     static S: PerLight<String> = PerLight::new();
     S.get_or_init(|| {
-        let defined: Vec<&str> = [(worldcache::switched(), "WORLD_CACHE"), (terms::on(), "PROBE_TERMS"), (sky::occ_own(), "OCC_OWN"), (sky::occ_start(), "OCC_START"), (sky::occ_thin(), "OCC_THIN"), (sky::occ_no_bodies(), "OCC_NO_BODIES"), (kept::on(), "KEPT_LIGHT"), (kept::glow_held(), kept::GLOW_HELD), (street::on(), "STREET_LIGHT"), (carshade::on(), "CAR_SHADE"), (lean::lamps_rest(), "LAMP_REST"), (crate::swrt::on(), OWN_RAYS), (lamppics::on(), "LAMP_PICTURES")]
+        let defined: Vec<&str> = [(pixel_nearest(), PIXEL_NEAREST), (worldcache::switched(), "WORLD_CACHE"), (terms::on(), "PROBE_TERMS"), (sky::occ_own(), "OCC_OWN"), (sky::occ_start(), "OCC_START"), (sky::occ_thin(), "OCC_THIN"), (sky::occ_no_bodies(), "OCC_NO_BODIES"), (kept::on(), "KEPT_LIGHT"), (kept::glow_held(), kept::GLOW_HELD), (street::on(), "STREET_LIGHT"), (carshade::on(), "CAR_SHADE"), (lean::lamps_rest(), "LAMP_REST"), (crate::swrt::on(), OWN_RAYS), (lamppics::on(), "LAMP_PICTURES"), (kept::on() && skyward_asked(std::env::var("LARP_PROBE_SKYWARD").ok().as_deref()), SKYWARD)]
             .into_iter()
             .filter_map(|(on, name)| on.then_some(name))
             .chain(kept::trials().filter(|_| kept::on()))
             .collect();
         source_with(sky::opening_plane(), sky::opening_plane_log(), &defined)
     })
+}
+
+/// A ray's place on screen is read at the pixel it lies in, not at the one up and to the left for half of all places
+/// (`LARP_PROBE_PIXEL_NEAREST=1`, off: every light picture changes a little, and it is to be looked at first).
+const PIXEL_NEAREST: &str = "PIXEL_NEAREST";
+fn pixel_nearest() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on_or("LARP_PROBE_PIXEL_NEAREST", false);
+        if on {
+            tracing::info!("screen probes: a ray's place is read at the pixel it lies in (LARP_PROBE_PIXEL_NEAREST=1)");
+        }
+        on
+    })
+}
+
+/// Outside by day, a way of the traced light no camera has followed to its end goes by the ways as steep, not by all of the probe's
+/// (`LARP_PROBE_SKYWARD=1`, off): between houses the ground had a quarter of its daylight. The simple light has it with `simple::solid`. Only with
+/// the light kept by place, whose passes settle the shares: unset they count as open, and a porch would be too bright.
+const SKYWARD: &str = "SKYWARD";
+fn skyward_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
 }
 
 /// The shader and its pasted includes can have different checkout line endings. A splice
@@ -2093,7 +2115,9 @@ fn traced_pass(
     }
     if let Some(k) = keeps.filter(|_| !hold) {
         crate::cardzones::own(list, "layer: screen probes, light kept by place");
-        k.record(l, (width, height), hygiene & HY_RESET != 0, !indoors, || barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING));
+        // SAFETY: a live buffer.
+        let words = unsafe { filtered.unwrap_or(&pass.spare).GetGPUVirtualAddress() };
+        k.record(l, list7, (width, height), hygiene & HY_RESET != 0, !indoors, words, || barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING));
     }
     crate::cardzones::own(list, "layer: screen probes, trace");
     if crate::swrt::on() && !rays_run {
@@ -2111,9 +2135,8 @@ fn traced_pass(
                 l.Dispatch(1, 1, 1);
                 barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
             }
-            l.SetPipelineState(pipe);
-            let (x, y) = probe_groups(probes);
-            l.Dispatch(x, y, 1);
+            let words = filtered.unwrap_or(&pass.spare).GetGPUVirtualAddress();
+            pipe.record(l, list7, probes, (&pass.trace.args, &pass.trace.dispatch), words, || barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING));
         } else {
             let words = filtered.unwrap_or(&pass.spare).GetGPUVirtualAddress();
             let wait = || barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);

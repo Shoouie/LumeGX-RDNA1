@@ -31,6 +31,8 @@ RWByteAddressBuffer tree : register(u7); // reach: tree_bytes
 #define no_second ((unused3 & 16u) != 0)
 // How the surfaces are filled (`crate::swrt::Fill`; 0: as built).
 #define fill g4_unused0
+// Nothing is counted for the log in this frame (`crate::swrttitle::counts`): its lines take one frame in some seconds.
+#define uncounted ((fill & (1u << 23)) != 0)
 #define fill_share ((fill & 63u) != 0 ? 1.0 / (fill & 63u) : CACHE_SHARE)
 // `LARP_SWRT_NIGHT`: how much of the light a ray had a surface nobody has seen sends by night, told as hundredths above `GREY`.
 #define night_share (GREY + (fill >> 24 & 127u) * 0.01)

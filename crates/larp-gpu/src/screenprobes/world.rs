@@ -451,8 +451,13 @@ pub(super) const PLACES: [Place; 7] = [
 ];
 
 /// The bytes of counts at our buffer's start.
-const COUNTED: usize = 56;
-/// The counts, back from the card every few seconds.
+const COUNTED: usize = 72;
+/// What says beside the entries of the title's list that nothing is counted in this frame (`world_uncounted`).
+fn uncounted() -> u32 {
+    u32::from(!crate::swrttitle::counts()) << 30
+}
+const _: () = assert!(CELLS < 1 << 30);
+/// The counts, back from the card in the frames that are counted.
 struct Counted(ID3D12Resource, u64);
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Counted {}
@@ -473,7 +478,8 @@ impl Drop for Counted {
         let Some((before, frame)) = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace((now, self.1)).filter(|l| l.1 < self.1) else { return };
         let of = self.1 - frame;
         let since: [u32; COUNTED / 4] = std::array::from_fn(|k| now[k].wrapping_sub(before[k]));
-        let each = |k: usize| f64::from(since[k]) / of as f64;
+        // (One of them is counted, `crate::swrttitle::counts`.)
+        let each = |k: usize| f64::from(since[k]);
         tracing::info!(
             "world probes: a frame of the last {of}: {:.0} cells about our probes asked for (with repeats), {:.1} probes in the title's list, {:.1} of them walked, {:.1} of them in rooms and filled, {:.1} outdoors and filled (LARP_SWRT_STREET=1), {:.1} left out where the tree is not whole, {:.1} inside walls (LARP_SWRT_INSIDE=1); with LARP_SWRT_WORLD_HOLD=1 {:.2} kept what they had while the tree is not whole there, {:.2} went back to the title's and {:.2} are partly in a room; {:.0} of their rays met a surface, {:.1} left the tree (dark, but for {:.1} of rooms up to the sky: LARP_SWRT_DAYLIGHT=1). \
              Of our rays {:.0} went farther than the title's, {:.0} of them ended there with a probe's light, {:.2e} on average in its picture's units; {:.0} went on. \
@@ -485,16 +491,10 @@ impl Drop for Counted {
     }
 }
 fn counted(list: &HostList, device: &ID3D12Device, list7: &ID3D12GraphicsCommandList7, own: &ID3D12Resource) {
-    static FRAMES: AtomicU64 = AtomicU64::new(0);
-    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    let frame = FRAMES.fetch_add(1, Relaxed) + 1;
-    {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_some_and(|l| l.elapsed() < std::time::Duration::from_secs(4)) {
-            return;
-        }
-        *last = Some(std::time::Instant::now());
+    if !crate::swrttitle::counts() {
+        return;
     }
+    let frame = crate::frame::current();
     let Some(back) = readback(device, COUNTED as u64) else { return };
     // SAFETY: an open list; both buffers live, the range inside them.
     unsafe { list.list().CopyBufferRegion(&back, 0, own, 0, COUNTED as u64) };

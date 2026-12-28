@@ -6654,6 +6654,7 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        let resolves = self.light_put_back(list, p);
         if !self.bind(list, p, true) {
             list.counts.dropped();
             return;
@@ -6841,6 +6842,17 @@ impl State {
         {
             crate::hairtables::noted(table);
         }
+    }
+
+    /// Before the screen probes' resolve is bound: the light it takes as its history without the bodies' shade in it (`LARP_BODY_SHADE`).
+    /// Whether `p` is such a resolve: the shade goes in again behind it. (It follows from the program and a setting fixed at its first
+    /// use alone, so what is bound meanwhile does not change it.)
+    fn light_put_back(&mut self, list: &HostList, p: &HostPipeline) -> bool {
+        let resolves = p.stages.first().is_some_and(|s| crate::screenprobes::body_shade_wanted(&s.shader.hash));
+        if resolves && crate::screenprobes::body_shade_before(list, &self.table_views(p, true)) {
+            self.after_foreign(list);
+        }
+        resolves
     }
 
     /// [`State::table_views`] of a compute dispatch, and what the screen probes ask of the title's shared table for its
@@ -11224,6 +11236,7 @@ impl State {
                 crate::screenprobes::world::noted(&self.table_views(p, true));
             }
         }
+        let resolves = kind == DISPATCH && self.light_put_back(list, p);
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
@@ -11368,7 +11381,7 @@ impl State {
                 crate::screenprobes::world::gathered(list, self, &views, (&bounded, at));
             }
             // What light the cells filled have come to, for the log.
-            if ours && crate::swrtfill::on() && p.stages.first().is_some_and(|s| s.shader.hash == crate::swrtfill::HARMONICS) {
+            if ours && crate::swrtfill::on() && crate::screenprobes::bounce::sums() && p.stages.first().is_some_and(|s| s.shader.hash == crate::swrtfill::HARMONICS) {
                 let views = self.table_views(p, true);
                 crate::screenprobes::bounce::summed(list, self, &views);
             }

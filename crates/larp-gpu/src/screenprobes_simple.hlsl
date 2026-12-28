@@ -89,6 +89,35 @@ bool in_an_opening(uint k, float3 s) {
 }
 #endif
 
+#ifdef SIMPLE_LISTED
+// The placed probes alone (`simple_probes` runs over their list, in the trace's place for its own), for a slot
+// without one costs its group and lights nothing. How many so far in this frame, and how many `simple_probes` has: words of these passes.
+static const uint SIMPLE_COUNT = KEPT_STATE + 132, SIMPLE_HAS = KEPT_STATE + 136;
+// reach sky in simple_lists, simple_groups: SKY_END
+// reach words in simple_groups: 12
+[numthreads(64, 1, 1)]
+void simple_lists(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    uint p = probe_of(gid) * 64 + gi, n;
+    if (p >= probes) return;
+    if (!(asfloat(records.Load(p * 12 + 4)) >= 0)) {
+        // (All that `simple_probes` does for such a one.)
+        air_told(p, false, false);
+        return;
+    }
+    if (probes > LISTED) return;
+    sky.InterlockedAdd(SIMPLE_COUNT, 1, n);
+    sky.Store(LIST_AT + n * 4, p);
+}
+[numthreads(1, 1, 1)]
+void simple_groups()
+{
+    uint n = probes > LISTED ? probes : sky.Load(SIMPLE_COUNT);
+    sky.Store2(SIMPLE_COUNT, uint2(0, n));
+    words.Store3(0, uint3(min(n, GROUPS_ROW), (n + GROUPS_ROW - 1) / GROUPS_ROW, 1));
+}
+#endif
+
 // A group a probe slot, a thread a texel. By full day outside each four threads look one way, somewhere else within it each
 // frame; otherwise the light of the air about the surface.
 // reach means in simple_probes: probes * 4
@@ -99,6 +128,9 @@ void simple_probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi
 {
     // No return before the group's barriers.
     uint p = probe_of(gid);
+#ifdef SIMPLE_LISTED
+    if (probes <= LISTED) p = p < sky.Load(SIMPLE_HAS) ? sky.Load(LIST_AT + min(p, LISTED - 1) * 4) : probes;
+#endif
     uint3 w = p < probes ? records.Load3(min(p, probes - 1) * 12) : uint3(0, asuint(-1.0), 0);
     float z = asfloat(w.y);
     bool active = z >= 0;
@@ -193,6 +225,9 @@ void simple_probes(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi
         GroupMemoryBarrierWithGroupSync();
     }
     if (gi != 0) return;
+#ifdef SIMPLE_LISTED
+    if (p >= probes) return;
+#endif
 #ifdef SIMPLE_LEVELS
     if (active && inv_k > 0 && inv_k < 1e20 && (hygiene & HY_HOLD) == 0) {
         uint material = has_stencil != 0 ? stencil[clamp(pixel, 0, int2(size) - 1)].g : 0;

@@ -533,8 +533,10 @@ impl Drop for Counted {
         let Some((before, frame)) = last.filter(|l| l.1 < self.1) else { return };
         let of = self.1 - frame;
         let each = |k: usize| (f64::from(now[k].wrapping_sub(before[k])) / of as f64).round() as u64;
-        let (rays, met, lit, dark) = (each(0), each(1), each(6), each(22));
-        crate::rtbooks::rays_left(rays.saturating_sub(each(29)), each(2).saturating_sub(each(30)));
+        // (Of one of them, `crate::swrttitle::counts`.)
+        let once = |k: usize| u64::from(now[k].wrapping_sub(before[k]));
+        let (rays, met, lit, dark) = (once(0), once(1), once(6), once(22));
+        crate::rtbooks::rays_left(rays.saturating_sub(once(29)), once(2).saturating_sub(once(30)));
         tracing::info!(
             "title light: {} frames lit without the title since the last line; a frame of the last {of}: {} probes ({} at most in one frame since the start, room for {PROBES}), {rays} rays; {} of them end at the title's length on its world probes; {met} met a surface, {lit} of them lit, {dark} dark ({} on things without a room, {} of them given the probe's); {} left the tree, {} without an answer (the tree is not whole there): both dark. \
              Pieces of surfaces: {} of 32768 places taken in rooms, {} in the street's table; {:.2} probes a frame found no place for theirs in rooms (they take the light of those about them), {:.2} in the street. \
@@ -592,9 +594,8 @@ impl Drop for TracedBack {
 
 fn counts(list: &HostList, device: &ID3D12Device, list7: &ID3D12GraphicsCommandList7, hits: &ID3D12Resource) {
     static FRAMES: AtomicU64 = AtomicU64::new(0);
-    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let frame = FRAMES.fetch_add(1, Relaxed) + 1;
-    let said = due(&LAST, 4);
+    let said = crate::swrttitle::counts();
     if !said && !frame.is_multiple_of(LOOKS) {
         if crate::rthold::wants_each() {
             let free = TRACED_FREE.lock().unwrap_or_else(|e| e.into_inner()).pop();

@@ -166,12 +166,12 @@ void cloth_take(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     cloth_got[gi] = all(abs(light) < 1e20) ? max(light, 0) : 0;
     GroupMemoryBarrierWithGroupSync();
     // (For the log: rays, those that met something, that left, that took the sky; probes.)
-    if (on) {
+    [branch] if (on && !uncounted) {
         cloth.InterlockedAdd(CLOTH_SUMS + (code == 1 ? 0 : code == 2 ? 4 : 8), 1, was);
         if (sees) cloth.InterlockedAdd(CLOTH_SUMS + 12, 1, was);
     }
     if (!on || gi % CLOTH_RAYS != 0) return;
-    cloth.InterlockedAdd(CLOTH_SUMS + 16, 1, was);
+    [branch] if (!uncounted) cloth.InterlockedAdd(CLOTH_SUMS + 16, 1, was);
     float3 sum = 0;
     [unroll] for (uint i = 0; i < CLOTH_RAYS; i++) sum += cloth_got[gi + i];
     uint p = cloth_probe(nth), to = cloth_entry(cloth_turn, nth);

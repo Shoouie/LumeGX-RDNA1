@@ -2182,6 +2182,7 @@ mod tests {
                 (c[C_LAMPS as usize], c[2], c[3], c[4], c[7], c[12], c[18]) = (1, 64, 64, 1, 1, 8, 1);
                 c[C_BYTES as usize] = 6 << 20;
                 card.list.SetComputeRoot32BitConstants(P_CONSTANTS, CONSTANTS, c.as_ptr().cast(), 0);
+                card.list.SetComputeRoot32BitConstant(P_G4, 0, G4_FILL);
                 for (pass, groups) in passes.iter().zip([1, 1, 1, PIECES, 1]) {
                     card.list.SetPipelineState(pass);
                     card.list.Dispatch(groups, 1, 1);

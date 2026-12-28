@@ -11,6 +11,8 @@ mod daylight;
 mod films;
 mod held;
 mod levels;
+mod listed;
+mod nearest;
 mod normal;
 mod recorded;
 mod rooms;
@@ -311,8 +313,16 @@ impl Way {
     }
 }
 
+thread_local! {
+    /// The traces made from here on read a ray's place at the pixel it lies in ([`PIXEL_NEAREST`]).
+    static NEAREST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Pieces of the simple light's text that the benches made from here on have something else for.
+    static SWAPS: std::cell::RefCell<Vec<(&'static str, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 /// The groups of the trace's entry in a bench's passes.
 const TRACED: [u32; 3] = [u32::MAX, 0, 0];
+/// And of the simple light's probes over the list of the placed ones ([`Bench::listed`]).
+const LISTED: [u32; 3] = [u32::MAX, 1, 0];
 
 struct Bench {
     card: Card,
@@ -326,6 +336,8 @@ struct Bench {
     passes: Vec<(ID3D12PipelineState, [u32; 3], bool)>,
     /// The trace, recorded as in play where the passes have [`TRACED`].
     traced: Option<traced::Traced>,
+    /// The simple light's probes, recorded as in play where the passes have [`LISTED`]: its programs, the dispatches' buffer.
+    listed: Option<(super::Probes, ID3D12Resource, ID3D12CommandSignature)>,
     sky: ID3D12Resource,
     occ: ID3D12Resource,
     frame: u32,
@@ -346,6 +358,9 @@ struct Bench {
     store: Option<(ID3D12Resource, [ID3D12PipelineState; 2], Vec<u8>)>,
     /// The probes' light of the frame before as the title's resolve has it.
     words: Vec<u32>,
+    /// What a slot's mean light holds before the passes, by byte; and after the last frame every slot's mean, then every slot's flags.
+    unlit: u8,
+    slots: Vec<u8>,
     took: f64,
     /// The steps of a ray on screen.
     steps: u32,
@@ -435,7 +450,7 @@ impl Bench {
         let store = way.in_play().then(|| (card.buffer(&vec![0u8; 163_840 * 64 + 512]), [card.pso(&text, s!("cache_room")), card.pso(&text, s!("cache_fill"))], consts()));
         // (No haze in the house: lit by the sky, it would light a dark room.)
         let haze = if scene.rooms.is_empty() { 0.004 } else { 0.0 };
-        Bench { card, way, scene, cube, day, haze, passes, traced, sky, occ, frame: 1, means: vec![0.0; PROBES as usize], before: None, tint_before: None, repeat: 1, sets: 1, openings: Vec::new(), bits: 0, store, words: vec![0; PROBES as usize], took: 0.0, steps: STEPS, texels: None }
+        Bench { card, way, scene, cube, day, haze, passes, traced, listed: None, sky, occ, frame: 1, means: vec![0.0; PROBES as usize], before: None, tint_before: None, repeat: 1, sets: 1, openings: Vec::new(), bits: 0, store, words: vec![0; PROBES as usize], unlit: 0, slots: Vec::new(), took: 0.0, steps: STEPS, ticks: 1.0, texels: None }
     }
 
     fn look(&self, eye: V3, yaw: f32) -> Seen {
@@ -557,7 +572,7 @@ impl Bench {
         let image = card.texture(2048, 256, DXGI_FORMAT_R32_UINT, 4, &vec![0u8; 2048 * 256 * 4], true);
         let k = card.input(&bytes32(&[K.to_bits(), (1.0 / K).to_bits(), 0, 0]));
         let records = card.buffer(&bytes32(&seen.records));
-        let means = card.buffer(&vec![0u8; (PROBES * self.sets * 4) as usize]);
+        let means = card.buffer(&vec![self.unlit; (PROBES * self.sets * 4) as usize]);
         let flags = card.buffer(&vec![0u8; (PROBES * self.sets * 4) as usize]);
         let (cpu, table) = card.pass.table(&card.device);
         let at = |k: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + (k * card.pass.step) as usize };
@@ -658,6 +673,13 @@ impl Bench {
                         card.uav_barrier();
                         continue;
                     }
+                    if [*x, *y, *z] == LISTED {
+                        let list7 = l.cast::<ID3D12GraphicsCommandList7>().expect("a list with barriers");
+                        let (probes, args, dispatch) = self.listed.as_ref().expect("its programs");
+                        probes.record(l, &list7, u64::from(PROBES * self.sets), (args, dispatch), gpu(&card.pass.spare), || card.uav_barrier());
+                        card.uav_barrier();
+                        continue;
+                    }
                     l.SetPipelineState(pso);
                     l.Dispatch(if cut && *x == kept::AIR_PLACES / kept::AIR_EVERY { kept::AIR_PLACES } else { *x }, *y, *z);
                     if *wait {
@@ -690,8 +712,8 @@ impl Bench {
         if let Some(t) = &texels {
             self.texels = Some(card.read(t, 0, u64::from((PROBES * self.sets * 512).max(W * H))));
         }
-        let got = card.read(&means, 0, u64::from(PROBES) * 4);
-        self.words = got.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        self.slots = [&means, &flags].map(|b| card.read(b, 0, u64::from(PROBES * self.sets) * 4)).concat();
+        self.words = self.slots[..PROBES as usize * 4].chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
         self.means = self.words.iter().map(|w| (w >> 9 & 511) as f32 * 2f32.powi((w >> 27) as i32 - 24)).collect();
     }
 

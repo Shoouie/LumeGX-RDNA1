@@ -268,6 +268,23 @@ float3 project(float3x3 inv, float3 p, float2 size) {
     float2 ndc = v.xy / v.z;
     return float3((ndc.x + 1) * 0.5 * size.x - 0.5, (1 - ndc.y) * 0.5 * size.y - 0.5, v.z);
 }
+// The same for a place whose pixel is read: cut off to whole numbers it is to name a pixel. A pixel's middle is a whole number in `project`,
+// so what is cut off is the pixel up and to the left for half of all places, half a pixel off on average. With PIXEL_NEAREST
+// (`LARP_PROBE_PIXEL_NEAREST`, off) it is counted from the pixel's corner, and the pixel is the one the place lies in.
+#ifdef PIXEL_NEAREST
+static const float PIXEL_OFF = 0;
+static const float PIXEL_LAST = 0.001;      // how far before the picture's end the last place in it is
+#else
+static const float PIXEL_OFF = 0.5;
+static const float PIXEL_LAST = 1;
+#endif
+float3 project_on(float3x3 inv, float3 p, float2 size) {
+    float3 q = project(inv, p, size);
+#ifdef PIXEL_NEAREST
+    q.xy += 0.5;
+#endif
+    return q;
+}
 
 // Last frame's view (HY_REPROJECT), at byte 128 of `sky`: the ray basis's rows (36 bytes), the camera's world
 // position (12), the render size (8), then 1 at byte 184 once written. The kept colour's alpha holds last
@@ -323,8 +340,8 @@ int2 kept_texel(int2 c, float d, float zl, float3x3 r, float2 size, View last, o
     bool far = !(d > 0);
     // A surface: its place from last frame's camera. The sky: its direction, the same from anywhere.
     float3 p = far ? mul(r, float3(ndc_of(c, size), 1)) : position(r, c, zl, size) + last.moved;
-    float3 q = project(last.inv, p, last.size);
-    if (!(q.z > 0.01) || any(q.xy < 0) || any(q.xy > last.size - 1)) return int2(-1, -1);
+    float3 q = project_on(last.inv, p, last.size);
+    if (!(q.z > 0.01) || any(q.xy < 0) || any(q.xy > last.size - PIXEL_LAST)) return int2(-1, -1);
     int2 h = min(int2(q.xy * 0.5), top);
     kept = history[h];
     if (far) return kept.a == 0 ? h : int2(-1, -1);
@@ -820,13 +837,13 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
     for (uint i = 1; i <= (active ? steps : 0); i++) {
         float f = float(i) / steps;
         float t = reach * f * f + 0.03;
-        float3 q = project(inv, origin + dir * t, size);
-        if (q.z <= 0.05 || any(q.xy < 0) || any(q.xy > size - 1)) break;
+        float3 q = project_on(inv, origin + dir * t, size);
+        if (q.z <= 0.05 || any(q.xy < 0) || any(q.xy > size - PIXEL_LAST)) break;
         uint lane = (i - 1) & 3;
         [branch] if (lane == 0) {
             [unroll] for (uint m = 0; m < 4; m++) {
                 float fm = float(i + m) / steps;
-                int2 at = int2(clamp(project(inv, origin + dir * (reach * fm * fm + 0.03), size).xy, 0, size - 1));
+                int2 at = int2(clamp(project_on(inv, origin + dir * (reach * fm * fm + 0.03), size).xy, 0, size - PIXEL_LAST));
                 ahead[m] = depth[at];
                 if (inside) ahead_g[m] = stencil[at].g;
             }
@@ -885,7 +902,7 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
         uint nth = firstbithigh(over);
         over &= ~(1u << nth);
         float f = float(nth + 1) / steps;
-        float3 q = project(inv, origin + dir * (reach * f * f + 0.03), size);
+        float3 q = project_on(inv, origin + dir * (reach * f * f + 0.03), size);
         sky_at = int2(q.xy);
         sky_crossed = exit_frame == 0 || through(q.z, frame_depth(sky_at, hi, exit_deep != 0 ? 6 : 3, q.z, depth[sky_at] > 0));
     }
@@ -1067,8 +1084,8 @@ void trace(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID, uint gi : SV_Gr
             light = hit_mean;
         } else if (dir.z > -0.05) {
             light = sky_mean;
-            float3 far = project(inv, dir, size);
-            if (use_history && far.z > 0 && all(far.xy >= 0) && all(far.xy <= size - 1) && depth[int2(far.xy)] == 0) {
+            float3 far = project_on(inv, dir, size);
+            if (use_history && far.z > 0 && all(far.xy >= 0) && all(far.xy <= size - PIXEL_LAST) && depth[int2(far.xy)] == 0) {
                 float4 kept_far;
                 int2 kf = kept_texel(int2(far.xy), 0, 0, r, size, before, kept_far);
                 if (kf.x >= 0) light = sun_held(kept_far.rgb * scale, sky_most);
@@ -1223,26 +1240,35 @@ void filter(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     uint found = near_count;
     // HY_FIREFLY, inside a room: no sample counts for more than FIREFLY_K x the texel's robust mean (the fourth power of
     // the weighted mean of the samples' fourth roots, the texel's own among them), where its neighbours weigh 1 or more.
-    float most = 1e30;
-    if ((hygiene & HY_FIREFLY) != 0 && inside) {
-        float roots = total * pow(max(dot(own_light, LUMA), 0), 0.25);
-        float near_weight = 0;
-        for (uint j = 0; j < found; j++) {
-            float3 l;
-            float wt = near_texel(j, gi, dir, x, own_t, l);
-            roots += wt * pow(max(dot(l, LUMA), 0), 0.25);
-            near_weight += wt;
-        }
-        float robust = pow(roots / (total + near_weight), 4);
-        if (near_weight >= 1 && robust > 0) most = FIREFLY_K * robust;
-    }
-    float3 sum = sun_held(own_light, most) * total;
-    for (uint i = 0; i < found; i++) {
+    // (The sum with nothing held is taken beside that mean, in the one look; only where a sample is over the limit are they looked at again.)
+    bool held = (hygiene & HY_FIREFLY) != 0 && inside;
+    float3 sum = own_light * total;
+    float all = total, roots = 0, near_weight = 0, brightest = dot(own_light, LUMA);
+    if (held) roots = total * pow(max(brightest, 0), 0.25);
+    for (uint j = 0; j < found; j++) {
         float3 l;
-        float wt = near_texel(i, gi, dir, x, own_t, l);
-        sum += wt * sun_held(l, most);
-        total += wt;
+        float wt = near_texel(j, gi, dir, x, own_t, l);
+        sum += wt * l;
+        all += wt;
+        [branch] if (held && wt > 0) {
+            float bright = dot(l, LUMA);
+            roots += wt * pow(max(bright, 0), 0.25);
+            near_weight += wt;
+            brightest = max(brightest, bright);
+        }
     }
+    [branch] if (held && near_weight >= 1) {
+        float robust = pow(roots / (total + near_weight), 4), most = FIREFLY_K * robust;
+        [branch] if (robust > 0 && brightest > most) {
+            sum = sun_held(own_light, most) * total;
+            for (uint i = 0; i < found; i++) {
+                float3 l;
+                float wt = near_texel(i, gi, dir, x, own_t, l);
+                sum += wt * sun_held(l, most);
+            }
+        }
+    }
+    total = all;
     float3 light = sum / total;
     uint2 at_image;
     if (active && atlas_at(p, uint2(gi & 7, gi >> 3), at_image)) image[at_image] = e5(light);
@@ -1289,13 +1315,13 @@ void reflect_exits(uint3 id : SV_DispatchThreadID)
         for (uint i = 1; i <= 32; i++) {
             float f = float(i) / 32;
             float t = 12 * f * f + 0.03;
-            float3 q = project(inv, origin + dir * t, size);
-            if (q.z <= 0.05 || any(q.xy < 0) || any(q.xy > size - 1)) break;
+            float3 q = project_on(inv, origin + dir * t, size);
+            if (q.z <= 0.05 || any(q.xy < 0) || any(q.xy > size - PIXEL_LAST)) break;
             uint lane = (i - 1) & 3;
             [branch] if (lane == 0) {
                 [unroll] for (uint m = 0; m < 4; m++) {
                     float fm = float(i + m) / 32;
-                    int2 at = int2(clamp(project(inv, origin + dir * (12 * fm * fm + 0.03), size).xy, 0, size - 1));
+                    int2 at = int2(clamp(project_on(inv, origin + dir * (12 * fm * fm + 0.03), size).xy, 0, size - PIXEL_LAST));
                     ahead[m] = depth[at];
                     ahead_g[m] = stencil[at].g;
                 }
@@ -1318,7 +1344,7 @@ void reflect_exits(uint3 id : SV_DispatchThreadID)
             uint nth = firstbithigh(over);
             over &= ~(1u << nth);
             float f = float(nth + 1) / 32;
-            float3 q = project(inv, origin + dir * (12 * f * f + 0.03), size);
+            float3 q = project_on(inv, origin + dir * (12 * f * f + 0.03), size);
             int2 at = int2(q.xy);
             float frame = frame_depth(at, hi, 6, q.z, depth[at] > 0);
             leaves = frame > 0 && q.z >= 1.1 * frame ? 1 : 0;

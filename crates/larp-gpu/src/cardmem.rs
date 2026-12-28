@@ -36,8 +36,8 @@
 //!   streamed textures (the texture detail, [`ask_texture_drop`]), which the
 //!   title then streams by its own level choice; on a card that stays full,
 //!   or stalls near its budget (the layer waiting on it while the system
-//!   pages its memory, [`NEAR`]), the layer takes a level off by itself, for
-//!   the run ([`second`]);
+//!   pages its memory, [`NEAR`]), the layer takes a level off by itself, and
+//!   gives it back once there is room for it ([`second`]);
 //! - the rest is required and is never refused.
 //!
 //! What was given up is counted in every build and said with the account's
@@ -801,29 +801,42 @@ static TEXTURE_DROP: AtomicU64 = AtomicU64::new(0);
 /// Whether the title's band choice is the layer's (`stream_band` placed).
 static TEXTURE_DROP_PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// The player's texture detail: `levels` below the title's choice.
+/// The player's texture detail: `levels` below the title's choice. Another
+/// choice than before ends what the layer took off by itself, and a card that
+/// is full then is seen anew. A coarser choice makes no texture finer for that:
+/// the layer's one level was taken off where the player had none
+/// ([`texture_drop`]).
 pub fn ask_texture_drop(levels: u32) {
     let levels = levels.min(MOST_TEXTURE_DROP);
-    if TEXTURE_DROP.swap(u64::from(levels), Relaxed) != u64::from(levels) {
-        tracing::info!("card memory: streamed textures {levels} levels below the title's choice");
+    let mut w = watch();
+    // (Before the layer's level goes: who reads in between sees no finer
+    // textures than before or after.)
+    if TEXTURE_DROP.swap(u64::from(levels), Relaxed) == u64::from(levels) {
+        return;
     }
+    let ended = if w.off { "; none taken off by the layer for a full card any more" } else { "" };
+    *w = Watch::NEW;
+    AUTO_DROP.store(false, Relaxed);
+    drop(w);
+    tracing::info!("card memory: streamed textures {levels} levels below the title's choice{ended}");
 }
 
 /// The most levels [`ask_texture_drop`] takes: the bands are four, and the
 /// coarsest stays.
 const MOST_TEXTURE_DROP: u32 = 2;
 
-/// The levels below the title's choice, the player's and those the layer
-/// took off by itself for a full card ([`second`]); read at every band the
-/// title chooses.
+/// The levels below the title's choice: the player's, or the one the layer
+/// took off by itself for a full card ([`second`]), never both; read at every
+/// band the title chooses. A second level frees next to nothing (the title
+/// fills its pool with other things) and blurs everything near, so where the
+/// player has one down already the layer takes none.
 pub fn texture_drop() -> u32 {
-    ((TEXTURE_DROP.load(Relaxed) + AUTO_DROP.load(Relaxed)) as u32).min(MOST_TEXTURE_DROP)
+    (TEXTURE_DROP.load(Relaxed) as u32).max(AUTO_DROP.load(Relaxed).into())
 }
 
-/// The levels the layer took off by itself this run, past the player's
-/// ([`second`]). Never given back in the run: the textures that come back
-/// with a level fill the card again, and each change is streamed anew.
-static AUTO_DROP: AtomicU64 = AtomicU64::new(0);
+/// Whether the layer has taken a level off by itself now: [`Watch::off`],
+/// written under the watch's lock ([`second`]).
+static AUTO_DROP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the card is full now ([`Watch::full`]), for the panel.
 static FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -837,8 +850,8 @@ const FULL_PAST: u64 = 128 << 20;
 /// The seconds in a row past it that make a full card: a load passes it for
 /// a moment and comes back.
 const FULL_SECONDS: u32 = 5;
-/// The seconds a level taken off is given to show in the use, before
-/// another is: the title drops the levels through its own jobs.
+/// The seconds a level taken off is given to show in the use, before a card
+/// still full is said: the title drops the levels through its own jobs.
 const SETTLE_SECONDS: u32 = 30;
 
 /// A card that pages before its use is past the budget: the use this close to it, or past
@@ -855,6 +868,35 @@ const STALL_WAIT_MS: u64 = 250;
 /// Stalled seconds in a row that make a full card: a heavy scene that waits on the card for
 /// a moment near the budget is not one.
 const STALL_SECONDS: u32 = 2;
+
+/// Seconds in a row with room for the level taken off before it is given
+/// back. Each change is streamed anew, so this is no less than
+/// a level is given to show.
+const BACK_SECONDS: u32 = 30;
+/// A level taken off within so many seconds after one was given back came back
+/// too early: the next waits twice as long, up to [`BACK_MOST`]. After a level
+/// that stayed longer the wait is halved again.
+const BOUNCE_SECONDS: u32 = 300;
+const BACK_MOST: u32 = 480;
+/// With the level back for so many seconds, what was learned of an earlier
+/// full card is forgotten: the wait and what the level needs. (That an old wait must not be paid by a later spike is from
+/// larpcity/larp 112379c21.) More than [`BACK_MOST`]: two changes that far
+/// apart are still one story.
+const QUIET_SECONDS: u32 = 960;
+/// What stays free under the budget as a level comes back, past what it needs.
+/// More than [`NEAR`], where a card that waits counts as full: a game that the
+/// card holds up waits as much at all times, and a use that drifts about one
+/// line would take levels and give them back.
+pub(crate) const BACK_ROOM: u64 = NEAR + (64 << 20);
+/// The most a level given back is taken to need ([`Watch::cost`]). The measure
+/// has in it what the title let go for other reasons, which must not keep a
+/// level away for good: with room for all but that, it is halved after
+/// [`FADE_WAITS`] times the wait. So a need is doubted after five
+/// minutes at first, and later each time a level had to go again.
+const COST_MOST: u64 = 512 << 20;
+const FADE_WAITS: u32 = 10;
+/// The most that takes: a wrong need after quick returns must not last for the run either.
+const FADE_MOST: u32 = 1200;
 
 /// Whether a card that stalls near its budget counts as full ([`NEAR`];
 /// `LARP_TEXTURE_AUTO_STALL`, on unless `0` / `off`).
@@ -883,6 +925,31 @@ struct Watch {
     /// Whether this full card was said with nothing left to take off; again
     /// once the use was back under the budget.
     said: bool,
+    /// A level is taken off now.
+    off: bool,
+    /// Seconds in a row with room for it ([`Watch::back`]), and
+    /// how many it takes (under [`BACK_SECONDS`]: that many).
+    calm: u32,
+    hold: u32,
+    /// Seconds since the level was given back, until it is taken off again.
+    since_back: Option<u32>,
+    /// What the level is taken to need of the card, 0 where not known: the
+    /// most the streamed textures fell by as it went, or rose by as it came
+    /// back. Measured anew where it goes [`BOUNCE_SECONDS`] after it came or
+    /// later; before that both count.
+    cost: u64,
+    /// Seconds with room for the level but for its cost, since that was last halved.
+    short: u32,
+    measure: Option<Measure>,
+}
+
+/// The measure of the level under way ([`Watch::cost`]).
+#[derive(Debug)]
+struct Measure {
+    /// The streamed textures' bytes as it began.
+    from: u64,
+    came_back: bool,
+    left: u32,
 }
 
 /// What a second of the watch asks for.
@@ -891,11 +958,107 @@ enum Act {
     Nothing,
     /// A level off the streamed textures.
     Drop,
+    /// That level given back.
+    Back,
     /// The card is full and there is nothing to take off: say it.
     Say,
 }
 
 impl Watch {
+    const NEW: Watch = Watch {
+        stalled: 0,
+        past: 0,
+        settle: 0,
+        said: false,
+        off: false,
+        calm: 0,
+        hold: 0,
+        since_back: None,
+        cost: 0,
+        short: 0,
+        measure: None,
+    };
+
+    /// [`Watch::step`], and with nothing to do for a full card whether the
+    /// level goes back ([`Watch::back`]). `may_drop`: one may be taken off, if
+    /// none is.
+    /// `heaps`: the bytes of the streamed textures' heaps and of the textures
+    /// in them, where known.
+    fn second(&mut self, used: u64, budget: u64, waited_ms: u64, may_drop: bool, heaps: Option<[u64; 2]>) -> Act {
+        self.since_back = self.since_back.map(|s| s.saturating_add(1)).filter(|&s| s < QUIET_SECONDS);
+        if !self.off && self.since_back.is_none() {
+            (self.hold, self.cost) = (0, 0);
+        }
+        let taken = heaps.map(|[_, taken]| taken);
+        self.measured(taken);
+        match self.step(used, budget, waited_ms, may_drop && !self.off) {
+            Act::Drop => {
+                match self.since_back.take() {
+                    // (Too early back: what it rose by is what it needs, however little goes with it now.)
+                    Some(s) if s <= BOUNCE_SECONDS => self.hold = (self.wait() * 2).min(BACK_MOST),
+                    Some(_) => (self.hold, self.cost) = (self.wait() / 2, 0),
+                    None => {}
+                }
+                (self.off, self.calm, self.short) = (true, 0, 0);
+                self.measures(taken, false);
+                Act::Drop
+            }
+            Act::Nothing if self.back(used, budget, heaps) => {
+                (self.off, self.calm, self.short) = (false, 0, 0);
+                self.since_back = Some(0);
+                self.measures(taken, true);
+                Act::Back
+            }
+            act => act,
+        }
+    }
+
+    fn wait(&self) -> u32 {
+        self.hold.max(BACK_SECONDS)
+    }
+
+    fn measures(&mut self, taken: Option<u64>, came_back: bool) {
+        self.measure = taken.map(|from| Measure { from, came_back, left: SETTLE_SECONDS });
+    }
+
+    fn measured(&mut self, taken: Option<u64>) {
+        let (Some(m), Some(taken)) = (&mut self.measure, taken) else { return };
+        let moved = if m.came_back { taken.saturating_sub(m.from) } else { m.from.saturating_sub(taken) };
+        self.cost = self.cost.max(moved.min(COST_MOST));
+        m.left -= 1;
+        if m.left == 0 {
+            self.measure = None;
+        }
+    }
+
+    /// Whether the level taken off goes back: for [`Watch::wait`] seconds
+    /// in a row the use, with what the level needs, was [`BACK_ROOM`] under the
+    /// budget of that second. So what comes back leaves the card where neither
+    /// a full card nor a stall is seen, and a budget that falls meanwhile
+    /// starts the wait anew. Half of the free space in the textures' heaps
+    /// counts for the level: it is in the use already, but not every texture
+    /// fits a hole.
+    fn back(&mut self, used: u64, budget: u64, heaps: Option<[u64; 2]>) -> bool {
+        if !self.off {
+            return false;
+        }
+        let free = heaps.map_or(0, |[all, taken]| all.saturating_sub(taken) / 2);
+        let needs = self.cost.saturating_sub(free);
+        // (A budget of 0 is no reading, and has no room.)
+        let but_for_that = used.saturating_add(BACK_ROOM);
+        let room = but_for_that.saturating_add(needs) <= budget;
+        self.calm = if room { self.calm.saturating_add(1) } else { 0 };
+        // (A second without that room holds the fading up and does not start it again.)
+        if but_for_that <= budget && !room {
+            self.short += 1;
+            if self.short >= (self.wait() * FADE_WAITS).min(FADE_MOST) {
+                self.short = 0;
+                self.cost /= 2;
+            }
+        }
+        self.calm >= self.wait()
+    }
+
     /// Whether the card counts as full: past the budget by [`FULL_PAST`],
     /// or stalling near it ([`NEAR`]).
     fn full(&self) -> bool {
@@ -912,7 +1075,7 @@ impl Watch {
     /// a level can be taken off the streamed textures.
     fn step(&mut self, used: u64, budget: u64, waited_ms: u64, may_drop: bool) -> Act {
         // A budget of 0 is no reading (some drivers early in a run, or
-        // under Wine): no full card, no stall, no level taken off for the run.
+        // under Wine): no full card, no stall, no level taken off.
         // From larpcity/larp bde4e376b (#162).
         if budget == 0 {
             self.stalled = 0;
@@ -945,9 +1108,13 @@ impl Watch {
     }
 }
 
-static WATCH: Mutex<Watch> = Mutex::new(Watch { stalled: 0, past: 0, settle: 0, said: false });
+static WATCH: Mutex<Watch> = Mutex::new(Watch::NEW);
 
-/// Whether the layer takes levels off the streamed textures by itself on a
+fn watch() -> std::sync::MutexGuard<'static, Watch> {
+    WATCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether the layer takes a level off the streamed textures by itself on a
 /// full card (`LARP_TEXTURE_AUTO`, on unless `0` / `off`).
 fn auto_drop_asked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -956,20 +1123,25 @@ fn auto_drop_asked() -> bool {
 
 /// Once a second (`crate::hostmem` `second`), with the system's count of the
 /// card's own memory, `used` of `budget`: a card full for [`FULL_SECONDS`]
-/// has a level taken off the streamed textures for the run, and another
-/// [`SETTLE_SECONDS`] later while it stays full; with none left to take (or
-/// `LARP_TEXTURE_AUTO=0`, or a build without the band choice) it is said
-/// once, with what the player can lower. The system's own budget, not the
-/// launch's (`--card-budget`): past that one nothing slows. A card that
+/// has a level taken off the streamed textures, one at most and none where the
+/// player has one down already ([`texture_drop`]); it goes back once there was
+/// room for it for a while ([`Watch::back`]). (One at most: after ravana
+/// b5881833.) With none to take (also by `LARP_TEXTURE_AUTO=0`, or on a build
+/// without the band choice) a full card is said once, with what the player can
+/// lower. The system's own budget, not the launch's (`--card-budget`): past
+/// that one nothing slows. A card that
 /// stalls near its budget for [`STALL_SECONDS`] ([`NEAR`]) counts as full
 /// too: it pages before the use shows it past the budget.
 pub(crate) fn second(used: u64, budget: u64) {
-    let may_drop = TEXTURE_DROP_PLACED.load(Relaxed) && texture_drop() < MOST_TEXTURE_DROP && auto_drop_asked();
+    let auto = TEXTURE_DROP_PLACED.load(Relaxed) && auto_drop_asked();
+    let heaps = if auto { crate::texheap::bytes() } else { None };
     let waited_ms = WAITED_US.swap(0, Relaxed) / 1000;
     let waits = if stall_asked() { waited_ms } else { 0 };
     let (act, past, stalled) = {
-        let mut w = WATCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let act = w.step(used, budget, waits, may_drop);
+        let mut w = watch();
+        // (The player's choice is changed under the same lock.)
+        let act = w.second(used, budget, waits, auto && TEXTURE_DROP.load(Relaxed) == 0, heaps);
+        AUTO_DROP.store(w.off, Relaxed);
         FULL.store(w.full(), Relaxed);
         (act, w.past, (w.past < FULL_SECONDS && w.stalls()).then_some(w.stalled))
     };
@@ -985,16 +1157,20 @@ pub(crate) fn second(used: u64, budget: u64) {
     }
     match act {
         Act::Nothing => {}
+        Act::Back => tracing::info!(
+            "card memory: room again, {} MB in use of a budget of {} MB: the level taken off the streamed textures is given \
+             back (LARP_TEXTURE_AUTO)",
+            mb(used),
+            mb(budget),
+        ),
         Act::Drop => {
-            AUTO_DROP.fetch_add(1, Relaxed);
             tracing::warn!(
                 "card memory: full, {} MB in use of a budget of {} MB for {past} s: the system moves what is past the budget to \
-                 the PC's memory and the card's frames take many times longer. Streamed textures are now {} levels below the \
-                 title's choice, for this run (LARP_TEXTURE_AUTO=0 leaves them as set); a lower upscaler mode or texture \
+                 the PC's memory and the card's frames take many times longer. Streamed textures are now one level below the \
+                 title's choice, until there is room again (LARP_TEXTURE_AUTO=0 leaves them as set); a lower upscaler mode or texture \
                  detail in the settings keeps the card under its budget",
                 mb(used),
                 mb(budget),
-                texture_drop(),
             );
         }
         Act::Say => tracing::warn!(
@@ -1005,8 +1181,8 @@ pub(crate) fn second(used: u64, budget: u64) {
             mb(budget),
             if !TEXTURE_DROP_PLACED.load(Relaxed) {
                 "the texture detail does nothing on this build"
-            } else if texture_drop() >= MOST_TEXTURE_DROP {
-                "the streamed textures are at their coarsest"
+            } else if texture_drop() > 0 {
+                "the streamed textures are a level down already, and more frees next to nothing"
             } else {
                 "LARP_TEXTURE_AUTO=0"
             },
@@ -1014,10 +1190,10 @@ pub(crate) fn second(used: u64, budget: u64) {
     }
 }
 
-/// For the panel: the levels the layer took off by itself this run, and
+/// For the panel: whether the layer has a level taken off by itself now, and
 /// whether the card is full now.
-pub(crate) fn full_card() -> (u32, bool) {
-    (AUTO_DROP.load(Relaxed) as u32, FULL.load(Relaxed))
+pub(crate) fn full_card() -> (bool, bool) {
+    (AUTO_DROP.load(Relaxed), FULL.load(Relaxed))
 }
 
 /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
@@ -1027,14 +1203,12 @@ pub fn texture_drop_placed() {
 
 /// The texture detail's line for the menu: empty when it takes effect.
 pub fn texture_drop_status() -> String {
-    if TEXTURE_DROP_PLACED.load(Relaxed) {
-        match AUTO_DROP.load(Relaxed) {
-            0 => String::new(),
-            _ => larp_core::i18n::format("status.texture_drop_auto", &[&texture_drop()]),
-        }
-    } else {
-        larp_core::i18n::text("status.texture_drop_inactive").to_owned()
-    }
+    let key = match (TEXTURE_DROP_PLACED.load(Relaxed), AUTO_DROP.load(Relaxed)) {
+        (false, _) => "status.texture_drop_inactive",
+        (true, true) => "status.texture_drop_auto",
+        (true, false) => return String::new(),
+    };
+    larp_core::i18n::text(key).to_owned()
 }
 
 /// The bytes of the streamed textures' heaps now, by the allocator's count.
@@ -1389,7 +1563,7 @@ mod full_card_tests {
 
     const BUDGET: u64 = 6803 << 20;
 
-    /// `seconds` steps at `past` MB past the budget; the acts that were not
+    /// `seconds` of the watch at `past` MB past the budget; the acts that were not
     /// [`Act::Nothing`], with the second of each.
     fn run(w: &mut Watch, seconds: u32, past: i64, may_drop: bool) -> Vec<(u32, Act)> {
         waiting(w, seconds, past, 0, may_drop)
@@ -1399,7 +1573,7 @@ mod full_card_tests {
     fn waiting(w: &mut Watch, seconds: u32, past: i64, waited_ms: u64, may_drop: bool) -> Vec<(u32, Act)> {
         let used = (BUDGET as i64 + past * (1 << 20)) as u64;
         (1..=seconds)
-            .map(|s| (s, w.step(used, BUDGET, waited_ms, may_drop)))
+            .map(|s| (s, w.second(used, BUDGET, waited_ms, may_drop, None)))
             .filter(|(_, a)| *a != Act::Nothing)
             .collect()
     }
@@ -1408,11 +1582,11 @@ mod full_card_tests {
     fn a_budget_of_zero_is_no_reading_and_never_a_full_card() {
         let mut w = Watch::default();
         let acts: Vec<Act> =
-            (0..60).map(|_| w.step(4 << 30, 0, 1000, true)).filter(|a| *a != Act::Nothing).collect();
+            (0..60).map(|_| w.second(4 << 30, 0, 1000, true, None)).filter(|a| *a != Act::Nothing).collect();
         assert_eq!(acts, []);
         assert!(!w.full());
         // A real reading afterwards is watched as before.
-        assert_eq!(run(&mut w, 70, 193, true), [(5, Act::Drop), (35, Act::Drop), (65, Act::Drop)]);
+        assert_eq!(run(&mut w, 70, 193, true), [(5, Act::Drop), (35, Act::Say)]);
     }
 
     #[test]
@@ -1424,10 +1598,10 @@ mod full_card_tests {
     }
 
     #[test]
-    fn a_full_card_drops_a_level_and_waits_for_it_to_show() {
+    fn a_full_card_drops_one_level_and_is_said_once_that_had_time_to_show() {
         // Issue 2's FSR quality run: 193 MB past.
         let mut w = Watch::default();
-        assert_eq!(run(&mut w, 70, 193, true), [(5, Act::Drop), (35, Act::Drop), (65, Act::Drop)]);
+        assert_eq!(run(&mut w, 7200, 193, true), [(5, Act::Drop), (35, Act::Say)]);
         assert!(w.full());
     }
 
@@ -1452,14 +1626,6 @@ mod full_card_tests {
     }
 
     #[test]
-    fn the_last_level_dropped_is_followed_by_the_word_once() {
-        let mut w = Watch::default();
-        assert_eq!(run(&mut w, 5, 193, true), [(5, Act::Drop)]);
-        // Still full after the level had its time, none left.
-        assert_eq!(run(&mut w, 120, 193, false), [(30, Act::Say)]);
-    }
-
-    #[test]
     fn the_users_stall_of_2026_12_11_drops_a_level_before_the_removal() {
         // Waits of 0 ms with the use 300 MB under the budget, then 32 to 39 ms a frame at
         // 9 to 12 frames a second (about 350 ms a second) 123 to 75 MB under it.
@@ -1468,9 +1634,9 @@ mod full_card_tests {
         assert_eq!(waiting(&mut w, 1, -123, 350, true), []);
         assert_eq!(waiting(&mut w, 1, -110, 380, true), [(1, Act::Drop)]);
         assert!(w.full());
-        // The level is given its time before another.
+        // The level is given its time before the card is said to be full still.
         assert_eq!(waiting(&mut w, 29, -75, 350, true), []);
-        assert_eq!(waiting(&mut w, 1, -75, 350, true), [(1, Act::Drop)]);
+        assert_eq!(waiting(&mut w, 1, -75, 350, true), [(1, Act::Say)]);
     }
 
     #[test]
@@ -1496,6 +1662,315 @@ mod full_card_tests {
         // Issue 2's runs a little past the budget ran well: their waits stay under a stall's.
         let mut w = Watch::default();
         assert_eq!(waiting(&mut w, 600, 37, 120, true), []);
+    }
+
+    const MB: u64 = 1 << 20;
+
+    /// `seconds` of [`Watch::second`] at `past` MB past `budget`, with `taken` MB of
+    /// textures in heaps without free space; the acts, with the second of each.
+    fn play(w: &mut Watch, seconds: u32, past: i64, budget: u64, taken: u64) -> Vec<(u32, Act)> {
+        let used = (budget as i64 + past * (1 << 20)) as u64;
+        (1..=seconds)
+            .map(|s| (s, w.second(used, budget, 0, true, Some([taken * MB; 2]))))
+            .filter(|(_, a)| *a != Act::Nothing)
+            .collect()
+    }
+
+    #[test]
+    fn the_level_goes_back_once_there_is_room() {
+        let mut w = Watch::default();
+        assert_eq!(play(&mut w, 5, 300, BUDGET, 900), [(5, Act::Drop)]);
+        assert_eq!(play(&mut w, 600, -224, BUDGET, 900), [(30, Act::Back)]);
+        assert!(!w.off);
+    }
+
+    #[test]
+    fn between_the_two_lines_a_level_stays_off_and_none_follows() {
+        let mut w = Watch::default();
+        assert_eq!(play(&mut w, 5, 300, BUDGET, 900), [(5, Act::Drop)]);
+        for past in [128, 0, -100, -160, -223] {
+            assert_eq!(play(&mut w, 600, past, BUDGET, 900), []);
+        }
+        // Room that does not last starts the wait anew.
+        for _ in 0..20 {
+            assert_eq!(play(&mut w, 29, -400, BUDGET, 900), []);
+            assert_eq!(play(&mut w, 1, -100, BUDGET, 900), []);
+        }
+        assert!(w.off);
+    }
+
+    #[test]
+    fn a_level_waits_for_what_it_needs_and_the_heaps_free_space_counts_half() {
+        let taken_off = || {
+            let mut w = Watch::default();
+            assert_eq!(play(&mut w, 5, 300, BUDGET, 900), [(5, Act::Drop)]);
+            assert_eq!(play(&mut w, 30, 0, BUDGET, 700), []);
+            assert_eq!(w.cost, 200 * MB);
+            w
+        };
+        let mut w = taken_off();
+        assert_eq!(play(&mut w, 290, -423, BUDGET, 700), []);
+        assert_eq!(play(&mut w, 30, -424, BUDGET, 700), [(30, Act::Back)]);
+        let mut w = taken_off();
+        let with_holes = |w: &mut Watch, free: u64| {
+            (0..30).filter(|_| w.second(BUDGET - 324 * MB, BUDGET, 0, true, Some([(700 + free) * MB, 700 * MB])) == Act::Back).count()
+        };
+        assert_eq!((with_holes(&mut w, 198), with_holes(&mut w, 200)), (0, 1));
+        // Not known: by the use alone.
+        let mut w = Watch { off: true, ..Watch::NEW };
+        assert_eq!((0..30).filter(|_| w.second(BUDGET - BACK_ROOM, BUDGET, 0, true, None) == Act::Back).count(), 1);
+    }
+
+    /// A card that a level given back fills again: the wait doubles up to its most, and no less than it
+    /// lies between two such changes. A level that stays brings the wait down.
+    #[test]
+    fn a_level_that_fills_the_card_again_waits_twice_as_long_each_time() {
+        let mut w = Watch::default();
+        assert_eq!(play(&mut w, 5, 300, BUDGET, 900), [(5, Act::Drop)]);
+        for wait in [30, 60, 120, 240, 480, 480, 480] {
+            assert_eq!(play(&mut w, wait, -300, BUDGET, 900), [(wait, Act::Back)]);
+            assert_eq!(play(&mut w, 5, 300, BUDGET, 900), [(5, Act::Drop)]);
+        }
+        assert_eq!(play(&mut w, 480, -300, BUDGET, 900), [(480, Act::Back)]);
+        assert_eq!(play(&mut w, BOUNCE_SECONDS, -300, BUDGET, 900), []);
+        assert_eq!(play(&mut w, 5, 300, BUDGET, 900), [(5, Act::Drop)]);
+        assert_eq!(play(&mut w, 240, -300, BUDGET, 900), [(240, Act::Back)]);
+    }
+
+    /// What else went while a level was measured does not keep it away for good: with room for all but
+    /// its need that is halved again and again. Without that room it stays as it is.
+    #[test]
+    fn a_need_that_is_too_large_fades_while_there_is_room() {
+        let mut w = Watch::default();
+        play(&mut w, 5, 300, BUDGET, 3000);
+        play(&mut w, 30, 0, BUDGET, 0);
+        assert_eq!(w.cost, COST_MOST);
+        assert_eq!(play(&mut w, 3600, -223, BUDGET, 0), []);
+        assert_eq!(w.cost, COST_MOST);
+        // Room for 76 MB: 256, 128, 64.
+        assert_eq!(play(&mut w, 3600, -300, BUDGET, 0), [(3 * 300 + 30, Act::Back)]);
+    }
+
+    /// A second without room now and then (a load, a busy street) holds the fading up and does not start it
+    /// again: else a need that is wrong would stay for the run.
+    #[test]
+    fn a_short_spike_every_few_minutes_does_not_keep_a_wrong_need() {
+        let mut w = Watch { off: true, cost: COST_MOST, ..Watch::NEW };
+        let mut minutes = 0;
+        while w.off && minutes < 180 {
+            play(&mut w, 239, -400, BUDGET, 900);
+            play(&mut w, 1, -150, BUDGET, 900);
+            minutes += 4;
+        }
+        assert!(minutes <= 12, "off after {minutes} minutes");
+    }
+
+    /// Nor does the longest wait keep one: the level is back in the end.
+    #[test]
+    fn a_wrong_need_fades_after_quick_returns_too() {
+        let mut w = Watch { off: true, hold: BACK_MOST, cost: COST_MOST, ..Watch::NEW };
+        play(&mut w, 50 * 60, -400, BUDGET, 900);
+        assert!(!w.off);
+    }
+
+    /// A level that took nothing with it as it went and 300 MB as it came back: it is known to need them
+    /// after it had to go again.
+    #[test]
+    fn what_a_level_rose_by_counts_after_it_had_to_go_again() {
+        let mut w = Watch::default();
+        assert_eq!(play(&mut w, 5, 300, BUDGET, 900), [(5, Act::Drop)]);
+        assert_eq!(play(&mut w, 30, -250, BUDGET, 900), [(30, Act::Back)]);
+        assert_eq!(w.cost, 0);
+        assert_eq!(play(&mut w, 5, 150, BUDGET, 1200), [(5, Act::Drop)]);
+        assert_eq!(w.cost, 300 * MB);
+        // The wait is twice as long now, and not what keeps it away.
+        assert_eq!(play(&mut w, 290, -250, BUDGET, 1200), []);
+        assert_eq!(play(&mut w, 60, -524, BUDGET, 1200), [(60, Act::Back)]);
+        // One that stayed is measured anew.
+        assert_eq!(play(&mut w, 310, -300, BUDGET, 1200), []);
+        assert_eq!(play(&mut w, 5, 150, BUDGET, 1200), [(5, Act::Drop)]);
+        assert_eq!(w.cost, 0);
+    }
+
+    /// A card with `others` MB of its use not streamed textures; those are 900 MB, and `level` MB less with
+    /// the level off. The use follows from what the watch does.
+    fn card(w: &mut Watch, seconds: u32, others: u64, level: u64, waited_ms: u64) -> Vec<Act> {
+        (0..seconds)
+            .map(|_| {
+                let taken = if w.off { 900 - level } else { 900 };
+                w.second((others + taken) * MB, BUDGET, waited_ms, true, Some([taken * MB; 2]))
+            })
+            .filter(|a| *a != Act::Nothing)
+            .collect()
+    }
+
+    #[test]
+    fn a_level_given_back_does_not_cause_the_next_drop() {
+        let budget = BUDGET / MB;
+        for level in [0, 50, 200, 400] {
+            for free in (0..1000).step_by(20) {
+                let mut w = Watch::default();
+                card(&mut w, 40, budget + 700 - 900, level, 0);
+                assert!(w.off);
+                // `free` MB with the level off, and the picture held up by the card all the time.
+                let others = budget - free - 900 + level;
+                let count = |acts: &[Act], act: Act| acts.iter().filter(|a| **a == act).count();
+                let first = card(&mut w, 330, others, level, 900);
+                assert_eq!(count(&first, Act::Drop), 0, "{level} {free} {first:?}");
+                let later = card(&mut w, 7200, others, level, 900);
+                if free >= 224 + level {
+                    assert_eq!((count(&first, Act::Back), later.len(), w.off), (1, 0, false), "{level} {free}");
+                } else {
+                    // A need that is right is doubted in vain, and more seldom each time, down to once in
+                    // [`FADE_MOST`]: two hours have room for six of those and no more.
+                    assert!(count(&later, Act::Drop) <= 6, "{level} {free} {later:?}");
+                }
+            }
+        }
+    }
+
+    /// A use that drifts about the line of a card that waits: no level comes back for the next to go.
+    #[test]
+    fn a_use_that_drifts_near_the_budget_changes_nothing() {
+        let drift = |from: i64, to: i64, seconds: u32| {
+            let mut w = Watch::default();
+            play(&mut w, 5, 300, BUDGET, 900);
+            let mut acts = Vec::new();
+            for s in 0..seconds {
+                let turn = i64::from(s % 420);
+                let under = from + (to - from) * turn.min(420 - turn) / 210;
+                let used = BUDGET - (under * (1 << 20)) as u64;
+                acts.push(w.second(used, BUDGET, 300, true, Some([900 * MB; 2])));
+            }
+            acts.iter().filter(|a| matches!(a, Act::Drop | Act::Back)).count()
+        };
+        assert_eq!(drift(120, 200, 7200), 0);
+        // Over both lines: bounded by the wait.
+        let changes = drift(100, 400, 7200);
+        assert!((2..=20).contains(&changes), "{changes}");
+    }
+
+    /// Long after the last level came back the next full card is a new one.
+    #[test]
+    fn a_long_wait_is_forgotten_after_a_long_quiet_time() {
+        for (quiet, wait) in [(QUIET_SECONDS - 40, 240), (QUIET_SECONDS, 30)] {
+            let mut w = Watch::default();
+            play(&mut w, 5, 300, BUDGET, 900);
+            for _ in 0..5 {
+                let wait = w.wait();
+                play(&mut w, wait, -300, BUDGET, 900);
+                play(&mut w, 5, 300, BUDGET, 900);
+            }
+            assert_eq!(play(&mut w, 480, -300, BUDGET, 900), [(480, Act::Back)]);
+            assert_eq!(play(&mut w, quiet, -300, BUDGET, 900), []);
+            assert_eq!(play(&mut w, 5, 300, BUDGET, 900), [(5, Act::Drop)]);
+            assert_eq!(play(&mut w, 480, -300, BUDGET, 900), [(wait, Act::Back)]);
+        }
+    }
+
+    #[test]
+    fn a_budget_that_falls_takes_a_level_and_starts_the_wait_anew() {
+        let mut w = Watch::default();
+        let used = BUDGET - 400 * MB;
+        let mut at = |budget: u64, seconds: u32| {
+            (0..seconds).map(|_| w.second(used, budget, 0, true, None)).filter(|a| *a != Act::Nothing).collect::<Vec<_>>()
+        };
+        assert_eq!(at(used - 200 * MB, 5), [Act::Drop]);
+        assert_eq!(at(BUDGET, 29), []);
+        assert_eq!(at(used + 100 * MB, 1), []);
+        assert_eq!(at(BUDGET, 29), []);
+        // No reading is no room.
+        assert_eq!(at(0, 60), []);
+        assert_eq!(at(BUDGET, 29), []);
+        assert_eq!(at(BUDGET, 1), [Act::Back]);
+    }
+
+    /// The look once a second itself and the menu's function, over the run's own watch (one test, as
+    /// that is one for all). What the layer adds is one level and only to a player who has none down,
+    /// whatever comes: a full card, spikes, levels that must go again, other choices in the menu.
+    #[test]
+    fn never_more_than_one_level_by_itself_and_none_past_the_players() {
+        let mut player = 0;
+        let now = |player: u32| {
+            let (total, auto) = (texture_drop(), watch().off);
+            assert!(!auto || player == 0, "none on top of the player's {player}");
+            assert_eq!((total, full_card().0), (player.max(auto.into()), auto));
+            total
+        };
+        let seconds = |player: u32, n: u32, past: i64| {
+            for _ in 0..n {
+                second((BUDGET as i64 + past * (1 << 20)) as u64, BUDGET);
+                now(player);
+            }
+            now(player)
+        };
+        assert_eq!(seconds(0, 100, 300), 0, "without the title's band choice there is nothing to take");
+        ask_texture_drop(1);
+        ask_texture_drop(0);
+        texture_drop_placed();
+        // Another choice: a coarser one never makes a full card's textures finer, and a card still full has
+        // its level taken again.
+        assert_eq!((seconds(0, 4, 300), seconds(0, 1, 300), seconds(0, 600, 300)), (0, 1, 1));
+        ask_texture_drop(0);
+        assert_eq!(now(0), 1, "the same choice changes nothing");
+        ask_texture_drop(1);
+        assert_eq!((now(1), seconds(1, 600, 300), seconds(1, 600, -3000)), (1, 1, 1));
+        ask_texture_drop(0);
+        assert_eq!((now(0), seconds(0, 4, 300), seconds(0, 1, 300)), (0, 0, 1));
+        ask_texture_drop(2);
+        assert_eq!((now(2), seconds(2, 600, 300), seconds(2, 600, -3000)), (2, 2, 2));
+        ask_texture_drop(0);
+        // Spikes and bounces: gone within the wait, taken again.
+        for wait in [30, 60, 120, 240, 480, 480] {
+            assert_eq!((seconds(0, 5, 300), seconds(0, wait - 1, -300), seconds(0, 1, -300)), (1, 1, 0));
+        }
+        // All of it mixed, by a fixed seed.
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..2000 {
+            let before = now(player);
+            let choice = next(12) as u32;
+            if choice <= MOST_TEXTURE_DROP {
+                ask_texture_drop(choice);
+                assert!(choice < player || now(choice) >= before, "{player} to {choice}");
+                player = choice;
+            }
+            waited_on_card(next(2) * 400_000);
+            seconds(player, 1 + next(90) as u32, [300, 150, 0, -100, -200, -300, -3000][next(7) as usize]);
+        }
+        ask_texture_drop(1);
+        ask_texture_drop(0);
+        TEXTURE_DROP_PLACED.store(false, Relaxed);
+    }
+
+    /// `LARP_TEXTURE_AUTO=0`: no level is taken off a full card, so none comes back. The switch is read once
+    /// in a process, so this test runs itself in one of its own.
+    #[test]
+    fn switched_off_nothing_is_taken_off() {
+        const ME: &str = "cardmem::full_card_tests::switched_off_nothing_is_taken_off";
+        if std::env::var_os("LARP_TEXTURE_AUTO").is_none_or(|v| v != "0") {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([ME, "--exact"])
+                .env("LARP_TEXTURE_AUTO", "0")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        texture_drop_placed();
+        for past in [300, -3000] {
+            for _ in 0..200 {
+                second((BUDGET as i64 + past * (1 << 20)) as u64, BUDGET);
+                assert_eq!((texture_drop(), watch().off), (0, false));
+            }
+            assert_eq!(full_card(), (false, past > 0), "a full card is seen all the same");
+        }
     }
 
     #[test]

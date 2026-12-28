@@ -510,7 +510,8 @@ pub(crate) fn second() {
 /// the layer's account on the card and its five largest pools there. A use
 /// that climbs at the title's frame reset and does not come back down is
 /// memory the former pool's host copies still hold. With packed uploaded
-/// copies (`crate::uppack`) their counts end it. A second line has what is
+/// copies (`crate::uppack`) their counts follow. What Windows moved off the
+/// card ([`crate::demoted`]) ends it. A second line has what is
 /// in no pool and the counts of what may hold it, a third how
 /// full each heap of the streamed textures' pools is (`crate::texheap::fill`).
 fn card_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
@@ -533,7 +534,7 @@ fn card_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     tracing::info!(
         "card memory{}: the card's own {} MB in use of a budget of {} MB{}; the PC's shared with the card {} MB in use; \
          the layer's account on the card {} MB, largest: {pools}; committed of 64 KiB or more {}, rounded to 256 KiB \
-         steps about {} MB more ({rounded}); free in the layer's heaps {} MB (of it streamed textures' {}); {}{}{}{}",
+         steps about {} MB more ({rounded}); free in the layer's heaps {} MB (of it streamed textures' {}); {}{}{}{}{}",
         if passed { ", as its use passes the budget" } else { "" },
         mb(own[1]),
         mb(own[0]),
@@ -552,6 +553,7 @@ fn card_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             mb(live),
             mb(backing)
         )),
+        crate::demoted::text(),
     );
     let [allocators, copies, reset] = crate::allocators::alive();
     let [heaps, views] = [0, 1].map(|i| VIEW_HEAPS[i].load(Ordering::Relaxed));

@@ -847,13 +847,13 @@ mod sampler {
                 let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
                 rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
                 // A full card (`crate::cardmem::second`): said under the
-                // figures, with the levels the layer took off for it.
+                // figures, with the level the layer took off for it.
                 match crate::cardmem::full_card() {
-                    (0, false) => {}
-                    (0, true) => rows.push(line("", larp_core::i18n::text("perf.vram_full"), Tone::Fixed)),
-                    (_, full) => rows.push(line(
+                    (false, false) => {}
+                    (false, true) => rows.push(line("", larp_core::i18n::text("perf.vram_full"), Tone::Fixed)),
+                    (true, full) => rows.push(line(
                         "",
-                        larp_core::i18n::format("perf.vram_full_textures", &[&crate::cardmem::texture_drop()]),
+                        larp_core::i18n::text("perf.vram_full_textures"),
                         if full { Tone::Fixed } else { Tone::Dim },
                     )),
                 }

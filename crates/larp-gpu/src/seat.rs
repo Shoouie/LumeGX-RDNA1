@@ -3,8 +3,9 @@
 //! The heap the title's targets lie in ([`crate::poolheap`]) is made again at
 //! the title's frame reset, right after the old one went. Where it is larger
 //! than what went and the card is full, it finds no room and is placed in the
-//! PC's memory: the system moves nothing else out for it. Nothing says so:
-//! the use counts it as the card's, and is even under the budget. Every pass
+//! PC's memory: the system moves nothing else out for it. The use does not say
+//! so ([`crate::demoted`] asks what was moved, for the log): it counts it as
+//! the card's, and is even under the budget. Every pass
 //! over the targets then goes through the bus (12 to 16 GB/s inside such a
 //! heap against 400 on an RDNA 4 card; 280 ms a frame against 42 in play on
 //! an RDNA 1 card of 8 GB), and it stays so until something else gives up as

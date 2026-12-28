@@ -59,7 +59,7 @@ struct Settings {
 const SETTINGS: u32 = (size_of::<Settings>() / 4) as u32;
 const _: () = assert!(size_of::<Settings>() == 56);
 
-/// The programs of a fix and the heap they read their textures through (here and in [`super::turn`]).
+/// The programs of a fix and the heap they read their textures through (here, in [`super::turn`] and in [`super::edge`]).
 pub(super) struct Shared {
     root: ID3D12RootSignature,
     pub(super) pipelines: Vec<ID3D12PipelineState>,
@@ -94,6 +94,11 @@ fn source(pass: usize, low_fps: bool) -> String {
 impl Shared {
     /// `sources`: a program each, with `settings` root constants.
     pub(super) fn new(device: &ID3D12Device, settings: u32, sources: &[String]) -> Result<Shared, String> {
+        Shared::with(device, settings, sources, SRVS, TABLE)
+    }
+
+    /// The same with tables of `size` views, the first `srvs` of them read.
+    pub(super) fn with(device: &ID3D12Device, settings: u32, sources: &[String], srvs: u32, size: u32) -> Result<Shared, String> {
         let range = |kind, count, at| D3D12_DESCRIPTOR_RANGE {
             RangeType: kind,
             NumDescriptors: count,
@@ -102,8 +107,8 @@ impl Shared {
             OffsetInDescriptorsFromTableStart: at,
         };
         let ranges = [
-            range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, SRVS, 0),
-            range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, TABLE - SRVS, SRVS),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, srvs, 0),
+            range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, size - srvs, srvs),
         ];
         let params = [
             crate::host::root_param_constants(0, settings),
@@ -125,7 +130,7 @@ impl Shared {
         let views: ID3D12DescriptorHeap = unsafe {
             device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
-                NumDescriptors: TABLE * TABLES,
+                NumDescriptors: size * TABLES,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })
@@ -157,7 +162,7 @@ impl Shared {
                 views,
                 root,
                 pipelines,
-                tables: Tables::new(TABLES, TABLE),
+                tables: Tables::new(TABLES, size),
             })
         }
     }

@@ -18,7 +18,7 @@ const SOURCE: &str = include_str!("turn.hlsl");
 const LOOK: usize = 0;
 const WRITE: usize = 1;
 
-type Matrix = [[f32; 4]; 4];
+pub(super) type Matrix = [[f32; 4]; 4];
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -53,7 +53,7 @@ pub(crate) struct Inputs<'a> {
 }
 
 /// What each of x, y and w takes of a row vector.
-fn columns(m: &Matrix) -> [[f32; 4]; 3] {
+pub(super) fn columns(m: &Matrix) -> [[f32; 4]; 3] {
     [0, 1, 3].map(|c| [0, 1, 2, 3].map(|r| m[r][c]))
 }
 

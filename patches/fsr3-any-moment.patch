@@ -4,11 +4,14 @@ since the frame before come in constants (callbacks_hlsl.h, MomentT and LarpFart
 in the world, not on the screen; of two at one place the one nearer at the moment is
 in front (the road just behind the car was still under it: it tore the bumper off); the optical flow is left out; a fast turn is no cut. The screen's edges are AMD's own
 (without its fade): carrying the ground on past them drew seams there.
+What has left the screen may still hide the earlier sample there: this frame's is taken where the two differ
+much. The car's shadow is taken from both frames where neither shows the road, not from the blur; and without a
+mark of the car, road that would be looked up on it is not.
 Applied by crates/larp-gpu/build.rs to a copy of the sources of its own, for its own passes: the others compile as
 without it.
 
 diff --git a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
-index dbdb191..8e72b1c 100644
+index dbdb191..8952eae 100644
 --- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
 +++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation.h
 @@ -185,7 +185,7 @@ FfxFloat32 LarpZoom()
@@ -87,7 +90,7 @@ index dbdb191..8e72b1c 100644
  
          if (fPrevColorGame.fBilinearWeightSum == 0.0f)
          {
-@@ -376,56 +366,13 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
+@@ -376,56 +366,25 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
          {
              fInPaintingWeight = 1.0f;
          }
@@ -144,12 +147,41 @@ index dbdb191..8e72b1c 100644
 -        }
 -    }
 -
++    // LARP: a surface that left the screen may still hide the previous
++    // sample of a primary vector. Trust the warped current sample there.
++    if (gameMv.bPrimary && fLarpShadowZone == 0 && fLarpCarHold == 0 && fCurrColorGame.fBilinearWeightSum > 0)
++    {
++        float2 edge = abs(fUvInUpscalerOutputSpace - gameMv.fMotionVector * gameMv.fToCurrent - 0.5);
++        float w = smoothstep(0.32, 0.46, max(edge.x, edge.y)) * smoothstep(0.5, 2.5, deltaTime);
++        float3 d = abs(fPrevColorGame.fRaw - fCurrColorGame.fRaw);
++        w *= smoothstep(0.08, 0.3, max(d.r, max(d.g, d.b)));
++        fInterpolatedColor = lerp(fInterpolatedColor, fCurrColorGame.fRaw, w);
++        fInPaintingWeight *= 1 - w;
++    }
++
 +    // LARP: the optical flow is left out: it is not worth its time here, and its passes run once for a frame, so
 +    // they would stand between two pictures of one pair.
      // LARP: next to the player's car: with a sample of each real frame along
      // the game's vector, the one on this pixel's side of the shadow; with one
      // (the car hid the other), this pixel's own where the sample is off the
-@@ -482,7 +429,7 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
+@@ -444,6 +403,16 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
+     }
+     if (fLarpShadowZone > 0.0f)
+     {
++        // LARP: if neither warped sample is visible, the colour pyramid
++        // bleeds the bumper into the road. Recover the shadow where the
++        // zoom-aligned blend is dark, easing into the normal fill.
++        if (fInPaintingWeight > 0.0f)
++        {
++            const FfxFloat32x3 spot = ffxLerp(fHerePrev.fRaw, fHereCurr.fRaw, MomentT());
++            const FfxFloat32 weight = 1.0f - smoothstep(0.20f, 0.55f, dot(spot, LarpLuma));
++            fInterpolatedColor = spot;
++            fInPaintingWeight *= 1.0f - fLarpShadowZone * weight;
++        }
+         // Validity eases next to the car: each frame counts by its share, and
+         // the cases blend by those shares, so no line falls where a share
+         // crosses a step.
+@@ -482,7 +451,7 @@ void computeInterpolatedColor(FfxUInt32x2 iPxPos, out FfxFloat32x3 fInterpolated
      {
          const FfxFloat32x3 fHere = fHerePrev.fBilinearWeightSum <= 0.0f ? fHereCurr.fRaw
              : fHereCurr.fBilinearWeightSum <= 0.0f ? fHerePrev.fRaw
@@ -294,10 +326,25 @@ index b4dfcd4..b210deb 100644
              return;
          }
 diff --git a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_disocclusion_mask.h b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_disocclusion_mask.h
-index 560b0c2..da81f5d 100644
+index 560b0c2..f45ab86 100644
 --- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_disocclusion_mask.h
 +++ b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_disocclusion_mask.h
-@@ -240,18 +240,21 @@ void computeDisocclusionMask(FfxInt32x2 iPxPos)
+@@ -207,6 +207,14 @@ FfxFloat32 LarpCarAt(FfxFloat32x2 fUv, FfxUInt32 iChannel)
+ }
+ #endif
+ 
++// LARP: a primary vector nearly stationary on screen.
++FfxBoolean LarpSteadyAt(FfxFloat32x2 fUv)
++{
++    VectorFieldEntry v;
++    UnpackVectorFieldEntries(LoadGameFieldMv(FfxInt32x2(fUv * RenderSize())), v);
++    return v.bPrimary && dot(v.fMotionVector, v.fMotionVector) < 0.000225f;
++}
++
+ // LARP: the mask as our interpolation pass reads it (patches/fsr3-car-shadow.patch):
+ // each channel n / 255, n = 16 * validity (0 to 15) + a weight in the low
+ // nibble (1 to 14; 0 or 15 none): in x the shadow zone's, in y the car hold's
+@@ -240,18 +248,21 @@ void computeDisocclusionMask(FfxInt32x2 iPxPos)
      LarpFillGameMvInward(fDepthUv, gameMv);
  #endif
  
@@ -323,7 +370,7 @@ index 560b0c2..da81f5d 100644
      fDisocclusionMask.y = ffxSaturate(fDisocclusionMask.y + FfxFloat32(!IsOnScreen(iSamplePosCurrent, RenderSize())));
  #if defined(LARP_LOW_FPS) && LARP_LOW_FPS
      // LARP_FG_CAR_LOW_FPS: the interpolated frame's depth is splatted from the
-@@ -286,8 +289,8 @@ void computeDisocclusionMask(FfxInt32x2 iPxPos)
+@@ -286,8 +297,8 @@ void computeDisocclusionMask(FfxInt32x2 iPxPos)
      // is interpolated as AMD's pass does it.
      if (all(GetDistortionFieldSize() == RenderSize()))
      {
@@ -334,6 +381,23 @@ index 560b0c2..da81f5d 100644
          // The car's hold: where this pixel is the car in both real frames but
          // a lookup leaves it, the vector is wrong, not the pixel. The vector
          // field keeps the nearest of the pixels it moves here, and the fast
+@@ -313,6 +324,16 @@ void computeDisocclusionMask(FfxInt32x2 iPxPos)
+         // mark) keeps the shadow where it is on screen.
+         fZone = LarpShadowZoneAt(iPxPos);
+     }
++    // LARP: some turns have no car field. A fast road lookup onto a
++    // nearly fixed foreground object sees the car instead. Require forward
++    // travel and a broad stationary centre before rejecting that lookup.
++    else if (deltaTime > 0.5f && abs(fDepthUv.x - 0.5f) < 0.29f && fDepthUv.y > 0.5f
++        && all(fDisocclusionMask > 0.0f) && gameMv.fVelocity > 0.06f && !gameMv.bPosOutside && !gameMv.bNegOutside
++        && LarpSteadyAt(FfxFloat32x2(0.45f, 0.7f)) && LarpSteadyAt(FfxFloat32x2(0.55f, 0.7f))
++        && LarpSteadyAt(fDepthUv + gameMv.fMotionVector * gameMv.fToPrevious))
++    {
++        fDisocclusionMask = FfxFloat32x2(0.0f, 1.0f);
++    }
+ #endif
+     fDisocclusionMask = FfxFloat32x2(LarpMaskValue(fDisocclusionMask.x, fZone), LarpMaskValue(fDisocclusionMask.y, fHold));
+ #if defined(FFX_FRAMEINTERPOLATION_BIND_SRV_DISTORTION_FIELD)
 diff --git a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_game_motion_vector_field.h b/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_game_motion_vector_field.h
 index da5ead0..b3bfe54 100644
 --- a/Kits/FidelityFX/framegeneration/fsr3/include/gpu/frameinterpolation/ffx_frameinterpolation_game_motion_vector_field.h

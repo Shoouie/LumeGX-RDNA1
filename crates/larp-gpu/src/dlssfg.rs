@@ -933,7 +933,7 @@ fn stay_through_reset(anew: bool) {
     PENDING_ANY.store(false, Relaxed);
     *held(&SUBMITTED) = None;
     if anew && ended == Drained::Reached {
-        (p.sets, p.feature, p.car, p.turn) = ([None, None], None, None, None);
+        (p.sets, p.feature, p.car, p.turn, p.edge) = ([None, None], None, None, None, None);
         *held(&COPIES) = None;
     }
     tracing::info!(?ended, anew, "frame generation: stays as the title makes its targets again");
@@ -1646,6 +1646,8 @@ struct Presenting {
     car: Option<crate::fgcar::mask::Mask>,
     /// FSR's vectors in a flick of the camera.
     turn: Option<crate::fgcar::turn::Turn>,
+    /// The frame before, for the picture's edges in a fast drive.
+    edge: Option<crate::fgcar::edge::Edge>,
     /// How the pictures given to [`Presenting::show`] now are sent.
     how: How,
 }
@@ -1852,6 +1854,7 @@ impl Presenting {
             scope: Default::default(),
             car: None,
             turn: None,
+            edge: None,
             how: How::Clock,
         })
     }
@@ -2285,6 +2288,25 @@ fn flick_vectors<'a>(
     let (vectors, held) = turn.as_mut()?.record(list, &from).inspect_err(said).ok()?;
     *table = Some(held);
     vectors
+}
+
+/// Makes the edges of FSR's pictures in a fast drive ([`crate::fgcar::edge`]); without them they stay as FSR made
+/// them. What the list names and is not in `edge` any more goes to `old`.
+fn picture_edges(
+    edge: &mut Option<crate::fgcar::edge::Edge>,
+    old: &mut crate::fgcar::edge::Old,
+    list: &ID3D12GraphicsCommandList,
+    from: &crate::fgcar::edge::Inputs,
+) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let said = |why: &str| {
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!("FSR frame generation: the picture's edges stay as FSR makes them in a fast drive ({why}; said once)");
+        }
+    };
+    if let Err(why) = crate::fgcar::edge::record(edge, old, list, from) {
+        said(&why);
+    }
 }
 
 /// Records the car's marks into `list` ([`crate::fgcar`]) and returns the
@@ -2918,13 +2940,15 @@ pub(crate) fn present(
     if generator == Generator::Helix {
         crate::helixfg::watch(swap_chain, host.graphics_queue().as_raw(), &host.device, false);
     }
-    if generator != Generator::Fsr && (p.car.is_some() || p.turn.is_some()) {
+    if generator != Generator::Fsr && (p.car.is_some() || p.turn.is_some() || p.edge.is_some()) {
         // The last FSR list may still be reading them.
-        let last = (p.car.take(), p.turn.take());
+        let last = (p.car.take(), p.turn.take(), p.edge.take());
         p.makes.retire(Box::new(last));
     }
     let mut car = p.car.take();
     let mut turn = p.turn.take();
+    let mut edge = p.edge.take();
+    let mut edge_old = crate::fgcar::edge::Old::default();
     let mut turn_old = None;
     let mut turn_table = None;
     let mut car_old = None;
@@ -3059,6 +3083,25 @@ pub(crate) fn present(
                             distortion,
                         };
                         failure = context.generate(list, &frame).err();
+                        if context.any_moment() && failure.is_none() {
+                            let from = crate::fgcar::edge::Inputs {
+                                depth: &inputs.copies.depth,
+                                vectors: &inputs.copies.vectors,
+                                picture: bare.unwrap_or(&pictures.kept),
+                                outputs: &pictures.generated,
+                                phases: at,
+                                field: distortion,
+                                size,
+                                render: inputs.render,
+                                vectors_size: inputs.vectors_size,
+                                vectors_scale: inputs.vectors_scale,
+                                planes: inputs.planes,
+                                depth_inverted: inputs.depth_inverted,
+                                reset,
+                                camera: [single(&view.clip_to_clip_of(&earlier)), single(&earlier.clip_to_clip_of(&view))],
+                            };
+                            picture_edges(&mut edge, &mut edge_old, list, &from);
+                        }
                     }
                     Of::Mvfg(context) => {
                         let frame = crate::mvfg::Frame {
@@ -3115,10 +3158,12 @@ pub(crate) fn present(
     p.clock = clock;
     p.car = car;
     p.turn = turn;
+    p.edge = edge;
     // What the list names, until it has run: the title's own textures too, as these lists are in no submission the
     // layer counts.
     p.makes.retire(Box::new(named_of(shown, over)));
     p.makes.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), mvfg_retired, car_old, car_table, turn_old, turn_table)));
+    p.makes.retire(Box::new(edge_old));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {

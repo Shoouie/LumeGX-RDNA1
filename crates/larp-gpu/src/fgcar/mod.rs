@@ -29,6 +29,7 @@
 
 #[cfg(test)]
 mod card;
+pub(crate) mod edge;
 pub(crate) mod mask;
 pub(crate) mod swap;
 pub(crate) mod turn;

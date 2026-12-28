@@ -14,7 +14,9 @@
 //! programs is not translated again ([`made_before`]): a run cut short goes on where it was, a new
 //! profile costs its own time only, and profiles can be made one by one or side by side before
 //! ([`translation_profile`] with `LARP_CHECK_OUT=<folder>\<profile>.new`). `LARP_CHECK_AGAIN=1`
-//! translates all again.
+//! translates all again. `LARP_CHECK_WITH="LARP_X=1;LARP_Y=1"` sets these switches in every profile,
+//! to see which programs they change and that each one's key changes too: it then translates all
+//! again and writes neither the manifest nor the results later runs compare with.
 //!
 //! Each program is translated in every form a host of the profile asks for
 //! (`shader_cache::Form::asked`: a pixel program's quad mask variant, a mesh
@@ -66,6 +68,13 @@ struct Host {
     /// No mesh shaders: mesh programs run as records (`pipeline::mesh_records_on`).
     records: bool,
     env: &'static [(&'static str, &'static str)],
+}
+
+impl Host {
+    /// The card's maker: those that are not AMD's are NVIDIA's.
+    fn vendor(&self) -> u32 {
+        if self.amd { 0x1002 } else { 0x10de }
+    }
 }
 
 /// The hosts we ship for, as their logs give them: an RX 9000 card (RDNA 4)
@@ -180,6 +189,16 @@ fn check_dir() -> PathBuf {
     }
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     local.join("larp-shader-check")
+}
+
+/// The switches of `LARP_CHECK_WITH` (module docs).
+fn checked_with() -> Vec<String> {
+    let with = std::env::var("LARP_CHECK_WITH").unwrap_or_default();
+    let with: Vec<String> = with.split(';').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect();
+    for s in &with {
+        assert!(s.starts_with("LARP_") && s.contains('='), "LARP_CHECK_WITH: {s:?} is not LARP_<switch>=<value>");
+    }
+    with
 }
 
 fn manifest_path() -> PathBuf {
@@ -441,8 +460,12 @@ fn translation_profile() {
         for (key, value) in host.env {
             std::env::set_var(key, value);
         }
+        for (key, value) in checked_with().iter().filter_map(|s| s.split_once('=')) {
+            std::env::set_var(key.trim(), value.trim());
+        }
     }
     larp_shader::emit::set_host_amd(host.amd);
+    larp_shader::emit::set_host_vendor(Some(host.vendor()));
     larp_shader::emit::set_host_rdna2(host.rdna2);
     larp_shader::emit::set_host_rdna1(host.rdna1);
     larp_shader::emit::set_host_max_wave(host.max_wave);
@@ -467,7 +490,7 @@ fn translation_profile() {
         corpus: corpus_id(&corpus),
         ..Results::default()
     };
-    if std::env::var("LARP_CHECK_AGAIN").map_or(true, |v| v.trim() != "1") {
+    if checked_with().is_empty() && std::env::var("LARP_CHECK_AGAIN").map_or(true, |v| v.trim() != "1") {
         let kept = check_dir().join(format!("{name}.detail"));
         if let Some(before) = [&out, &kept].into_iter().find_map(|p| made_before(p, &results)) {
             write_results(&out, &before);
@@ -543,8 +566,10 @@ fn translation_manifest() {
         profiles: Vec::new(),
     };
     let mut failed = Vec::new();
+    let with = checked_with();
     for host in HOSTS {
-        let out = dir.join(format!("{}.new", host.name));
+        // (with switches of its own a run writes to files no other run reads, also when it is cut short)
+        let out = dir.join(format!("{}.{}", host.name, if with.is_empty() { "new" } else { "with" }));
         let status = std::process::Command::new(&exe)
             .args(["shader_manifest::translation_profile", "--exact", "--ignored", "--nocapture", "--test-threads=1"])
             .env("LARP_CHECK_PROFILE", host.name)
@@ -556,6 +581,12 @@ fn translation_manifest() {
         let fresh = read_results(&out).unwrap_or_else(|| panic!("profile {} wrote no results", host.name));
         let entry = old.profiles.iter().find(|p| p.name == host.name);
         let last = read_results(&dir.join(format!("{}.detail", host.name)));
+        if !with.is_empty() {
+            let _ = std::fs::remove_file(&out);
+            let before = last.as_ref().map(|l| &l.programs);
+            let changed = fresh.programs.iter().filter(|(p, m)| before.and_then(|b| b.get(*p)).is_none_or(|b| b.out != m.out)).count();
+            eprintln!("{}: with {} {changed} programs are made another way than in the stored results", host.name, with.join(", "));
+        }
         match verdict(entry, last.as_ref(), &last_stamp, &corpus, &fresh) {
             Ok(said) => eprintln!("{}: passes, {said}", host.name),
             Err(why) => {
@@ -571,6 +602,9 @@ fn translation_manifest() {
         });
     }
     assert!(failed.is_empty(), "the manifest is not written; profiles failing: {failed:?}");
+    if !with.is_empty() {
+        return eprintln!("with {}: every profile passes; no manifest written", with.join(", "));
+    }
     std::fs::write(manifest_path(), new.render()).expect("writing the manifest");
     for host in HOSTS {
         let _ = std::fs::rename(dir.join(format!("{}.new", host.name)), dir.join(format!("{}.detail", host.name)));

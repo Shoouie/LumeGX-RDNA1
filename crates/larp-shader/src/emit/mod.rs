@@ -119,6 +119,14 @@ mod mesh_records;
 mod own_bits;
 pub mod parts;
 #[cfg(test)]
+mod class_tests;
+#[cfg(test)]
+mod field_tests;
+#[cfg(test)]
+mod max_tests;
+#[cfg(test)]
+mod meets_tests;
+#[cfg(test)]
 mod path_tests;
 mod rect;
 mod sampler;
@@ -137,7 +145,7 @@ pub use sampler::{StaticSampler, lod_bias};
 pub use lower::{
     bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_nonuniform_programs, host_barycentrics, host_max_wave,
     host_ray_queries, host_uses_wave32, set_host_amd, set_host_barycentrics, set_host_max_wave, set_host_ray_queries,
-    set_host_rdna1, set_host_rdna2,
+    set_host_rdna1, set_host_rdna2, set_host_vendor,
 };
 pub use bary::{barycentrics_gs, needs_barycentrics_gs};
 pub use mesh_records::records_corner_weights;
@@ -243,6 +251,172 @@ pub fn host_half_convert(rtz: bool) -> half_check::CardHalf {
         return half_check::CardHalf::Off;
     }
     HOST_HALF_CONVERT.lock().unwrap()[usize::from(rtz)]
+}
+
+static HOST_HALF_ADDER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the card gave the console's bits by [`half_check::CardHalf::Adder`] too, set by the host
+/// behind [`set_host_half_convert`].
+pub fn set_host_half_adder(passes: bool) {
+    HOST_HALF_ADDER.store(passes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the program of hash `h` rounds to halves by the adder where it would by the remainder
+/// (`half_check`): the listed ones on RDNA 1 whose card passed the check; `LARP_HALF_ADDER`: `0`
+/// none, `1` every program. The same bits either way. The key of a kept translation takes it for
+/// its own program ([`by_hash::rules_for`]).
+pub(crate) fn half_adder_of(h: u64) -> bool {
+    let asked = half_adder_asked();
+    lower::host_rdna1()
+        && HOST_HALF_ADDER.load(std::sync::atomic::Ordering::Relaxed)
+        && host_half_convert(false) == half_check::CardHalf::Remainder
+        && asked.unwrap_or_else(|| by_hash::half_adder_listed(h))
+}
+
+/// `LARP_HALF_ADDER`: no program, every one, or (none) the listed ones. With `Some(false)` the host
+/// need not check its card for it.
+pub fn half_adder_asked() -> Option<bool> {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| match std::env::var("LARP_HALF_ADDER").ok().as_deref().map(str::trim) {
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        _ => None,
+    })
+}
+
+/// [`half_adder_of`] the program being translated on this thread.
+pub(crate) fn half_adder() -> bool {
+    half_adder_of(by_hash::current_hash())
+}
+
+/// Whether a listed program takes a shorter form with its switch at `value`: `1` yes, `0` no, anything
+/// else as `usual`.
+fn short_at(value: Option<&str>, usual: bool) -> bool {
+    match value.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => usual,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`class_short_of`] any program on this thread.
+    pub(crate) static TEST_CLASS_SHORT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the shorter form of tests of a number's kind is on where `LARP_CLASS_SHORT` is not set.
+const CLASS_SHORT_USUAL: bool = true;
+
+/// Whether the program of hash `h` tests what kind of number a value is by one compare of its bits
+/// where the kinds asked for allow it (`lower::class`): the listed ones, by
+/// `LARP_CLASS_SHORT` ([`CLASS_SHORT_USUAL`]). The same answers either way. The key of a kept
+/// translation takes it for its own program ([`by_hash::rules_for`]).
+pub(crate) fn class_short_of(h: u64) -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CLASS_SHORT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| short_at(std::env::var("LARP_CLASS_SHORT").ok().as_deref(), CLASS_SHORT_USUAL)) && by_hash::class_test_listed(h)
+}
+
+/// [`class_short_of`] the program being translated on this thread.
+pub(crate) fn class_short() -> bool {
+    class_short_of(by_hash::current_hash())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`lane_short_of`] any program on this thread.
+    pub(crate) static TEST_LANE_SHORT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the shorter form of lane numbers is on where `LARP_LANE_SHORT` is not set.
+const LANE_SHORT_USUAL: bool = true;
+
+/// Whether the program of hash `h` takes its lane's number from the wave as it is, in place of counting
+/// the bits below it in a mask that has them all: the listed ones, by `LARP_LANE_SHORT`
+/// ([`LANE_SHORT_USUAL`]). The same number either way. The key of a kept translation takes it for its own program
+/// ([`by_hash::rules_for`]).
+pub(crate) fn lane_short_of(h: u64) -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LANE_SHORT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| short_at(std::env::var("LARP_LANE_SHORT").ok().as_deref(), LANE_SHORT_USUAL)) && by_hash::lane_number_listed(h)
+}
+
+/// [`lane_short_of`] the program being translated on this thread.
+pub(crate) fn lane_short() -> bool {
+    lane_short_of(by_hash::current_hash())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`field_short_of`] any program on this thread.
+    pub(crate) static TEST_FIELD_SHORT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the shorter form of signed bit fields is on where `LARP_FIELD_SHORT` is not set.
+const FIELD_SHORT_USUAL: bool = true;
+
+/// Whether the program of hash `h` reads a signed bit field at a fixed place by two shifts
+/// (`lower::field`): the listed ones, by `LARP_FIELD_SHORT` ([`FIELD_SHORT_USUAL`]). The same bits either
+/// way. The key of a kept translation takes it for its own program ([`by_hash::rules_for`]).
+pub(crate) fn field_short_of(h: u64) -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FIELD_SHORT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| short_at(std::env::var("LARP_FIELD_SHORT").ok().as_deref(), FIELD_SHORT_USUAL)) && by_hash::signed_field_listed(h)
+}
+
+/// [`field_short_of`] the program being translated on this thread.
+pub(crate) fn field_short() -> bool {
+    field_short_of(by_hash::current_hash())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`max_short_of`] any program on this thread.
+    pub(crate) static TEST_MAX_SHORT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the shorter form of maxima and minima with a constant is on where `LARP_MAX_SHORT` is not set, on
+/// the cards of [`max_short_for`].
+const MAX_SHORT_USUAL: bool = true;
+
+/// Whether maxima and minima with a constant other than 0 are the host's own alone on this host
+/// (`LARP_MAX_SHORT`, [`MAX_SHORT_USUAL`]), on the cards of [`max_short_for`] alone.
+pub fn max_short_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| short_at(std::env::var("LARP_MAX_SHORT").ok().as_deref(), MAX_SHORT_USUAL)) && max_short_for(lower::host_vendor())
+}
+
+/// Whether [`max_short_on`] may be on for a card of `vendor`: NVIDIA's and Intel's. Not AMD's, where all
+/// maxima and minima are the host's own already ([`amd_native_float`]), nor one whose maker is another or
+/// could not be read, which may be an AMD card.
+pub fn max_short_for(vendor: Option<u32>) -> bool {
+    matches!(vendor, Some(0x10DE | 0x8086))
+}
+
+/// Whether the program of hash `h` leaves out the order of two zeros where one operand of a maximum or
+/// minimum is a constant other than 0 (`Lower::max_min`): the listed ones, where [`max_short_on`]. The same
+/// bits either way. The key of a kept translation takes it for its own program ([`by_hash::rules_for`]).
+pub(crate) fn max_short_of(h: u64) -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MAX_SHORT.get() {
+        return on;
+    }
+    max_short_on() && by_hash::max_constant_listed(h)
+}
+
+/// [`max_short_of`] the program being translated on this thread.
+pub(crate) fn max_short() -> bool {
+    max_short_of(by_hash::current_hash())
 }
 
 /// Sign test in place of the wrap test on raw read offsets. On unless `LARP_SHIFT_SIGN_TEST=0`.

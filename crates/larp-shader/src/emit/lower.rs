@@ -33,6 +33,12 @@ mod halves;
 /// `v_perm_b32` and `v_movrels_b32` lowering, a child module likewise.
 #[path = "lower/perm.rs"]
 mod perm;
+/// Tests of a number's kind by one compare of its bits (`LARP_CLASS_SHORT`), a child module likewise.
+#[path = "lower/class.rs"]
+pub(super) mod class;
+/// Signed bit fields at a fixed place (`LARP_FIELD_SHORT`), a child module likewise.
+#[path = "lower/field.rs"]
+pub(super) mod field;
 /// Quad reads of a lane that left at a kill (`LARP_QUAD_GONE`), a child module likewise.
 #[path = "lower/quad_gone.rs"]
 pub(super) mod quad_gone;
@@ -2521,6 +2527,20 @@ pub(super) fn native_float() -> bool {
 /// without affecting NVIDIA GPUs.
 pub fn set_host_amd(on: bool) {
     HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The host GPU's `VendorId`, 0 where it is not known.
+static HOST_VENDOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Tells the translator who made the host GPU (its real `VendorId`), `None` where that could not be read:
+/// for what is for named makers' cards, which "not AMD" is not enough for.
+pub fn set_host_vendor(vendor: Option<u32>) {
+    HOST_VENDOR.store(vendor.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What [`set_host_vendor`] said.
+pub(super) fn host_vendor() -> Option<u32> {
+    Some(HOST_VENDOR.load(std::sync::atomic::Ordering::Relaxed)).filter(|&v| v != 0)
 }
 
 /// Whether [`set_host_amd`] said the host GPU is AMD.
@@ -6040,6 +6060,12 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
         if native_float() {
+            return r;
+        }
+        // Two zeros are asked for by the operands' bits, and a constant with any but the sign's set never is
+        // one: the select below would give `r` for every other operand.
+        let never_zero = |x: V| self.s.m.f32_value(x).is_some_and(|k| k.to_bits() & 0x7FFF_FFFF != 0);
+        if super::max_short() && (never_zero(a) || never_zero(b)) {
             return r;
         }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
@@ -9564,6 +9590,10 @@ impl<'a> Lower<'a> {
                     .s
                     .op(c, "unaryBits.i32", Attr::ReadNone, self.s.t.i32, op, &[a]);
                 (r, None)
+            }
+            "s_bfe_i32" if field::of_scalar(src).is_some() => {
+                let a = src32(self, 0)?;
+                (self.signed_field(a, field::of_scalar(src).expect("checked")), None)
             }
             "s_bfe_u32" | "s_bfe_i32" => {
                 // src1: offset in bits 0-4, width in bits 16-22.
@@ -13847,6 +13877,12 @@ impl<'a> Lower<'a> {
             }
             "v_bfe_u32" | "v_bfe_i32" => {
                 let (a, off, w) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
+                if name == "v_bfe_i32"
+                    && let Fields::Valu(v) = &inst.fields
+                    && let Some(by) = field::of_vector(&v.src)
+                {
+                    return Ok(self.signed_field(a, by));
+                }
                 let w = m31(self, w);
                 self.bfe(a, off, w, name == "v_bfe_i32")
             }
@@ -14054,6 +14090,14 @@ impl<'a> Lower<'a> {
                     let low = self.s.m.cmp(c, pred::IULT, lane, k32);
                     self.s.m.select(c, low, z, t)
                 };
+                let all = matches!(&inst.fields, Fields::Valu(v) if matches!(v.src.first(), Some(&Operand::Const(193))));
+                if all && super::lane_short() {
+                    // Of a mask with every bit set those below `below` are that many, 32 at most.
+                    let k32 = k(self, 32);
+                    let less = self.s.m.cmp(c, pred::IULT, below, k32);
+                    let n = self.s.m.select(c, less, below, k32);
+                    return Ok(self.s.m.bin(c, Bin::Add, n, b));
+                }
                 // (1 << below) - 1, all ones from 32 on.
                 let (one, k32, ones) = (k(self, 1), k(self, 32), k(self, u32::MAX));
                 let sh = m31(self, below);
@@ -14075,6 +14119,17 @@ impl<'a> Lower<'a> {
         let (op, ty) = rest.rsplit_once('_').ok_or("a compare")?;
         let c = self.cur;
         let r = match ty {
+            "f32" if op == "class" && class::short(inst).is_some() => {
+                let (p, limit) = class::short(inst).expect("checked");
+                // (abs and neg move the sign alone, which the test leaves out)
+                let Fields::Valu(v) = &inst.fields else {
+                    unreachable!()
+                };
+                let x = self.src_bits(inst, 0, v.src.first().ok_or("a missing operand")?)?;
+                let (all, limit) = (self.s.m.i32(class::MAGNITUDE), self.s.m.i32(limit));
+                let magnitude = self.s.m.bin(c, Bin::And, x, all);
+                self.s.m.cmp(c, p, magnitude, limit)
+            }
             "f32" | "f16" if op == "class" => {
                 // Bit k of src1 tests class k: signalling NaN, quiet NaN,
                 // -inf, -normal, -denormal, -0, +0, +denormal, +normal, +inf.
@@ -18026,6 +18081,112 @@ pub(super) mod int_image_load_tests {
         lowered.dxil
     }
 
+
+    /// A program for waves of 32 numbers its lanes within 32 in a wave of 64 too; one for waves of
+    /// 64 counts on; and a host of 32-lane waves gets what it had.
+    #[test]
+    fn a_lane_number_is_the_place_in_the_programs_own_wave() {
+        for (wave64, narrow, ands) in [(false, false, true), (true, false, false), (false, true, false)] {
+            let was = super::TEST_HOST_WAVE32.replace(Some(narrow));
+            for lane in [0u64, 1, 5, 31, 32, 33, 37, 63] {
+                if narrow && lane > 31 {
+                    continue;
+                }
+                let seen = std::rc::Rc::new(std::cell::Cell::new(None));
+                let kept = seen.clone();
+                super::super::path_tests::of_module(
+                    move |m| {
+                        let run = m.trace(1, 4, &|name, args| {
+                            let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                            if name.starts_with("waveGetLaneIndex") {
+                                return Some(lane);
+                            }
+                            if name.starts_with("unaryBits") {
+                                return Some(u64::from((args[0] as u32).count_ones()));
+                            }
+                            if name.starts_with("storeOutput") {
+                                kept.set(args.last().map(|&v| f32::from_bits(v as u32)));
+                            }
+                            None
+                        });
+                        vec![run]
+                    },
+                    || {
+                        emit_lane_number_ps(wave64, true, wave64);
+                    },
+                );
+                let want = if ands { lane % 32 } else { lane };
+                assert_eq!(seen.get(), Some(want as f32), "lane {lane}, wave64 {wave64}, narrow {narrow}");
+            }
+            super::TEST_HOST_WAVE32.set(was);
+        }
+    }
+
+    /// The bits of a full mask below a lane, counted as the general form counts them, are the lane's
+    /// number, 32 at most: for every number a wave can have, and the largest there are.
+    #[test]
+    fn the_bits_below_a_lane_are_its_number() {
+        for below in (0..300u32).chain([1 << 30, i32::MAX as u32, 1 << 31, u32::MAX - 1, u32::MAX]) {
+            let mask = if below >= 32 { u32::MAX } else { (1u32 << (below & 31)) - 1 };
+            assert_eq!(mask.count_ones(), if below < 32 { below } else { 32 }, "{below}");
+        }
+    }
+
+    /// `LARP_LANE_SHORT` is on where nothing is set, and `0` takes it back.
+    #[test]
+    fn a_lane_number_is_taken_as_it_is_without_the_switch() {
+        use super::super::{LANE_SHORT_USUAL, short_at};
+        assert!(short_at(None, LANE_SHORT_USUAL) && !short_at(Some("0"), LANE_SHORT_USUAL));
+    }
+
+    /// `LARP_LANE_SHORT`: programs for waves of 32 and of 64, on hosts of either width, with the low half's
+    /// count, the high half's and both, give each lane the number the counted bits give. All either form asks
+    /// the card for is the lane's place in its wave, which does not depend on the lanes that are there: a wave
+    /// partly filled is no other case.
+    #[test]
+    fn a_lane_number_taken_as_it_is_is_the_counted_one() {
+        type Asked = std::collections::BTreeSet<String>;
+        let number = |wave64: bool, narrow: bool, (lo, hi): (bool, bool), lane: u64, short: bool| -> (Option<f32>, Asked) {
+            let was = (super::TEST_HOST_WAVE32.replace(Some(narrow)), super::super::TEST_LANE_SHORT.replace(Some(short)));
+            let seen = std::rc::Rc::new(std::cell::RefCell::new((None, Asked::new())));
+            let kept = seen.clone();
+            super::super::path_tests::of_module(
+                move |m| {
+                    vec![m.trace(1, 4, &|name, args| {
+                        let name = name.strip_prefix("dx.op.").unwrap_or(name);
+                        if name.starts_with("storeOutput") {
+                            kept.borrow_mut().0 = args.last().map(|&v| f32::from_bits(v as u32));
+                            return None;
+                        }
+                        kept.borrow_mut().1.insert(name.to_owned());
+                        if name.starts_with("waveGetLaneIndex") {
+                            return Some(lane);
+                        }
+                        name.starts_with("unaryBits").then(|| u64::from((args[0] as u32).count_ones()))
+                    })]
+                },
+                || {
+                    emit_lane_number_ps(wave64, lo, hi);
+                },
+            );
+            super::TEST_HOST_WAVE32.set(was.0);
+            super::super::TEST_LANE_SHORT.set(was.1);
+            seen.take()
+        };
+        for (wave64, narrow) in [(false, false), (true, false), (false, true)] {
+            for halves in [(true, false), (false, true), (true, true)] {
+                for lane in 0..if narrow { 32 } else { 64 } {
+                    let (long, short) = (number(wave64, narrow, halves, lane, false), number(wave64, narrow, halves, lane, true));
+                    let place = if wave64 || narrow { lane } else { lane % 32 };
+                    let want = if halves.0 { place.min(32) } else { 0 } + if halves.1 { place.saturating_sub(32) } else { 0 };
+                    let text = format!("lane {lane}, wave64 {wave64}, narrow {narrow}, halves {halves:?}");
+                    assert_eq!((long.0, short.0), (Some(want as f32), Some(want as f32)), "{text}");
+                    assert_eq!(short.1.iter().map(String::as_str).collect::<Vec<_>>(), ["waveGetLaneIndex"], "{text}");
+                    assert!(long.1.iter().any(|n| n.starts_with("unaryBits")), "{text}");
+                }
+            }
+        }
+    }
 
     /// A pixel program that writes four of its eight root constants (`s3..s6`, user-data rows 0
     /// and 1) to its target, behind a root view's two dwords, lowered on a host of 32-lane waves

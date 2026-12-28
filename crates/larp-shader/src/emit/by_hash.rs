@@ -553,6 +553,57 @@ pub(super) fn current_lowering() -> Lowering {
 /// another form with it and stays as it was.
 pub(super) const STRIPPED_GONE: &[u64] = include!("by_hash/stripped_gone.rs");
 
+/// Pixel programs for waves of 32 that take their lane's number (`super::lower::lanes_in_halves`).
+/// The lowering looks at the program and not at this list, which gives those programs a key of
+/// their own. Sorted.
+const HALF_LANES: &[u64] = include!("by_hash/half_lanes.rs");
+
+/// Programs that round to halves so often that the shorter way shows ([`super::half_adder_of`]).
+/// Sorted.
+const HALF_ADDER: &[u64] = include!("by_hash/half_adder.rs");
+
+/// Programs that test what kind of number a value is ([`super::class_short_of`]). Sorted.
+const CLASS_TESTS: &[u64] = include!("by_hash/class_tests.rs");
+
+/// Programs that take their lane's number ([`super::lane_short_of`]). Sorted.
+const LANE_NUMBERS: &[u64] = include!("by_hash/lane_numbers.rs");
+
+/// Programs with a signed bit field at a fixed place ([`super::field_short_of`]). Sorted.
+const SIGNED_FIELDS: &[u64] = include!("by_hash/signed_fields.rs");
+
+/// Programs that take a maximum or minimum with a constant other than 0 ([`super::max_short_of`]). Sorted.
+const MAX_CONSTANTS: &[u64] = include!("by_hash/max_constants.rs");
+
+/// Looked up by halving.
+const fn sorted(list: &[u64]) {
+    let mut i = 1;
+    while i < list.len() {
+        assert!(list[i - 1] < list[i]);
+        i += 1;
+    }
+}
+const _: () = (sorted(HALF_ADDER), sorted(HALF_LANES), sorted(CLASS_TESTS), sorted(LANE_NUMBERS), sorted(SIGNED_FIELDS), sorted(MAX_CONSTANTS)).0;
+
+pub(super) fn half_adder_listed(h: u64) -> bool {
+    HALF_ADDER.binary_search(&h).is_ok()
+}
+
+pub(super) fn class_test_listed(h: u64) -> bool {
+    CLASS_TESTS.binary_search(&h).is_ok()
+}
+
+pub(super) fn lane_number_listed(h: u64) -> bool {
+    LANE_NUMBERS.binary_search(&h).is_ok()
+}
+
+pub(super) fn signed_field_listed(h: u64) -> bool {
+    SIGNED_FIELDS.binary_search(&h).is_ok()
+}
+
+pub(super) fn max_constant_listed(h: u64) -> bool {
+    MAX_CONSTANTS.binary_search(&h).is_ok()
+}
+
 /// Whether the program in `c` is one of [`STRIPPED_GONE`].
 pub(super) fn stripped_gone(c: &Container) -> bool {
     stripped_gone_of(hash(c))
@@ -654,6 +705,36 @@ pub fn rules_for_code(container: &[u8], code: Option<(usize, u64)>) -> [u8; 32] 
     // quad reads past a kill (`LARP_QUAD_GONE`), where it is on for the program
     if super::quad_gone_own(h) {
         f.u64(21);
+        any = true;
+    }
+    // halves rounded by the adder ([`super::half_adder_of`])
+    if super::half_adder_of(h) {
+        f.u64(22);
+        any = true;
+    }
+    // lane numbers within 32 on a host of wider waves ([`HALF_LANES`])
+    if super::lower::lanes_in_halves() && HALF_LANES.binary_search(&h).is_ok() {
+        f.u64(23);
+        any = true;
+    }
+    // tests of a number's kind by its bits ([`super::class_short_of`])
+    if super::class_short_of(h) {
+        f.u64(24);
+        any = true;
+    }
+    // lane numbers without counting bits ([`super::lane_short_of`])
+    if super::lane_short_of(h) {
+        f.u64(25);
+        any = true;
+    }
+    // signed bit fields by two shifts ([`super::field_short_of`])
+    if super::field_short_of(h) {
+        f.u64(26);
+        any = true;
+    }
+    // maxima and minima with a constant ([`super::max_short_of`])
+    if super::max_short_of(h) {
+        f.u64(27);
         any = true;
     }
     // [`WHOLE`]

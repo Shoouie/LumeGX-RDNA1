@@ -2800,6 +2800,7 @@ fn create() -> windows::core::Result<Host> {
         let ids = caps.ids;
         let is_amd = caps.amd();
         larp_shader::emit::set_host_amd(is_amd);
+        larp_shader::emit::set_host_vendor(ids.map(|(vendor, _)| vendor));
         // Quad reads of a pixel that left at a kill (`LARP_QUAD_GONE`): the layer's drivers alone.
         larp_shader::emit::set_host_vkd3d_proton(larp_core::wine::d3d12_is_vkd3d_proton());
         match larp_shader::emit::quad_gone_acts() {
@@ -2953,6 +2954,7 @@ fn say_features(caps: &crate::caps::Caps, native_half: bool, rdna2: bool) {
     use crate::caps::said;
     let has = |yes: bool, what: &str| if yes { format!("the host has {what}") } else { format!("the host has no {what}") };
     said("native 16-bit shader math", "", native_half, &has(caps.native_half, "native 16-bit operations, used where its half math is the console's"));
+    said("maxima and minima with a constant without the order of two zeros", "LARP_MAX_SHORT", larp_shader::emit::max_short_on(), "listed programs, on an NVIDIA or Intel card alone; an AMD card has it anyway");
     said("barycentrics read by pixel programs", "LARP_BARYCENTRICS", larp_shader::emit::host_barycentrics(), &has(caps.barycentrics, "barycentrics"));
     said("inline ray queries", "LARP_RAY_QUERIES", larp_shader::emit::host_ray_queries(), &has(caps.ray_queries(), "ray tracing tier 1.1"));
     said("mesh shaders", "", caps.mesh_shaders(), &has(caps.mesh_shaders(), "mesh shaders at shader model 6.6"));

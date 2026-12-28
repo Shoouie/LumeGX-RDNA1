@@ -415,6 +415,8 @@ pub struct App {
     game_rx: Option<Receiver<Option<i32>>>,
     /// When that game was started, and whether the window hides once it stays up ([`STAYS_UP`]).
     game_started: Option<std::time::Instant>,
+    /// Another game runs in the place of the one started here (a restart): its end is looked for.
+    game_took_over: bool,
     hide_when_up: bool,
     /// The launcher minimized the window for the game: it comes back when the game is over.
     hidden: bool,
@@ -500,6 +502,7 @@ impl App {
             notice,
             game_rx: None,
             game_started: None,
+            game_took_over: false,
             hide_when_up: false,
             hidden: false,
             leaving: false,
@@ -2254,6 +2257,7 @@ impl App {
         let short = self.game_started.take().is_some_and(|t| t.elapsed() < STAYS_UP);
         self.hide_when_up = false;
         // F10's restart ends one game and starts another.
+        self.game_took_over = self.game_was_running;
         if self.game_was_running {
             return;
         }
@@ -2261,12 +2265,20 @@ impl App {
         self.offer_extension_loss();
         let asked = self.dialogs.len();
         self.offer_crash();
-        if code == Some(0) || self.dialogs.len() != asked {
+        if self.dialogs.len() != asked {
+            return;
+        }
+        // The game before it ended in order, or none here saw this one's code: the log has its error.
+        let not_again = self.root.layer.as_ref().filter(|_| matches!(code, None | Some(0))).and_then(services::did_not_start);
+        if code == Some(0) && not_again.is_none() {
             return;
         }
         // Without a crash written down, it is the log that says so.
         if let Some(cards) = self.root.layer.as_ref().filter(|l| services::card_refused(l)).map(|l| (services::cards_refused(l), services::card_too_old(l))) {
             self.tell_refused(&cards.0, cards.1, true);
+        } else if let Some(said) = not_again {
+            let text = fmt(self.t("restart_failed"), &[&said]);
+            self.say(text, Kind::Error);
         } else if short {
             let said = self.root.layer.as_ref().and_then(services::last_words).unwrap_or_default();
             let code = code.map_or_else(|| "?".to_owned(), |c| format!("{:#x}", c as u32));
@@ -2361,8 +2373,8 @@ impl App {
             self.game_was_running = running;
             if ended {
                 self.music_after_game(ctx);
-                // The game F10's restart started in place of the one the window was hidden for.
-                if self.hidden {
+                // The game F10's restart started in place of the one started here.
+                if self.hidden || self.game_took_over {
                     self.game_ended(None, ctx);
                 }
             }
@@ -2953,6 +2965,7 @@ mod game_watch {
         // F10's restart: another game runs in its place.
         app.game_was_running = true;
         assert!(asked(&ctx, true, || app.game_ended(Some(0), &ctx)).is_empty());
+        assert!(app.game_took_over, "its end is said too, also with the window left open");
         app.game_was_running = false;
         assert_eq!(asked(&ctx, true, || app.game_ended(Some(0), &ctx)), [Minimized(false), Focus]);
         // Minimized by the player, or brought back by them: left as it is.

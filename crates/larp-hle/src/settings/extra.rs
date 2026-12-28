@@ -11,6 +11,7 @@ use std::sync::Mutex;
 use super::State;
 use super::menu;
 use crate::modules::gameinput::mouse;
+use crate::modules::lifecycle::NotRestarted;
 
 /// Where a start option is kept.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -277,25 +278,24 @@ pub(super) fn keep(s: &mut State, i: usize, to: usize) -> Result<(), String> {
 
 /// Starts larp again with the same command line and ends this run. The
 /// variables `larp run` set from the menu's file are left out, so the new
-/// run reads that file again. False if the new run could not be started.
-pub(super) fn restart() -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
+/// run reads that file again. The new run waits for this one to be gone, and this one goes only once
+/// no save is being written. Returns the note to show where the game goes on instead.
+pub(super) fn restart() -> &'static str {
+    let Ok(exe) = std::env::current_exe() else { return "look.restart.failed" };
     let mut cmd = std::process::Command::new(exe);
     cmd.args(std::env::args_os().skip(1));
     for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         cmd.env_remove(var);
     }
-    match cmd.spawn() {
-        Ok(_) => {
-            // At once: the new run marks its start in the same log.
-            larp_core::runlog::ended();
-            println!("settings       menu: restarting");
-            crate::modules::gameinput::shutdown();
-            std::process::exit(0);
+    println!("settings       menu: restarting");
+    match crate::modules::lifecycle::restart(cmd) {
+        NotRestarted::Saving => {
+            println!("settings       menu: not restarted, a save is still being written");
+            "look.restart.saving"
         }
-        Err(e) => {
+        NotRestarted::Failed(e) => {
             println!("settings       menu: restart not started ({e})");
-            false
+            "look.restart.failed"
         }
     }
 }

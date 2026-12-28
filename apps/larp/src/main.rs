@@ -361,7 +361,10 @@ fn main() -> Result<()> {
                 card_budget,
                 &title_args,
             )
-            .inspect_err(|_| larp_core::runlog::did_not_start())
+            .inspect_err(|e| {
+                larp_core::runlog::did_not_start();
+                larp_hle::modules::lifecycle::not_started(&format!("{e:#}"));
+            })
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),

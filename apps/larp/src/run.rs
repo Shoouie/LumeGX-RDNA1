@@ -19,7 +19,7 @@ pub fn run(
     use larp_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
     // A title that relaunched itself: the old process must be gone first.
-    larp_hle::modules::lifecycle::wait_for_previous();
+    larp_hle::modules::lifecycle::wait_for_previous().map_err(anyhow::Error::msg)?;
     if execute {
         const BUILD: &str = env!("LUMEGX_BUILD");
         larp_core::runlog::started(BUILD);

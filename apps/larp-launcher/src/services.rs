@@ -419,8 +419,30 @@ fn no_device(log: &str) -> bool {
 /// The last thing the game said in `play.log`: its error where it gave one, without the
 /// terminal's colours, some 300 letters at most.
 pub fn last_words(layer: &Layer) -> Option<String> {
+    // The marks of the run's start and end are the layer's own, not what the game said.
+    let lines: Vec<String> = plain_lines(&log_end(layer)?).into_iter().filter(|l| !larp_core::runlog::is_mark(l)).collect();
+    lines.iter().rfind(|l| l.starts_with("Error:")).or(lines.last()).cloned()
+}
+
+/// The error of the last run in `play.log`, where that run never came up: of a game that took another's
+/// place (a restart), which is no child of ours and leaves no code.
+pub fn did_not_start(layer: &Layer) -> Option<String> {
+    not_started_in(&log_end(layer)?)
+}
+
+fn not_started_in(log: &str) -> Option<String> {
+    let lines = plain_lines(log);
+    let error = lines.iter().rposition(|l| l.starts_with("Error:"))?;
+    let began_after = lines[error..].iter().any(|l| l.starts_with("run: started "));
+    (!began_after).then(|| lines[error].clone())
+}
+
+fn log_end(layer: &Layer) -> Option<String> {
     let bytes = std::fs::read(layer.home.join("logs").join("play.log")).ok()?;
-    let text = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(64 << 10)..]).into_owned();
+    Some(String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(64 << 10)..]).into_owned())
+}
+
+fn plain_lines(text: &str) -> Vec<String> {
     let plain = |line: &str| {
         let mut out = String::new();
         let mut parts = line.split('\u{1b}');
@@ -430,9 +452,7 @@ pub fn last_words(layer: &Layer) -> Option<String> {
         }
         out.trim().chars().take(300).collect::<String>()
     };
-    // The marks of the run's start and end are the layer's own, not what the game said.
-    let lines: Vec<String> = text.lines().map(plain).filter(|l| !l.is_empty() && !larp_core::runlog::is_mark(l)).collect();
-    lines.iter().rfind(|l| l.starts_with("Error:")).or(lines.last()).cloned()
+    text.lines().map(plain).filter(|l| !l.is_empty()).collect()
 }
 
 /// What `larp.exe zip-logs` said it made.
@@ -594,6 +614,17 @@ pub fn is_gpu_crash(what: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The error of a run that never came up is the last run's, not that of one before it.
+    #[test]
+    fn a_restart_that_failed_is_read_from_the_log() {
+        let first = "run: started a, b\nplaying\nrun: ended\n";
+        let said = |more: &str| not_started_in(&format!("{first}{more}"));
+        assert_eq!(said(""), None);
+        assert_eq!(said("Error: still runs\nrun: the game's process 7 ended with code 0\n").as_deref(), Some("Error: still runs"));
+        assert_eq!(said("run: started c, d\nrun: ended before the game was started\nError: no game\n\nCaused by:\n    x\n").as_deref(), Some("Error: no game"));
+        assert_eq!(said("Error: no game\nrun: started c, d\nplaying\n"), None, "another start went well");
+    }
 
     #[test]
     fn a_full_card_is_read_from_the_log() {

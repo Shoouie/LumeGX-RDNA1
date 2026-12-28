@@ -635,6 +635,8 @@ View frame_view() {
 // The light kept by its place in the world (`screenprobes_kept.hlsli`, pasted at the end): what a ray takes where it
 // reaches nothing on screen, inside and by night outside, whatever the camera looks at (HY_KEPT: it is kept).
 static const uint HY_KEPT = 1u << 27;
+// Our own rays light the rooms in this frame, and no trace looks at their probes.
+static const uint HY_ROOMS_OURS = 1u << 18;
 float kept_night();
 void air_about(uint gi, uint p, bool wanted, float3 surface, float3 n);
 void air_face(uint gi, bool inside);
@@ -643,6 +645,7 @@ float3 air_round();
 float3 air_half(float3 n);
 bool air_known();
 void air_told(uint p, bool active, bool inside);
+void air_told_of(uint p, uint3 w);
 #endif
 #ifdef STREET_LIGHT
 // The street's light by place (`screenprobes_street.hlsli`, pasted at the end): its level at a world point (rgb, the
@@ -687,6 +690,8 @@ void trace_lists(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
 #ifdef KEPT_LIGHT
     // The other traces say what air their probe has.
     if ((hygiene & HY_KEPT) != 0 && kind == KIND_STREET) air_told(p, false, false);
+    // (The rooms' may have none in this frame: then what they said last would stay, of another room perhaps.)
+    [branch] if ((hygiene & (HY_KEPT | HY_ROOMS_OURS)) == (HY_KEPT | HY_ROOMS_OURS) && kind == KIND_ROOM) air_told_of(p, records.Load3(p * 12));
 #endif
     if (!active || probes > LISTED) return;
     uint n;

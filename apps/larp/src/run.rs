@@ -229,6 +229,7 @@ pub fn run(
     }
     crate::hooks::probe_tile_follows_quality(&hash, image.base());
     crate::hooks::gi_ultra_reflections(&hash, image.base());
+    crate::hooks::gi_tables_in_time(&hash, image.base());
     larp_loader::report_crashes();
     if let Some(places) = larp_game::faults::faults(&hash) {
         larp_loader::title_faults(image.base(), places);

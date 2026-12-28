@@ -85,14 +85,8 @@ const DEFAULT_HOLDS: [f32; 2] = [2.0, 1.0];
 /// is scaled by this.
 const DEFAULT_MISS_SCALE: f32 = 0.25;
 
-/// How many times the screen's eased light a texel of the light grid counts for at most
-/// (`LARP_AMBIENT_CAP`; 0: no limit).
-fn most_times() -> f32 {
-    static TIMES: OnceLock<f32> = OnceLock::new();
-    *TIMES.get_or_init(|| {
-        std::env::var("LARP_AMBIENT_CAP").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|t| t.is_finite() && *t >= 0.0).unwrap_or(4.0)
-    })
-}
+/// How many times the screen's eased light a texel of the light grid counts for at most.
+const MOST_TIMES: f32 = 4.0;
 
 /// 8 by 8 pixels to a group.
 const BLOCK: u32 = 8;
@@ -531,7 +525,7 @@ unsafe fn record_means(l: &ID3D12GraphicsCommandList, list7: &ID3D12GraphicsComm
     };
     // SAFETY: as the function's.
     unsafe {
-        let constants = [most_times().to_bits(), width, height];
+        let constants = [MOST_TIMES.to_bits(), width, height];
         l.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
         l.SetComputeRootUnorderedAccessView(2, pass.level.GetGPUVirtualAddress());
         // The title's pass wrote the scene's colour as unordered access, and a hold may still read the level.

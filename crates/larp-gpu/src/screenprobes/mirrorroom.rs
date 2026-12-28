@@ -72,7 +72,8 @@ fn asked(value: Option<&str>) -> bool {
 /// from them. (Taking over, it finds the mirror not seen for a while, and looks at once.)
 pub(crate) fn on() -> bool {
     static ASIDE: AtomicU64 = AtomicU64::new(0);
-    chosen() && !aside(&ASIDE, crate::frame::current(), || crate::swrtworld::on() && title::in_use())
+    // (Also over a pause of theirs that their world probes go on over.)
+    chosen() && !aside(&ASIDE, crate::frame::current(), || crate::swrtworld::on() && world::goes_on())
 }
 /// Whether it leaves frame `now` to our rays, which go on as if it were not there: from the first step in which they are at work
 /// (`theirs`) to the frame's end. (The title records the steps of its probes on several threads, and the rays can start or end
@@ -796,8 +797,9 @@ mod tests {
         }
         let draw = include_str!("../draw.rs");
         let at = draw.find("screenprobes::world::gathered(").expect("their walk");
-        let asked = draw[..at].rfind("if ours && ").expect("asked for");
-        assert_eq!(draw[asked..at].lines().next(), Some("if ours && crate::swrtworld::on() && p.stages.first().is_some_and(|s| crate::swrtworld::GATHER.contains(&s.shader.hash.as_str())) {"));
+        let asked = draw[..at].rfind("if crate::swrttitle::on() && ").expect("asked for");
+        assert!(include_str!("mirrorroom.rs").contains(concat!("|| crate::swrtworld::on() && ", "world::goes_on())")), "one question for both");
+        assert_eq!(draw[asked..at].lines().next(), Some("if crate::swrttitle::on() && crate::screenprobes::world::goes_on() && crate::swrtworld::on() && p.stages.first().is_some_and(|s| crate::swrtworld::GATHER.contains(&s.shader.hash.as_str())) {"));
     }
     /// Each call that starts one of its passes asks first whether the frame's probes are our rays'; and not by a switch of theirs.
     #[test]

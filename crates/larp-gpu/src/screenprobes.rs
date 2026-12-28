@@ -777,6 +777,8 @@ const SKY_BYTES: u64 = 256 + 64 * 64 * 16 + 96 + kept::BYTES + street::BYTES + t
 const CONSTANTS: u32 = 28;
 /// The hygiene bits of the trace's constant 24 (the shader's `HY_*`).
 const HY_RESET: u32 = 1;
+/// The slot of the trace's constants with all these bits (`hygiene`).
+const C_HYGIENE: u32 = 24;
 
 const SOURCE: &str = include_str!("screenprobes.hlsl");
 /// The pass's source with `screenprobes_sky.hlsli` and the lamps' level pasted where they are named (the compiler
@@ -859,8 +861,8 @@ pub(crate) fn lamp_pictures_asked() -> bool {
     lamppics::wanted() || means::wanted()
 }
 /// The buffer our own rays' tree lies in (`crate::swrt`).
-pub(crate) fn tree_buffer(bytes: u64) -> Option<ID3D12Resource> {
-    stateless(&crate::host::host()?.device, bytes).map_err(|e| tracing::error!(error = %e, "software rays: the tree's buffer")).ok()
+pub(crate) fn tree_buffer(bytes: u64) -> windows::core::Result<ID3D12Resource> {
+    stateless(&crate::host::host().ok_or_else(windows::core::Error::empty)?.device, bytes)
 }
 /// As [`buffer`], with no resource state: for one that is copied to and written by programs in one list, which only global
 /// barriers order.
@@ -1746,6 +1748,9 @@ fn traced_pass(
     }
     // A camera cut since the last trace: the colour kept is of the view before it (and lit by its probes).
     let gap = trace_gap();
+    if gap > GAP_CUT {
+        world::anew();
+    }
     let cut = begun || ((cut_reset() || simple::on()) && CUT.swap(false, Relaxed)) || (robust() && gap > GAP_CUT);
     if cut {
         aftercut::cut(if begun { aftercut::By::Light } else if robust() && gap > GAP_CUT { aftercut::By::Gap } else { aftercut::By::Picture });
@@ -1902,7 +1907,7 @@ fn traced_pass(
             )
         });
     }
-    let constants: [u32; CONSTANTS as usize] = [
+    let mut constants: [u32; CONSTANTS as usize] = [
         // The frame, for the passes that draw a number by it (the fills set their own value here).
         crate::frame::current() as u32,
         // The fills' count (the trace reads none here).
@@ -2054,6 +2059,12 @@ fn traced_pass(
     }
     if own_rays {
         title::told(titles.is_some(), state.shade_pipeline().is_some());
+    }
+    // (No trace looks at the rooms' probes then: what air they stand in is told as they are listed.)
+    if titles.is_some() && keeps.is_some() {
+        constants[C_HYGIENE as usize] |= kept::HY_ROOMS_OURS;
+        // SAFETY: an open list with our root signature bound.
+        unsafe { l.SetComputeRoot32BitConstant(P_CONSTANTS, constants[C_HYGIENE as usize], C_HYGIENE) };
     }
     // (With the title's light in this frame's rooms, and nothing else in view, these three have no reader.)
     let indoors = titles.is_some() && title::rests();
@@ -2222,6 +2233,9 @@ pub(crate) fn lit(list: &HostList, state: &mut crate::draw::State, colour: This,
         return;
     }
     let _light = crate::lighting::hold();
+    if reset {
+        world::anew();
+    }
     if reset && (cut_reset() || simple::on()) {
         CUT.store(true, Relaxed);
         static CUTS: AtomicU64 = AtomicU64::new(0);

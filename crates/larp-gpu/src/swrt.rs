@@ -1110,14 +1110,16 @@ pub(crate) fn packet() -> Option<Packet> {
     lock(&PACKETS).pop_front()
 }
 
-/// Whether a card with these `figures` has room for `bytes` more: under the layer's own target, which is 256 MB or more under the
-/// budget. A budget of 0 is none the system means: then by `card`, the card's own memory. What is not known refuses nothing.
+/// Whether a card with these `figures` has room for `bytes` more and keeps [`crate::cardmem::NEAR`] under its budget, where it is not yet
+/// one that stalls. That is less than what a level of the streamed textures waits for to come back (`cardmem::BACK_ROOM` and what the level
+/// takes), and it is asked more often: so on a card that was full the light comes back first. (Under the layer's target, 420 MB and more
+/// below the budget of a card of 8 GB, a full card came never again, and rooms had no rays for the whole run.) A budget of 0 is none the system means: then by `card`, the card's own memory. What is not known refuses nothing.
 fn has_room(figures: Option<crate::cardmem::Figures>, card: u64, bytes: u64) -> bool {
     let Some(mut f) = figures else { return true };
     if f.system == 0 {
         f.budget = card;
     }
-    f.budget == 0 || f.used.saturating_add(bytes) <= f.target()
+    f.budget == 0 || f.used.saturating_add(bytes).saturating_add(crate::cardmem::NEAR) <= f.budget
 }
 /// What an [`Asking`] says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1159,10 +1161,65 @@ impl Asking {
     }
 }
 
-/// The buffer the tree lies in and its bytes; `None` while the thread has made none.
-static TREE: OnceLock<Option<ID3D12Resource>> = OnceLock::new();
+/// For a simulated card (`crate::cardmem`): a run's asks for `bytes`, at a second of it with the card's figures; whether they are had.
+#[cfg(test)]
+pub(crate) fn asker(bytes: u64) -> impl FnMut(u64, crate::cardmem::Figures) -> bool {
+    let (start, mut asking) = (Instant::now(), Asking::default());
+    move |second, f| asking.next(start + Duration::from_secs(second), || has_room(Some(f), f.system, bytes)) == Room::Make
+}
+
+/// The buffer the tree lies in and its bytes; `None` while there is none.
+static TREE: OnceLock<ID3D12Resource> = OnceLock::new();
 pub(crate) fn buffer() -> Option<(&'static ID3D12Resource, u64)> {
-    TREE.get()?.as_ref().map(|t| (t, pool_bytes()))
+    TREE.get().map(|t| (t, pool_bytes()))
+}
+/// Makes it, where it is not there yet: whether it is now. One that could not be made is asked for again like one there was no room for.
+fn make(bytes: u64) -> bool {
+    static MAKING: Mutex<u32> = Mutex::new(0);
+    let mut failed = lock(&MAKING);
+    if TREE.get().is_some() {
+        return true;
+    }
+    match crate::screenprobes::tree_buffer(bytes) {
+        Ok(tree) => TREE.set(tree).is_ok(),
+        Err(e) => {
+            if crate::screenprobes::tells(*failed) {
+                tracing::warn!(error = %e, failed_before = *failed, "software rays: the tree's memory could not be had; asked for again (said the first time and every tenth)");
+            }
+            *failed += 1;
+            false
+        }
+    }
+}
+
+/// The tree's buffer with `words` at its start, standing from the next pass of the probes on, for a test.
+#[cfg(test)]
+pub(crate) fn stand_for_test(words: &[u32]) {
+    assert!(make(pool_bytes()));
+    let (all, mut at) = (words.len() * 4, 0);
+    while at < all {
+        let chunk = Chunk::take().expect("upload memory");
+        let n = (all - at).min(CHUNK);
+        // SAFETY: a mapped piece of `CHUNK` bytes, ours until it is handed over; as many bytes of `words`.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>().add(at), chunk.0.as_ref().expect("a piece").to, n) };
+        let last = at + n == all;
+        lock(&PACKETS).push_back(Packet { chunk, copies: vec![(0, at as u64, n as u64)], top: last.then_some(true) });
+        at += n;
+    }
+}
+
+/// Takes the tree's memory before the first world is read in (`LARP_SWRT_EARLY`), where the light drawn has our rays: the title fills a
+/// card of 8 GB with it, and a tree asked for by the first room found no place any more. It is then counted in the card's use from the first
+/// load on, by which the streaming goes. Under Simple lighting it is left until the other light is asked for.
+pub(crate) fn early() {
+    if !on() || ended() || crate::lighting::simple_for_now() || !larp_core::switch::on_or("LARP_SWRT_EARLY", true) {
+        return;
+    }
+    let (figures, bytes) = (crate::cardmem::figures(), pool_bytes());
+    if has_room(figures, crate::card_memory_mb() << 20, bytes) && make(bytes) {
+        let [used, budget] = figures.map_or([0; 2], |f| [f.used >> 20, f.budget >> 20]);
+        tracing::info!(mb = bytes >> 20, used, budget, refused = 0, at_the_start = true, "software rays: the tree's memory taken (in MB: its size, the card's use before and the budget; 0: not known)");
+    }
 }
 
 /// Where in that buffer the light of the surfaces' pieces lies, the street's before the rooms', and its bytes.
@@ -1730,12 +1787,10 @@ impl Work {
             for t in the_last(told) {
                 self.told(t);
             }
-            if let Some(tops) = tops {
-                match self.tree(began) {
-                    Ok(true) => self.scene(&tops, began),
-                    Ok(false) => {}
-                    Err(why) => return why,
-                }
+            if let Some(tops) = tops
+                && self.tree(began)
+            {
+                self.scene(&tops, began);
             }
             if self.failed {
                 return "no upload memory for the tree".into();
@@ -1745,20 +1800,20 @@ impl Work {
         }
     }
 
-    /// Whether the tree's buffer is there. It is made once a picture asks for our rays and the card has room for it; until then what
-    /// the title tells is only noted. An error: it cannot be had in this run, and why.
-    fn tree(&mut self, now: Instant) -> Result<bool, String> {
-        if let Some(made) = TREE.get() {
-            return Ok(made.is_some());
+    /// Whether the tree's buffer is there. Where it was not taken at the start ([`early`]) it is made once a picture asks for our rays
+    /// and the card has room for it; until then what the title tells is only noted.
+    fn tree(&mut self, now: Instant) -> bool {
+        if TREE.get().is_some() {
+            return true;
         }
         if ended() {
-            return Ok(false);
+            return false;
         }
         if lock(&EYE).is_none_or(|(_, at)| at.elapsed() >= UNASKED) {
             // (When they ask again, the card is asked at once, and each second at first.)
             self.asking = Asking::default();
             self.why_not(now, NO_PICTURE);
-            return Ok(false);
+            return false;
         }
         let bytes = pool_bytes();
         let before = self.asking.refused;
@@ -1766,7 +1821,7 @@ impl Work {
         let room = self.asking.next(now, || {
             let figures = crate::cardmem::figures();
             saw = figures.map_or([0; 2], |f| [f.used, f.budget]);
-            has_room(figures, crate::card_memory_mb() << 20, bytes)
+            has_room(figures, crate::card_memory_mb() << 20, bytes) && make(bytes)
         });
         self.asking.saw = saw;
         let [used, budget] = saw.map(|b| b >> 20);
@@ -1782,14 +1837,11 @@ impl Work {
                     SAID.call_once(|| tracing::warn!("software rays: {why}; asked every {} s from here on, and rooms are lit as without them until it has (said once)", ASK_LATER.as_secs()));
                 }
                 self.why_not(now, &why);
-                Ok(false)
+                false
             }
             Room::Make => {
-                if TREE.get_or_init(|| crate::screenprobes::tree_buffer(bytes)).is_none() {
-                    return Err("no video memory for the tree".into());
-                }
-                tracing::info!(mb = bytes >> 20, used, budget, refused = self.asking.refused, "software rays: the tree's memory taken (in MB: its size, the card's use before and the budget; 0: not known)");
-                Ok(true)
+                tracing::info!(mb = bytes >> 20, used, budget, refused = self.asking.refused, at_the_start = false, "software rays: the tree's memory taken (in MB: its size, the card's use before and the budget; 0: not known)");
+                true
             }
         }
     }
@@ -4464,16 +4516,14 @@ mod tests {
         ENDED.store(false, Relaxed);
     }
 
-    /// The tree's memory: only under the layer's target, so with 256 MB or more of the budget left; a budget of 0 is no budget.
+    /// The tree's memory: only with 160 MB of the budget left beside it, where a card does not stall yet; a budget of 0 is no budget.
     #[test]
     fn a_full_card_has_no_room_for_the_tree() {
         const MB: u64 = 1 << 20;
         let card = |system: u64, budget: u64, used: u64| Some(crate::cardmem::Figures { system: system * MB, budget: budget * MB, used: used * MB });
         let room = |f, card: u64| has_room(f, card * MB, 48 * MB);
-        // 8 GB: the target is 438 MB under 7,008.
-        assert!(room(card(7_008, 7_008, 6_522), 8_176) && !room(card(7_008, 7_008, 6_523), 8_176));
-        // A small card: 256 MB stay free beside the tree.
-        assert!(room(card(4_000, 4_000, 3_696), 4_096) && !room(card(4_000, 4_000, 3_697), 4_096));
+        assert!(room(card(7_008, 7_008, 6_800), 8_176) && !room(card(7_008, 7_008, 6_801), 8_176));
+        assert!(room(card(4_000, 4_000, 3_792), 4_096) && !room(card(4_000, 4_000, 3_793), 4_096));
         // Over the budget, and a budget set lower at the launch.
         assert!(!room(card(5_300, 5_300, 5_800), 6_128) && !room(card(16_000, 6_000, 6_000), 16_384));
         // No budget told: by the card's memory; with that not known either, or no figures at all, nothing is refused.
@@ -4531,7 +4581,10 @@ mod tests {
         live("cache");
         assert!(!off() && !sky() && !away());
         live("cache,share=8,noshadow,probes=640");
-        assert_eq!((fill(), budget()), (Fill { word: 8 | 1 << 18, probes: 640 }, 640));
+        // (With the title's light no more than there are records for; the device settles whether it is on.)
+        crate::host::host();
+        let most = if crate::swrttitle::on() { crate::swrttitle::MOST } else { u32::MAX };
+        assert_eq!((fill(), budget()), (Fill { word: 8 | 1 << 18, probes: 640 }, most.min(640)));
         assert!(["cache,share=0", "cache,own", "cache,x", "cache,probes=1"].into_iter().all(|s| live_of(s).is_none()));
         (MODE.store(u64::MAX, Relaxed), FILL.store(u64::MAX, Relaxed));
         assert!(!off() && fill() == Fill::default());

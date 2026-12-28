@@ -10,6 +10,8 @@ use super::*;
 const SOURCE: &str = include_str!("../screenprobes_kept.hlsli");
 /// The trace's hygiene bit: the light is kept (the shader's `HY_KEPT`).
 pub(super) const HY_KEPT: u32 = 1 << 27;
+/// And the one that says that our own rays light the rooms in this frame (`HY_ROOMS_OURS`).
+pub(super) const HY_ROOMS_OURS: u32 = 1 << 18;
 /// The light kept, in the sky's buffer past the lamps' level: 8 bytes for each of the six sides of the occupancy grid's
 /// cells, then for each of 4,096 probes, then 32 for each place of the air (the shader's `KEPT_SLOTS`, `KEPT_PROBES`,
 /// `AIR_PLACES`).

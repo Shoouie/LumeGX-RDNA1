@@ -11214,7 +11214,7 @@ impl State {
         // The same for its world probes (`crate::swrtworld`), and where they lie as it filters them.
         if kind == DISPATCH
             && crate::swrtworld::on()
-            && crate::screenprobes::title::in_use()
+            && crate::screenprobes::world::goes_on()
             && let Some(stage) = p.stages.first()
         {
             if stage.shader.hash == crate::swrtworld::ROOMS {
@@ -11363,7 +11363,7 @@ impl State {
                 crate::screenprobes::sun::traced(list, self, &views, (&bounded, at), count);
             }
             // Its world probes' rays: ours over them (`crate::swrtworld`).
-            if ours && crate::swrtworld::on() && p.stages.first().is_some_and(|s| crate::swrtworld::GATHER.contains(&s.shader.hash.as_str())) {
+            if crate::swrttitle::on() && crate::screenprobes::world::goes_on() && crate::swrtworld::on() && p.stages.first().is_some_and(|s| crate::swrtworld::GATHER.contains(&s.shader.hash.as_str())) {
                 let views = self.table_views(p, true);
                 crate::screenprobes::world::gathered(list, self, &views, (&bounded, at));
             }

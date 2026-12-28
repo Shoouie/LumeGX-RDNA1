@@ -1,7 +1,7 @@
 //! The further bounce (`crate::swrtfill`, `swrt_fill.hlsli`): behind the title's program for its cache's rays, which without ray
 //! tracing writes "nothing met" for each, ours walks the same rays through our tree and writes what they meet, for cells in rooms.
 //! Before the title gives the cells their rooms ours says what those hits said. The title's programs light, filter and keep it.
-use super::places::{Kind, Place};
+use super::places::{CACHE_LEAST, CELLS_A_LEVEL, Kind, LEVELS_LEAST, Place};
 use super::rays::{SHADED, readback, wait};
 use super::*;
 use crate::draw::State;
@@ -158,9 +158,9 @@ pub(super) const PLACES: [Place; 7] = [
     Place(1, 0, Kind::Read, 8, PROBES * 8, "cache's list"),
     Place(0, 20, Kind::Read, 0, 0x734, "frame's constants"),
     Place(1, 17, Kind::Constants, 0, 0x58, "cache's constants"),
-    Place(1, 10, Kind::Written, 0, 32768 * 384, "cache's records"),
-    Place(1, 8, Kind::Written, 0, 163_840, "cache's marks"),
-    Place(1, 9, Kind::Written, 0, 32768 * 4, "cache's counts"),
+    Place(1, 10, Kind::Written, 0, CACHE_LEAST * 384, "cache's records"),
+    Place(1, 8, Kind::Written, 0, LEVELS_LEAST * CELLS_A_LEVEL, "cache's marks"),
+    Place(1, 9, Kind::Written, 0, CACHE_LEAST * 4, "cache's counts"),
     Place(1, 15, Kind::Written, 0, 0, "cache's distances"),
 ];
 
@@ -224,11 +224,11 @@ pub(crate) fn gathered(list: &HostList, state: &mut State, views: &Views, args: 
 pub(crate) fn rooms(list: &HostList, state: &mut State, views: &Views) {
     let _time = titlelamps::span(titlelamps::Part::Bounce);
     if let Some(t) = crate::host::host().and_then(|h| passes(&h.device)) {
-        told(list, state, views, &t.own, 32768);
+        told(list, state, views, &t.own, CACHE_LEAST);
     }
 }
 
-/// [`rooms`] from the rows in `own`, for the title's program of `tiles` probes (its world probes' is the same but for that).
+/// [`rooms`] from the rows in `own`, for the title's program of `tiles` probes at least (its world probes' is the same but for that).
 pub(super) fn told(list: &HostList, state: &mut State, views: &Views, own: &ID3D12Resource, tiles: u64) {
     let Some(t) = crate::host::host().and_then(|h| passes(&h.device)) else { return };
     // (The program only reads them; they are what the title's materials write.)
@@ -259,7 +259,7 @@ pub(super) fn told(list: &HostList, state: &mut State, views: &Views, own: &ID3D
 /// The title has just made the harmonics of its cache's light: what the cells filled have come to.
 pub(crate) fn summed(list: &HostList, state: &mut State, views: &Views) {
     let Some(t) = crate::host::host().and_then(|h| passes(&h.device)) else { return };
-    let Some(kept) = words(views, 1, 3, true).filter(|w| w.len >= 32768 * 56) else { return missing("harmonics (only for this log's light)") };
+    let Some(kept) = words(views, 1, 3, true).filter(|w| w.len >= CACHE_LEAST * 56) else { return missing("harmonics (only for this log's light)") };
     let Ok(list7) = list.list().cast::<ID3D12GraphicsCommandList7>() else { return };
     let l = &list.list();
     wait(&list7, ALL, ALL);

@@ -2,7 +2,7 @@
 //! tracing writes "nothing met" for each, ours walks the same rays through our tree and writes what they meet, for probes in rooms;
 //! before the title gives them their rooms ours says what those hits said (`bounce::told`). Later in the frame our rooms' rays that go
 //! farther than the title's own would take their light from them.
-use super::places::{Kind, Place};
+use super::places::{CELLS_A_LEVEL, Kind, LEVELS_LEAST, Place, WORLD_LEAST};
 use super::rays::{SHADED, readback, wait};
 use super::*;
 use crate::draw::State;
@@ -24,6 +24,9 @@ static STREET: [&[u8]; 4] = [
 /// rays, and the names of the cells.
 const PROBES: u64 = 128;
 const BYTES: u64 = 12480 + PROBES * 16 + PROBES * 256 * 12 + 4096 * 32;
+/// What probes that were ours keep of their hits ([`holds`]), behind them (`WORLD_HELD`), and the bit beside the tree's bytes that says so.
+const HELD_BYTES: u64 = 1024 * 2080;
+const HOLDS: u32 = 16;
 /// The title's: probes there are at most, cells of the grid's levels.
 const TILES: u64 = 4096;
 const CELLS: u64 = 5 * 32768;
@@ -51,6 +54,40 @@ pub(super) struct Passes {
 unsafe impl Send for Passes {}
 // SAFETY: as above.
 unsafe impl Sync for Passes {}
+
+/// What holds where `LARP_SWRT_WORLD_HOLD` is not set.
+const HOLD_DEFAULT: bool = false;
+/// Whether a probe that was ours keeps what its rays met last while the tree is not whole about it, and while our rays rest for a
+/// moment ([`goes_on`]); and whether one that is partly in a room, by a large window or in a doorway, is told of what it meets there.
+/// Without it the title takes the sky for all rays of such a probe, and the glass near it reads that (`PS_Textured_Eight` reads these
+/// probes for the light on a pane's dirt).
+fn holds() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on_or("LARP_SWRT_WORLD_HOLD", HOLD_DEFAULT);
+        if on {
+            tracing::info!("world probes: one that was ours keeps what its rays met while the tree is not whole about it (LARP_SWRT_WORLD_HOLD=0: it goes back to the title's word)");
+        }
+        on
+    })
+}
+/// Whether the passes over the title's probes run in this frame: with the title's light over our hits, and with [`holds`] for some
+/// seconds after it, unless our rays ended for the run or the simple light is drawn.
+pub(crate) fn goes_on() -> bool {
+    title::in_use() || (holds() && !crate::swrt::ended() && !simple::on() && title::last_used().is_some_and(|last| bridged(last, crate::frame::current(), ANEW.load(Relaxed))))
+}
+/// Whether a pause since the frame `last`, that our rays were last asked in, is gone on over: not a long one, nor one with a cut in it.
+fn bridged(last: u64, now: u64, anew: u64) -> bool {
+    last >= anew && now.saturating_sub(last) <= PAUSE
+}
+/// The frame of the last cut of the camera or gap in the picture (a load): what was kept before it is let go.
+pub(super) static ANEW: AtomicU64 = AtomicU64::new(0);
+/// There is one in this frame.
+pub(super) fn anew() {
+    ANEW.store(crate::frame::current(), Relaxed);
+}
+/// Frames a pause of our rays is taken for one.
+const PAUSE: u64 = 150;
 
 pub(super) fn passes(device: &ID3D12Device) -> Option<&'static Passes> {
     static MADE: OnceLock<Option<Passes>> = OnceLock::new();
@@ -124,6 +161,9 @@ impl Passes {
             }
             l.SetComputeRoot32BitConstant(ROOT_CONSTANTS, frame, C_FRAME);
             l.SetComputeRoot32BitConstant(ROOT_CONSTANTS, tree, C_BYTES);
+            l.SetComputeRoot32BitConstant(ROOT_CONSTANTS, anew, C_ANEW);
+            l.SetComputeRoot32BitConstant(ROOT_CONSTANTS, entries, places::C_ENTRIES);
+            l.SetComputeRoot32BitConstant(ROOT_CONSTANTS, uncounted(), C_LISTED);
         }
     }
 }
@@ -174,6 +214,19 @@ fn turn_in(b: &[u8; 16]) -> Option<u32> {
     (now != other).then_some(now)
 }
 
+const _: () = assert!(WORLD_LEAST <= TILES && LEVELS_LEAST * CELLS_A_LEVEL <= CELLS);
+
+/// Where they say how many levels the probes' grid has, and that number; None where it cannot be read.
+const LEVELS: u64 = 0x72c;
+fn levels_of(globals: &Words) -> Option<u64> {
+    if globals.len < LEVELS + 4 {
+        return None;
+    }
+    let from = crate::pieces::readable(globals.address + LEVELS, 4, crate::pieces::Reader::Constants);
+    let mut b = [0u8; 4];
+    crate::safecopy::copy_known(from as *const u8, b.as_mut_ptr(), 4).then(|| u64::from(u32::from_le_bytes(b)))
+}
+
 fn marks_view(marks: &Words) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
     D3D12_UNORDERED_ACCESS_VIEW_DESC {
         Format: DXGI_FORMAT_R8_UINT,
@@ -196,6 +249,9 @@ pub(crate) fn gathered(list: &HostList, state: &mut State, views: &Views, args: 
     let of = |k: usize| MISSING.or_say(places::words_at(list, views, &PLACES[k]), &PLACES[k], PASS, SO);
     let (Some(items), Some(grid), Some(told), Some(records), Some(marks), Some(counts)) = (of(0), of(1), of(2), of(3), of(4), of(5)) else { return };
     let Some(far) = MISSING.or_say(places::picture_at(views, &PLACES[6]), &PLACES[6], PASS, SO) else { return };
+    if !places::laid_out(&far.texture, 18) {
+        return OTHER_RAYS.say(PASS, "world probes: rays, 256 a probe", SO);
+    }
     let Ok(list7) = list.list().cast::<ID3D12GraphicsCommandList7>() else { return };
     let l = &list.list();
     let (cpu, table) = pass.table_for(list, device);
@@ -278,8 +334,26 @@ unsafe fn views_of(device: &ID3D12Device, pass: &Pass, cpu: usize, marks: [Optio
 pub(crate) fn rooms(list: &HostList, state: &mut State, views: &Views) {
     let _time = titlelamps::span(titlelamps::Part::World);
     if let Some(t) = crate::host::host().and_then(|h| passes(&h.device)) {
-        bounce::told(list, state, views, &t.own, TILES);
+        bounce::told(list, state, views, &t.own, WORLD_LEAST);
     }
+}
+
+/// Whether the title's table of the probes, `len` bytes, has room for the `levels` its constants name; and, where either is not as in the
+/// frame before (`last`), a line about them, unless all was and is well.
+///
+/// It can be short by the title's own doing (0x140CD3B40): a frame reset makes the tables for the number of levels of before it, and only
+/// then takes the new number over. So from "low" (three) to a higher global illumination quality (five) two are missing until the next
+/// frame reset; from a higher one to low there are two too many.
+fn table_of(last: &mut Option<(u64, u64)>, len: u64, levels: u64) -> (bool, Option<String>) {
+    let (now, needs) = ((len, levels), levels * CELLS_A_LEVEL * 4);
+    let whole = len >= needs;
+    let before = last.replace(now);
+    if before == Some(now) || (whole && before.is_none_or(|(len, levels)| len >= levels * CELLS_A_LEVEL * 4)) {
+        return (whole, None);
+    }
+    let sizes = format!("world probes: the title's table has {len} bytes, {} levels; its constants name {levels} levels, {needs} bytes", len / (CELLS_A_LEVEL * 4));
+    let so = if whole { "our long rays end in them again" } else { "it made the table before it took the new number of levels over, so until its next frame reset our long rays go on as without them (LARP_SWRT_WORLD)" };
+    (whole, Some(format!("{sizes}: {so}")))
 }
 
 /// The title is about to filter its probes' light, the last it does with them: where they lie in this frame, for [`end`].
@@ -294,8 +368,18 @@ pub(crate) fn noted(views: &Views) {
     let (Some(cells), Some((_, far)), Some((_, light))) = (words(views, 0, 37, false), view(views, 1, 2).and_then(texture_of), view(views, 1, 5).and_then(texture_of)) else {
         return missing("table or pictures");
     };
-    if cells.len < CELLS * 4 {
-        return missing("table's room");
+    // (The card reads it without a check of its end, as far as the constants say it goes.)
+    let levels = words(views, 0, 20, false).as_ref().and_then(levels_of).map_or(CELLS / CELLS_A_LEVEL, |n| n.min(CELLS / CELLS_A_LEVEL));
+    static ROOM: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+    let (whole, said) = table_of(&mut ROOM.lock().unwrap_or_else(|e| e.into_inner()), cells.len, levels);
+    if let Some(said) = said {
+        tracing::info!("{said}");
+    }
+    if !whole {
+        return;
+    }
+    if !places::laid_out(&far.texture, 18) {
+        return OTHER_RAYS.say(PASS, "world probes: rays, 256 a probe", SO);
     }
     LIT.lock().unwrap_or_else(|e| e.into_inner()).note(turn, now, Lit { cells, far, light });
 }
@@ -347,6 +431,8 @@ pub(super) fn end(list: &HostList, device: &ID3D12Device, pass: &Pass, list7: &I
 }
 
 static MISSING: places::Missing = places::Missing::new();
+/// Said by itself: it holds for as long as the title's highest quality is set, and another word of the same minute would hide it.
+static OTHER_RAYS: places::Missing = places::Missing::new();
 const PASS: &str = "world probes";
 const SO: &str = "rays go on as without them then (LARP_SWRT_WORLD)";
 fn missing(what: &str) {
@@ -358,9 +444,9 @@ pub(super) const PLACES: [Place; 7] = [
     Place(1, 0, Kind::Read, 8, PROBES * 8, "world probes' list"),
     Place(0, 20, Kind::Read, 0, 0x734, "frame's constants"),
     Place(1, 17, Kind::Constants, 0, 0x58, "world probes' constants"),
-    Place(1, 10, Kind::Written, 0, TILES * 1536, "world probes' records"),
-    Place(0, 91, Kind::Written, 0, CELLS, "cache's marks"),
-    Place(1, 9, Kind::Written, 0, TILES * 4, "world probes' counts"),
+    Place(1, 10, Kind::Written, 0, WORLD_LEAST * 1536, "world probes' records"),
+    Place(0, 91, Kind::Written, 0, LEVELS_LEAST * CELLS_A_LEVEL, "cache's marks"),
+    Place(1, 9, Kind::Written, 0, WORLD_LEAST * 4, "world probes' counts"),
     Place(1, 15, Kind::Written, 0, 0, "world probes' distances"),
 ];
 
@@ -389,11 +475,11 @@ impl Drop for Counted {
         let since: [u32; COUNTED / 4] = std::array::from_fn(|k| now[k].wrapping_sub(before[k]));
         let each = |k: usize| f64::from(since[k]) / of as f64;
         tracing::info!(
-            "world probes: a frame of the last {of}: {:.0} cells about our probes asked for (with repeats), {:.1} probes in the title's list, {:.1} of them walked, {:.1} of them in rooms and filled, {:.1} outdoors and filled (LARP_SWRT_STREET=1), {:.1} left out where the tree is not whole, {:.1} inside walls (LARP_SWRT_INSIDE=1); {:.0} of their rays met a surface, {:.1} left the tree (dark, but for {:.1} of rooms up to the sky: LARP_SWRT_DAYLIGHT=1). \
+            "world probes: a frame of the last {of}: {:.0} cells about our probes asked for (with repeats), {:.1} probes in the title's list, {:.1} of them walked, {:.1} of them in rooms and filled, {:.1} outdoors and filled (LARP_SWRT_STREET=1), {:.1} left out where the tree is not whole, {:.1} inside walls (LARP_SWRT_INSIDE=1); with LARP_SWRT_WORLD_HOLD=1 {:.2} kept what they had while the tree is not whole there, {:.2} went back to the title's and {:.2} are partly in a room; {:.0} of their rays met a surface, {:.1} left the tree (dark, but for {:.1} of rooms up to the sky: LARP_SWRT_DAYLIGHT=1). \
              Of our rays {:.0} went farther than the title's, {:.0} of them ended there with a probe's light, {:.2e} on average in its picture's units; {:.0} went on. \
              Of these frames {} took the probes' pictures as seen under the same turn before, {} had none and let every ray go on. \
              Card times (LARP_CARD_TIMES=1) are under layer: title light, world probes' rays / rays end in world probes",
-            each(10), each(9), each(0), each(1) - each(11), each(11), each(4), each(13), each(2), each(3), each(12), each(5), each(6), f64::from(since[7]) / 65536.0 / f64::from(since[6].max(1)), each(5) - each(6),
+            each(10), each(9), each(0), each(1) - each(11), each(11), each(4), each(13), each(14), each(16), each(17), each(2), each(3), each(12), each(5), each(6), f64::from(since[7]) / 65536.0 / f64::from(since[6].max(1)), each(5) - each(6),
             BEFORE.swap(0, Relaxed), LEFT.swap(0, Relaxed),
         );
     }
@@ -453,6 +539,50 @@ mod tests {
         assert!(sets.of(odd, 3488).is_none());
         sets.note(even, 3488, "even");
         assert_eq!(sets.0.len(), 1);
+    }
+
+    /// The quality low, then medium for good, then a frame reset, then low: said once for each change, and not again while it stays.
+    #[test]
+    fn a_table_made_too_short_is_told_once_a_change() {
+        let bytes = |levels: u64| levels * CELLS_A_LEVEL * 4;
+        let mut last = None;
+        let mut frames = |table: u64, levels: u64| -> (bool, Vec<String>) {
+            let seen: Vec<_> = (0..900).map(|_| table_of(&mut last, bytes(table), levels)).collect();
+            assert!(seen.iter().all(|s| s.0 == seen[0].0));
+            (seen[0].0, seen.into_iter().filter_map(|s| s.1).collect())
+        };
+        // A start at low: the game's program comes with five levels, so the first table has room for them.
+        assert_eq!(frames(5, 3), (true, Vec::new()));
+        assert_eq!(frames(3, 3), (true, Vec::new()));
+        let (whole, said) = frames(3, 5);
+        assert!(!whole && said.len() == 1, "{said:?}");
+        assert!(said[0].contains("393216 bytes, 3 levels") && said[0].contains("5 levels, 655360 bytes"), "{said:?}");
+        let (whole, said) = frames(5, 5);
+        assert!(whole && said.len() == 1 && said[0].ends_with("again"), "{said:?}");
+        assert_eq!(frames(5, 3), (true, Vec::new()));
+        // And a second time.
+        assert_eq!(frames(3, 5).1.len(), 1);
+    }
+
+    /// The quality from low to medium and back while our rays end in a set of frames before: the card is told how far that set's own table
+    /// goes, whatever levels the grid has by then.
+    #[test]
+    fn an_older_table_is_read_as_far_as_it_goes() {
+        let bytes = |levels: u64| levels * CELLS_A_LEVEL * 4;
+        let cells = |s: Option<(&u64, u64)>| s.map(|(len, age)| (u64::from(places::entries(&[(*len, 4)], CELLS)) / CELLS_A_LEVEL, age));
+        let mut sets = Turns(Vec::new());
+        sets.note(810, 100, bytes(3));
+        sets.note(880, 101, bytes(3));
+        // Medium from frame 102 on, its sets not seen yet: up to four frames the old ones stand, with their three levels.
+        assert_eq!([102, 104].map(|now| cells(sets.of(810, now))), [Some((3, 2)), Some((3, 4))]);
+        assert_eq!(cells(sets.of(810, 105)), None);
+        sets.note(810, 104, bytes(5));
+        assert_eq!((cells(sets.of(810, 104)), cells(sets.of(880, 105))), (Some((5, 0)), Some((3, 4))));
+        // And low again: five levels under a grid of three are all there.
+        assert_eq!(cells(sets.of(810, 106)), Some((5, 2)));
+        sets.note(810, 106, bytes(3));
+        assert_eq!(cells(sets.of(810, 107)), Some((3, 1)));
+        assert_eq!(places::entries(&[(3072 * 1536, 1536), (3000 * 4, 4)], TILES), 3000);
     }
 
     /// The house of `bounce::tests` with a world probe in either room, one behind the wall and one outdoors: every ray of theirs ends
@@ -519,6 +649,11 @@ mod tests {
         [turn.cos().abs().copysign(x) * k, turn.sin().abs().copysign(y) * k, (1.0 - r * r).abs().copysign(d)]
     }
 
+    #[test]
+    fn a_pause_is_gone_on_over_unless_it_is_long_or_has_a_cut_in_it() {
+        assert_eq!([(100, 0), (249, 0), (251, 0), (120, 100), (120, 101)].map(|(now, anew)| bridged(100, now, anew)), [true, true, false, true, false]);
+    }
+
     fn the_house(card: Card, code: [&'static [u8]; 4], street: bool, sky: bool, walls: bool) {
         // (`walls`: the probe inside the closed box is told to be so, by its walls' backs.)
         let (eye, about) = ([100.0f32, 200.0, 10.0], [100.25f32, 199.75, 10.125]);
@@ -557,7 +692,7 @@ mod tests {
         let t = Passes::new(&card.device, code).expect("the programs");
         let (tree_at, items, grid, args, told, table) = (buffer(&all), buffer(&list), buffer(&grid), buffer(&[32, 1, 1, 0]), buffer(&told), buffer(&table));
         let (records, counts, marks) = (buffer(&[7; 4 * 384]), buffer(&[0; 64]), [buffer(&[0; 64]), buffer(&[0; 64])]);
-        let own = |_: ()| buffer(&vec![0; BYTES as usize / 4]);
+        let own = |_: ()| buffer(&vec![0; (BYTES + HELD_BYTES) as usize / 4]);
         let ours = own(());
         let far = card.texture(72, 18, DXGI_FORMAT_R16_FLOAT, 2, &[0u8; 72 * 18 * 2], true);
         // Their light: 0.25, 4, 64 and 1000 by tile 2, 0, 3 and 1, as nine bits and a power of two.
@@ -572,12 +707,17 @@ mod tests {
         let lights = [4.0f32, 1000.0, 0.25, 64.0];
         let picture: Vec<u32> = (0..18 * 72).map(|k| e5(lights[k % 72 / 18])).collect();
         let light = card.texture(72, 18, DXGI_FORMAT_R32_UINT, 4, &bytes(&picture), false);
+        // (The frame, the tree, whether a probe that was ours keeps its hits, and the distances' picture: the later frames change them.)
+        let now = std::cell::RefCell::new((77u32, tree_at, false, far.clone(), 0u32));
+        let list_now = std::cell::RefCell::new((items, args.clone()));
         let run = |own: &ID3D12Resource, hits: Option<&ID3D12Resource>, steps: &[(&ID3D12PipelineState, u32)]| {
             let (cpu, table_at) = card.pass.table(&card.device);
             let at = |r: &ID3D12Resource| unsafe { r.GetGPUVirtualAddress() };
+            let (frame, tree_at, hold, far, anew) = &*now.borrow();
+            let (items, args) = &*list_now.borrow();
             // SAFETY: slots of the pass's heap; live resources; an open list.
             unsafe {
-                views_of(&card.device, &card.pass, cpu, [None, None], hits.is_none().then_some(&far), hits.map(|_| (&far, &light)));
+                views_of(&card.device, &card.pass, cpu, [None, None], hits.is_none().then_some(far), hits.map(|_| (far, &light)));
                 for (k, m) in marks.iter().enumerate() {
                     let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                         Format: DXGI_FORMAT_R8_UINT,
@@ -697,6 +837,66 @@ mod tests {
         assert_eq!((left > 30, words(&ours, 13)[12]), (sky, left), "{left} rays leave");
         if sky {
             return;
+        }
+
+        // The tree is whole nowhere for a while, as when a door opens on what is not built yet: the title's word (here 9s and no distance)
+        // stands for every probe, or with the hold each of ours has the hits it had, its room and its count, for so many frames.
+        if !walls {
+            let mut torn = all.clone();
+            torn[3] = 0;
+            let (whole, torn) = (now.borrow().1.clone(), buffer(&torn));
+            let said = |b: &ID3D12Resource| card.read(b, 0, 4 * 1536);
+            let nines = buffer(&[9; 4 * 384]);
+            let own = own(());
+            let steps = [(&t.clear, 2), (&t.walk, 32), (&t.settle, 32)];
+            let mut shown = Vec::new();
+            for (frame, tree, hold, anew) in
+                [(77, &whole, true, 0), (78, &torn, false, 0), (79, &whole, true, 0), (80, &torn, true, 0), (81, &torn, true, 79), (79 + 601, &torn, true, 0), (82, &torn, true, 80)]
+            {
+                let away = card.texture(72, 18, DXGI_FORMAT_R16_FLOAT, 2, &[0u8; 72 * 18 * 2], true);
+                // SAFETY: an open list; live buffers.
+                unsafe { card.list.CopyBufferRegion(&records, 0, &nines, 0, 4 * 1536) };
+                card.run();
+                *now.borrow_mut() = (frame, tree.clone(), hold, away.clone(), anew);
+                run(&own, None, &steps);
+                shown.push((said(&records), halves(&card, &away, 72, 18), words(&own, 48 + 12)[48..].to_vec()));
+            }
+            for tile in [0, 2, 3] {
+                let of = |r: &[u8]| r[tile * 1536..][..1536].to_vec();
+                assert!(of(&shown[0].0) == of(&record), "tile {tile}: keeping changes nothing where the tree is whole");
+            }
+            assert_eq!(shown[0].2, rows[48..]);
+            // The one outside, by day: what it meets of the house's rooms is told, the sky stays everywhere else.
+            let mut halves_of = 0;
+            if !street {
+                let rays: Vec<(f32, usize)> = (0..256).map(|i| nearest(place(cells[3].0), way(i & 15, i >> 4))).collect();
+                let numbered = rays.iter().filter(|r| r.0.is_finite() && r.1 < 3).count();
+                println!("the probe outside meets the rooms in {numbered} of 256 rays");
+                assert!((16..128).contains(&numbered));
+                halves_of = 1;
+                for (i, &(t, k)) in rays.iter().enumerate() {
+                    let (r, away) = (&shown[0].0[1536 + i * 6..][..6], shown[0].1[(1 + (i >> 4)) * 72 + 18 + 1 + (i & 15)]);
+                    if t.is_finite() && k < 3 {
+                        assert!((away - t).abs() < 0.003 + 0.002 * t && r[3] & 0x80 != 0, "ray {i} meets a room: {away} of {t} m, {r:?}");
+                        assert_eq!(u32::from(r[4] & 63) | u32::from(r[5]) << 6, SIDES[k]);
+                    } else {
+                        assert!(away > 9900.0 && r == [0, 0, 0xFF, 0xFF, 0, 0], "ray {i} meets the sky: {away} {r:?}");
+                    }
+                }
+            }
+            assert!(shown[1].0.chunks_exact(4).all(|w| w == [9, 0, 0, 0]) && shown[1].1.iter().all(|v| *v == 0.0), "without it all go back to the title's word");
+            // (A distance is kept as a half, cut and not rounded.)
+            let near = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 0.001 * b);
+            for k in [3, 4] {
+                assert!(shown[k].0 == shown[2].0 && shown[k].2 == shown[2].2 && near(&shown[k].1, &shown[2].1), "frame {k}: each has what it had");
+            }
+            assert!(shown[2] == shown[0]);
+            assert_eq!(shown[5].0, shown[1].0, "and not for ever");
+            assert!(shown[6].0 == shown[1].0 && shown[6].1 == shown[1].1, "nor over a cut or a load");
+            let head = words(&own, 18);
+            assert_eq!(head[17], 2 * halves_of);
+            assert_eq!((head[14], head[16]), (8, 0), "kept in two frames, given back by none in time");
+            *now.borrow_mut() = (77, whole, false, far.clone(), 0);
         }
 
         // A room's probe at the south wall, looking along the house and through the opening into the other room.

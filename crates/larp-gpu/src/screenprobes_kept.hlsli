@@ -894,3 +894,28 @@ void air_told(uint p, bool active, bool inside) {
 #endif
     }
 }
+// The same of a room's probe (its record `w`) that no trace looks at, for our own rays light the rooms: the light of the place of the
+// air before it, or where that holds none the next one out. (A floor or a wall just above a cell's edge has its own cell, which is solid, for
+// the first: most probes of a room built on whole metres knew nothing.)
+void air_told_of(uint p, uint3 w) {
+    uint every = (probes + KEPT_PROBES - 1) / KEPT_PROBES;
+    if (p % every != 0 || (hygiene & HY_HOLD) != 0) return;
+    float3 n = unpack_normal(w.z), e = eye(), mean = 0;
+    float3 at_it = e + position(basis(), int2(w.x & 0x1fff, (w.x >> 13) & 0x1fff), asfloat(w.y), render_size());
+    bool known = false;
+    int3 origin = occ_origin();
+    [loop] for (uint i = 0; i < 4 && !known; i++) {
+        int s = 1 + int(i / 2);
+        float spacing = occ_cell * s, off = (i % 2 == 0 ? 0.7 : 1.4) * spacing;
+        int3 k = int3(floor((at_it + n * off - 0.5 * occ_cell) / spacing + 0.5)), low = air_low(e, s);
+        uint at = air_at(k, s), held = sky.Load(at + 24);
+        known = all(k >= low) && all(k < low + AIR_CELLS) && (held & 0xfff) == air_tag(k) && held >> 12 != 0 && (held >> 12) >= kept_clock().y;
+        // (The one farther out only through air: past a narrow passage's other wall it is another room's.)
+        [loop] for (float t = 0.55; t < off && i % 2 != 0 && known; t += 0.4) {
+            int cell = occ_at(int3(floor((at_it + n * t) / occ_cell)), origin);
+            known = cell >= 0 && occ.Load(cell) == OCC_EMPTY;
+        }
+        [branch] if (known) [unroll] for (uint f = 0; f < 6; f++) mean += un_e5(sky.Load(at + f * 4)) / 6;
+    }
+    sky.Store2(KEPT_PROBES_AT + p / every * 8, uint2(known ? e5(mean) : 0, known ? 2 : 2 | 4));
+}

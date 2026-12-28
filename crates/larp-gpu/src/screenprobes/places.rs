@@ -153,6 +153,28 @@ pub(super) mod tests {
         assert_eq!(of(Place(1, 1, Kind::Read, 0, 0, "")), Err(Wrong::NotBound));
     }
 
+    /// The tables of the title at its global illumination quality "low" and at the others, as it makes them (0x140CD3B40): each place of ours
+    /// is taken in both, and one shorter than the smaller is not.
+    #[test]
+    fn the_titles_smaller_cache_is_taken_too() {
+        for (levels, cells, probes) in [(3u32, 24_576u32, 3_072u32), (5, 32_768, 4_096)] {
+            let marks = placed(true, 1 << 22, levels * 32_768, 1);
+            let cache = [("compute", 1u8, 10u32, placed(true, 1 << 23, cells * 6, 64)), ("compute", 1, 8, marks.clone()), ("compute", 1, 9, placed(true, 1 << 24, cells, 4))];
+            for p in &bounce::PLACES[3..6] {
+                assert!(view_at(&cache, p).is_ok(), "{levels}: {p:?}");
+            }
+            let world = [("compute", 1u8, 10u32, placed(true, 1 << 23, probes * 24, 64)), ("compute", 0, 91, marks.clone()), ("compute", 1, 9, placed(true, 1 << 24, probes, 4))];
+            for p in &world::PLACES[3..6] {
+                assert!(view_at(&world, p).is_ok(), "{levels}: {p:?}");
+            }
+            for p in [&sun::IN_USE[4], &sun::ASKED_ONLY[4]] {
+                assert!(view_at(&[("compute", 1, 6, marks.clone())], p).is_ok(), "{levels}: {p:?}");
+            }
+        }
+        let short = [("compute", 1u8, 10u32, placed(true, 1 << 23, 24_575 * 6, 64)), ("compute", 1, 8, placed(true, 1 << 22, 2 * 32_768, 1))];
+        assert_eq!([3, 4].map(|k| view_at(&short, &bounce::PLACES[k]).err()), [Some(Wrong::Short(24_575 * 384)), Some(Wrong::Short(65_536))]);
+    }
+
     /// Every place of the passes over the title's cache, its world probes and its sun, as the resource lists in the title's programs name it.
     #[test]
     fn the_titles_programs_name_them_so() {

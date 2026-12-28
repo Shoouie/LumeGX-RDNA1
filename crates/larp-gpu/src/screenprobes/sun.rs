@@ -1,6 +1,6 @@
 //! The sun in the title's cache (`crate::swrtsun`, `swrt_sun.hlsli`): behind the title's program that asks for each of its cells whether
 //! the sun reaches it, which without ray tracing says "yes" for all, ours asks our tree and writes its answers over the title's.
-use super::places::{Kind, Place};
+use super::places::{CELLS_A_LEVEL, Kind, LEVELS_LEAST, Place};
 use super::rays::{SHADED, readback, wait};
 use super::*;
 use crate::draw::State;
@@ -152,7 +152,7 @@ pub(super) const IN_USE: [Place; 5] = [
     Place(0, 20, Kind::Read, 0, 0x734, "frame's constants"),
     Place(1, 2, Kind::Read, 0, 17 * 4, "counts"),
     Place(1, 1, Kind::Read, 0, 284, "sun"),
-    Place(1, 6, Kind::Written, 0, CELLS, "cells' bytes"),
+    Place(1, 6, Kind::Written, 0, LEVELS_LEAST * CELLS_A_LEVEL, "cells' bytes"),
 ];
 /// The same with the list of the cells only asked for: a word each.
 pub(super) const ASKED_ONLY: [Place; 5] = [Place(1, 5, Kind::Read, 4, 4, "list of cells asked for"), IN_USE[1], IN_USE[2], IN_USE[3], IN_USE[4]];

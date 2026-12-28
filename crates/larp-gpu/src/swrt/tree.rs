@@ -139,27 +139,35 @@ impl Split<'_> {
         if depth < DEEP {
             for axis in (0..3).filter(|&k| mids.hi[k] > mids.lo[k]) {
                 let mut held = [(Box3::NONE, 0u32); BINS];
+                // (The bins that hold anything, a bit each: most nodes have few items, and a border after an empty bin is the one before it.)
+                let mut used = 0u32;
                 for &i in order.iter() {
                     let x = &self.boxes[i as usize];
-                    let h = &mut held[bin(x, axis)];
+                    let k = bin(x, axis);
+                    used |= 1 << k;
+                    let h = &mut held[k];
                     h.0.join(x);
                     h.1 += 1;
                 }
                 let mut right = [(0.0f32, 0u32); BINS];
                 let (mut all, mut n) = (Box3::NONE, 0);
-                for k in (1..BINS).rev() {
+                let mut rest = used & (used - 1);
+                while rest != 0 {
+                    let k = rest.ilog2() as usize;
+                    rest ^= 1 << k;
                     all.join(&held[k].0);
                     n += held[k].1;
                     right[k] = (all.area(), n);
                 }
                 (all, n) = (Box3::NONE, 0);
-                for k in 0..BINS - 1 {
+                rest = used;
+                while rest & (rest - 1) != 0 {
+                    let k = rest.trailing_zeros() as usize;
+                    rest &= rest - 1;
                     all.join(&held[k].0);
                     n += held[k].1;
-                    if n == 0 || right[k + 1].1 == 0 {
-                        continue;
-                    }
-                    let cost = all.area() * n as f32 + right[k + 1].0 * right[k + 1].1 as f32;
+                    let next = right[rest.trailing_zeros() as usize];
+                    let cost = all.area() * n as f32 + next.0 * next.1 as f32;
                     if best.is_none_or(|x| cost < x.0) {
                         best = Some((cost, axis, k));
                     }
@@ -356,6 +364,8 @@ pub(crate) fn header(root: u32, triangles: u32, instances: u32, about: V, reach:
     [root, triangles, instances, reach.to_bits(), about[0].to_bits(), about[1].to_bits(), about[2].to_bits(), reach.to_bits()]
 }
 
+#[cfg(test)]
+mod bins;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

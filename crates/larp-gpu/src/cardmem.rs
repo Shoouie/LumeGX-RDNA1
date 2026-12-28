@@ -861,7 +861,7 @@ const SETTLE_SECONDS: u32 = 30;
 /// a frame for the whole session, then 32 to 39 ms a frame for 15 s with the use 75 to 123
 /// MB under the budget (streamed textures 86 to 1,180 MB in two minutes), the use passed the
 /// budget by 10 MB and the device was removed 6 s later, a full card never seen.
-const NEAR: u64 = 160 << 20;
+pub(crate) const NEAR: u64 = 160 << 20;
 /// Milliseconds of a second the layer waited on the card that make a stalled second (the
 /// user's stall: 32 to 39 ms a frame at 9 to 12 frames a second, 300 to 450 ms).
 const STALL_WAIT_MS: u64 = 250;
@@ -1576,6 +1576,63 @@ mod full_card_tests {
             .map(|s| (s, w.second(used, BUDGET, waited_ms, may_drop, None)))
             .filter(|(_, a)| *a != Act::Nothing)
             .collect()
+    }
+
+    /// A run on a card of [`BUDGET`]: `title` is what is in use at a second without the tree of our light and with the streamed textures
+    /// whole, of which a level taken off frees 300 MB. The tree is asked for from the second `asks` on. When it was had, the seconds the
+    /// levels changed in, and the use at each second.
+    fn a_run(seconds: u64, asks: u64, title: impl Fn(u64) -> u64) -> (Option<u64>, Vec<(u64, u32)>, Vec<u64>) {
+        const TREE: u64 = 64;
+        let (mut w, mut ask) = (Watch::default(), crate::swrt::asker(TREE << 20));
+        let (mut had, mut levels, mut uses) = (None, Vec::new(), Vec::new());
+        for s in 0..seconds {
+            let used = (title(s) + if had.is_some() { TREE } else { 0 } - u64::from(w.off) * 300) << 20;
+            uses.push(used);
+            if had.is_none() && s >= asks && ask(s, Figures { budget: BUDGET, system: BUDGET, used }) {
+                had = Some(s);
+            }
+            let taken = 2_000 - u64::from(w.off) * 300;
+            let before = w.off;
+            w.second(used, BUDGET, 0, true, Some([taken << 20; 2]));
+            if w.off != before {
+                levels.push((s, u32::from(w.off)));
+            }
+        }
+        (had, levels, uses)
+    }
+
+    #[test]
+    fn a_tree_taken_before_the_world_is_had_whatever_the_card_does_later() {
+        // The world fills the card in 40 s and stays near its budget for an hour, up and down by 150 MB.
+        let title = |s: u64| if s < 40 { 1_500 + s * 135 } else { 6_700 + (s / 60 % 4) * 50 };
+        let (early, _, uses) = a_run(3_600, 0, title);
+        assert_eq!(early, Some(0));
+        // Asked for by the first room it is had never: the layer's part of that is below, a card that frees something.
+        let (late, _, without) = a_run(3_600, 60, title);
+        assert_eq!(late, None);
+        // The one 64 MB more of memory, and no level of the textures is lost by it.
+        assert_eq!(uses[3_599] - without[3_599], 64 << 20);
+    }
+
+    #[test]
+    fn the_light_comes_back_before_the_textures_and_neither_pushes_the_other_out() {
+        // Simple light at first; the other asked for at 100 s, on a full card (190 MB past). From 400 s on the player is out of town, back at
+        // 1,000 s, out again at 2,000 s: three times filled and freed.
+        let title = |s: u64| match s {
+            0..60 => 1_500 + s * 90,
+            400..1_000 | 2_000..2_600 | 3_600.. => 6_400,
+            _ => 6_990,
+        };
+        let (had, levels, uses) = a_run(4_600, 100, title);
+        // 64 MB and 160 beside them, once a level is off and the place is left; the level's 300 MB and more wait for longer.
+        let had = had.expect("the light is had");
+        assert!((400..=410).contains(&had), "{had}");
+        let back = levels.iter().find(|l| l.1 == 0).expect("the level comes back").0;
+        assert!(back > had, "the light first: {had}, {back}");
+        // Each time the card fills a level goes once, and comes once: no turns.
+        assert!(levels.len() <= 6, "{levels:?}");
+        // A card with the tree is never past its budget because of the tree alone.
+        assert!(uses.iter().skip(410).filter(|u| **u > BUDGET + FULL_PAST).count() < 60, "{levels:?}");
     }
 
     #[test]

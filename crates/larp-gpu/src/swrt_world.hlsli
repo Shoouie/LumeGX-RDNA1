@@ -45,6 +45,27 @@ static const uint WORLD_SKY = 48;       // in the head: a room's rays that met t
 static const uint WORLD_WALLED = 52;    // in the head: probes inside walls (`inside_known`)
 static const uint WORLD_LISTED = 36, WORLD_ASKED = 40;   // counts, in the head: probes in the title's list, cells asked for (with repeats)
 #define world_frame exit_frame
+// A probe that was ours keeps what its rays met last where they cannot answer for a while (`LARP_SWRT_WORLD_HOLD`): the tree is not
+// whole about it, as with a door that opens on things not built yet, and the title would say "nothing met", the sky, of a room. Kept a
+// slot, by tile: the cell's name, the frame, its hits with a room (bit 16: a probe outdoors, 17: partly in a room), the nearest; its hits, whose the slot is
+// in this frame; then sixteen bytes two rays: their record and their distances. For the title's lights they are lit anew each time.
+#define world_holds ((unused3 & 16u) != 0)
+// (Hits from before this frame are let go: the camera was cut to another view, or a save was loaded.)
+#define world_anew unused4
+// Entries of the title's list whose tags are to be right though this frame's rays do not reach them (0: they are left as they are).
+#define world_listed (probe_sets & 0x3fffffffu)
+// Nothing is counted for the log in this frame (`uncounted`).
+#define world_uncounted ((probe_sets >> 30 & 1) != 0)
+// And whether the rays that left the tree without an answer are marked (`world_mirror`; the marks are at `world_hits` then).
+#define world_marks_open ((probe_sets >> 31) != 0)
+static const uint WORLD_HELD = WORLD_TAGS + WORLD_SETS * 32, WORLD_HELD_SLOTS = 1024, WORLD_HELD_BYTES = 2080;
+static const uint WORLD_HOLDS = 600;    // frames
+static const uint WORLD_STAYS = 96;     // of 256 hits with a room a room's probe stays one, of 128 it becomes one
+// A probe by a large window or in a doorway meets the room in less than half of its rays, so it is none of the room's; the title would
+// say the sky for all of them. What it meets of a room is told, and the sky stays where its rays leave (bit 17 of the slot's word).
+static const uint WORLD_PARTLY = 24, WORLD_PARTLY_STAYS = 16, WORLD_IS_PARTLY = 0x20000;
+static const uint WORLD_KEPT = 56, WORLD_BACK = 64, WORLD_HALVES = 68;   // in the head: probes that kept theirs, that went back to the title's word, and those partly in a room
+uint world_slot(uint tile) { return WORLD_HELD + (tile & (WORLD_HELD_SLOTS - 1)) * WORLD_HELD_BYTES; }
 
 // A cell's middle, from the camera.
 float3 world_place(uint level, int3 c) {
@@ -148,7 +169,33 @@ void world_walk(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         world_own.InterlockedAdd(to + 4, tally.y, was);
         world_own.InterlockedAdd(to + 8, tally.z, was);
         world_own.InterlockedMax(to + 12, tally.w, was);
+        // (Two tiles of a frame can want one slot.)
+        [branch] if (world_holds) world_own.InterlockedMax(world_slot(item.y & 0xfff) + 20, world_frame * WORLD_MOST + nth, was);
     }
+}
+
+void world_count(uint at, uint n) {
+    uint was;
+    [branch] if (!world_uncounted) world_own.InterlockedAdd(at, n, was);
+}
+// A ray's distance into the title's picture, with the border of its tile.
+void world_away(uint tile, uint ray, float away)
+{
+    uint2 c = uint2(ray & 15, ray >> 4), corner = uint2(tile & 127, tile >> 7) * 18;
+    world_far[corner + 1 + c] = away;
+    bool left = c.x == 0, right = c.x == 15, top = c.y == 0, low = c.y == 15;
+    if (left || right) world_far[corner + uint2(left ? 0 : 17, 16 - c.y)] = away;
+    if (top || low) world_far[corner + uint2(16 - c.x, top ? 0 : 17)] = away;
+    if ((left || right) && (top || low)) world_far[corner + uint2(left ? 17 : 0, top ? 17 : 0)] = away;
+}
+
+// Whether a probe's ray has an answer: a surface or the sky. One that left the tree level or downwards has neither, and is dark in the
+// probe's picture; a bit a ray, 32 bytes a tile.
+void world_open(uint tile, uint ray, uint surface)
+{
+    uint at = tile * 32 + (ray >> 5) * 4, bit = 1u << (ray & 31), was;
+    if (surface == 0) world_hits.InterlockedOr(at, bit, was);
+    else world_hits.InterlockedAnd(at, ~bit, was);
 }
 
 [numthreads(64, 1, 1)]
@@ -172,22 +219,41 @@ void world_settle(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     // A room's by the title's own rule: half of its rays end on things of rooms; and only where the tree is whole. Of a probe outdoors
     // or half seen the title's own word stands, and no ray of ours asks it.
     bool walled = inside_known && backs >= 64 && tally.z <= 32, inside = tally.y >= 128 && tally.z <= 32 && !walled;
+    uint slot = world_slot(tile), name = world_name(item.x >> 29, world_place(item.x >> 29, world_cell(item.x, level)));
+    uint4 held = 0;
+    bool mine = false, same = false;
+    [branch] if (world_holds) {
+        mine = world_own.Load(slot + 20) == world_frame * WORLD_MOST + nth;
+        held = world_own.Load4(slot);
+        same = mine && held.x == name && held.y != 0 && held.y >= world_anew && world_frame - held.y <= WORLD_HOLDS && !walled;
+        // (At a doorway about half of the rays end in the room: it does not go to and fro by a few.)
+        if (same && held.z < 0x10000 && !inside && tally.z <= 32 && tally.y >= WORLD_STAYS) {
+            inside = true;
+            tally.y = 128;
+        }
+    }
 #ifdef STREET_RAYS
     // Outdoors by night every one that stands where our tree reaches. (Of its room nothing is told: the title finds none.)
     uint its_level;
     uint3 its_cell = world_cell(item.x, its_level);
     bool outdoors = !walled && asfloat(tree.Load(STREET_NIGHT)) > 0 && tally.y < 128 && tally.z <= 32 && length(world_place(item.x >> 29, its_cell)) < asfloat(tree.Load(12));
+    bool stays = same && !inside && !outdoors && (held.z < 0x10000 || (held.z & WORLD_IS_PARTLY) != 0 ? tally.z > 32 : asfloat(tree.Load(STREET_NIGHT)) > 0 && (tally.z > 32 || tally.y < 128));
+    bool partly = world_holds && !inside && !outdoors && !stays && !walled && tally.z <= 32 && tally.y >= (same && (held.z & WORLD_IS_PARTLY) != 0 ? WORLD_PARTLY_STAYS : WORLD_PARTLY);
     if (ray == 0) {
-        world_own.Store3(FILL_ROWS + nth * 12, uint3(tile, inside ? tally.y : 0, nearest));
-        if (outdoors) world_own.InterlockedAdd(WORLD_OUTDOORS, 1, was);
+        world_own.Store3(FILL_ROWS + nth * 12, stays ? uint3(tile, held.zw & uint2(0xffff, ~0u)) : uint3(tile, inside ? tally.y : 0, nearest));
+        if (outdoors) world_count(WORLD_OUTDOORS, 1);
     }
     bool sky = inside;
     inside = inside || outdoors;
+    uint its_kind = outdoors ? 0x10000 : partly ? WORLD_IS_PARTLY : 0;
     if (ray == 0) {
 #else
-    bool sky = inside;
+    uint its_kind = 0;
+    bool sky = inside, stays = same && !inside && tally.z > 32;
+    bool partly = world_holds && !inside && !stays && !walled && tally.z <= 32 && tally.y >= (same && (held.z & WORLD_IS_PARTLY) != 0 ? WORLD_PARTLY_STAYS : WORLD_PARTLY);
+    if (partly) its_kind = WORLD_IS_PARTLY;
     if (ray == 0) {
-        world_own.Store3(FILL_ROWS + nth * 12, uint3(tile, inside ? tally.y : 0, nearest));
+        world_own.Store3(FILL_ROWS + nth * 12, stays ? uint3(tile, held.zw & uint2(0xffff, ~0u)) : uint3(tile, inside ? tally.y : 0, nearest));
 #endif
         world_tag(world_name(item.x >> 29, world_place(item.x >> 29, world_cell(item.x, level))), inside ? max(world_frame, 1u) : 0);
         world_own.InterlockedAdd(FILL_COUNTS, 1, was);
@@ -200,15 +266,29 @@ void world_settle(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
             world_own.InterlockedAdd(FILL_COUNTS + 8, tally.x, was);
             world_own.InterlockedAdd(FILL_COUNTS + 12, 256 - tally.x - tally.z, was);
             world_counts.InterlockedAdd(tile * 4, tally.x, was);
-        } else if (tally.y >= 128) world_own.InterlockedAdd(FILL_COUNTS + 16, 1, was);
+        } else if (partly) world_counts.InterlockedAdd(tile * 4, tally.y, was);
+        else if (tally.y >= 128) world_count(FILL_COUNTS + 16, 1);
         // (The sun at a hit from the cascades, as for the cache: these are the same constants.)
         if (nth == 0) {
             if (sun_ours) world_told.InterlockedOr(0x54, 1u << 28, was);
             else world_told.InterlockedAnd(0x54, ~(1u << 28), was);
         }
     }
-    if (!inside) return;
+    [branch] if (stays) {
+        uint4 two = world_own.Load4(slot + 32 + (ray >> 1) * 16);
+        if ((ray & 1) == 0) world_records.Store3(tile * 1536 + ray * 6, two.xyz);
+        world_away(tile, ray, f16tof32(two.w >> (16 * (ray & 1))));
+        [branch] if (world_marks_open) world_open(tile, ray, (ray & 1) == 0 ? two.x : two.y >> 16 | two.z << 16);
+        return;
+    }
+    if (!inside && !partly) return;
+    [branch] if (mine && ray == 0) {
+        world_own.Store4(slot, uint4(name, max(world_frame, 1u), sky ? tally.y : its_kind, nearest));
+        world_own.Store(slot + 16, partly ? tally.y : tally.x);
+    }
     uint3 r = world_own.Load3(WORLD_RAYS + (nth * 256 + ray) * 12);
+    // (Partly in a room: all but the room's things is the sky, as the title has it.)
+    if (partly && !fill_numbered(r.y)) r = uint3(0xffff0000u, 0, asuint(10000.0));
 #ifdef STREET_RAYS
     if (outdoors) {
         // What leaves the tree has met the sky, as the title's own record and distance of such a ray say it; a thing in no known room
@@ -228,23 +308,20 @@ void world_settle(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     r.y &= 0x1fff;
     if ((ray & 1) == 0) {
         uint3 s = world_own.Load3(WORLD_RAYS + (nth * 256 + ray + 1) * 12);
+        if (partly && !fill_numbered(s.y)) s = uint3(0xffff0000u, 0, asuint(10000.0));
 #ifdef STREET_RAYS
-        if (outdoors && (s.y & WORLD_OPEN) != 0) s.xy = uint2(0xffff0000u, 0);
+        if (outdoors && (s.y & WORLD_OPEN) != 0) s = uint3(0xffff0000u, 0, asuint(10000.0));
         else if (outdoors && s.y >= NO_ROOM) s.y = 0;
 #endif
-        if (sky && (s.y & WORLD_UP) != 0) s.xy = uint2(0xffff0000u, 0);
+        if (sky && (s.y & WORLD_UP) != 0) s = uint3(0xffff0000u, 0, asuint(10000.0));
         s.y &= 0x1fff;
         uint a = r.y == NO_ROOM ? nearest & 0x1fff : r.y, b = s.y == NO_ROOM ? nearest & 0x1fff : s.y;
         uint2 q = uint2((a & 63) | a >> 6 << 8, (b & 63) | b >> 6 << 8);
-        world_records.Store3(tile * 1536 + ray * 6, uint3(r.x, q.x | s.x << 16, s.x >> 16 | q.y << 16));
+        uint3 record = uint3(r.x, q.x | s.x << 16, s.x >> 16 | q.y << 16);
+        world_records.Store3(tile * 1536 + ray * 6, record);
+        [branch] if (mine) world_own.Store4(slot + 32 + (ray >> 1) * 16, uint4(record, f32tof16(asfloat(r.z)) | f32tof16(asfloat(s.z)) << 16));
     }
-    uint2 c = uint2(ray & 15, ray >> 4), corner = uint2(tile & 127, tile >> 7) * 18;
-    float away = asfloat(r.z);
-    world_far[corner + 1 + c] = away;
-    bool left = c.x == 0, right = c.x == 15, top = c.y == 0, low = c.y == 15;
-    if (left || right) world_far[corner + uint2(left ? 0 : 17, 16 - c.y)] = away;
-    if (top || low) world_far[corner + uint2(16 - c.x, top ? 0 : 17)] = away;
-    if ((left || right) && (top || low)) world_far[corner + uint2(left ? 17 : 0, top ? 17 : 0)] = away;
+    world_away(tile, ray, asfloat(r.z));
 }
 
 // The finest level about a place (from the camera); as many as there are where it lies in none.

@@ -226,6 +226,7 @@ pub(crate) fn warm() {
         let Some(host) = crate::host::host() else { return };
         // What a root view with no bytes reads: there before a full card could refuse it.
         crate::shadow::zeros();
+        crate::swrt::early();
         if !warm_on() {
             return;
         }

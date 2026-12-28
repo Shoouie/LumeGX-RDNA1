@@ -536,6 +536,60 @@ pub fn gi_ultra_reflections(blake3_hex: &str, base: usize) {
     }
 }
 
+/// The title's table of qualities, a quality's bytes there, where in them its number of grid levels is, and where the title keeps the
+/// number its light cache and its world probes have.
+const QUALITIES: usize = 0x6B4_D760;
+const QUALITY: usize = 256;
+const LEVELS: usize = 248;
+const LEVELS_KEPT: [usize; 2] = [0x6B4_DD78, 0x6B4_DE04];
+static QUALITIES_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// Where a quality lies in the table, as the title takes it: 0 to 3.
+fn quality_at(quality: i32) -> usize {
+    QUALITIES + QUALITY * quality.clamp(0, 3) as usize
+}
+
+/// Before the title makes the tables of its light cache and world probes, for the quality in `rcx`.
+unsafe extern "C" fn light_tables_made(regs: *mut larp_loader::callhook::Regs) {
+    let base = QUALITIES_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    // SAFETY: the thunk's registers; the title's own table and numbers in its image, which the function entered next alone writes, on
+    // this thread.
+    unsafe {
+        let levels = *((base + quality_at((*regs).rcx as i32) + LEVELS) as *const u32);
+        for kept in LEVELS_KEPT {
+            let kept = (base + kept) as *mut u32;
+            if *kept < levels {
+                tracing::info!(before = *kept, now = levels, "hook: the title's light tables are made for the new quality's grid levels");
+                *kept = levels;
+            }
+        }
+    }
+}
+
+/// The title's light cache and world probes have room for the global illumination quality just chosen, in the image at `base`.
+///
+/// At a frame reset the title makes their tables for the number of grid levels it kept from before, and only at the end keeps the new
+/// quality's. So from low (three levels) to a higher one (five) the two far levels had no room until the next frame reset. The number is
+/// raised before; to a lower quality it stays as the title has it, whose tables are then too long and no harm.
+/// `LARP_GI_TABLES_TITLE=1` leaves the title as it is.
+pub fn gi_tables_in_time(blake3_hex: &str, base: usize) {
+    const RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    const MADE: (usize, [u8; 7]) = (0xCD_3B40, [0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55]);
+    if blake3_hex != RETAIL_BUILD || std::env::var("LARP_GI_TABLES_TITLE").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    QUALITIES_BASE.store(base, Ordering::Release);
+    // SAFETY: the build is the one the site is of, the prologue is whole, position independent instructions, compared before the write,
+    // and no title code runs yet.
+    match unsafe { larp_loader::callhook::hook_entry(base + MADE.0, &MADE.1, light_tables_made) } {
+        Ok(()) => tracing::info!("hook: the title's light tables are made for the quality just chosen (LARP_GI_TABLES_TITLE=1: as the title does)"),
+        Err(e) => tracing::warn!("hook: the title's light tables at title+{:#x} not watched: {e}; after a change from low its far light is short until the next frame reset", MADE.0),
+    }
+}
+
 /// Start, end, start, start of each range, as the table has them.
 const ULTRA_RANGES: [[f32; 4]; 5] =
     [[1.0, 2.0, 1.0, 1.0], [1.0, 2.0, 1.0, 1.0], [0.0, 0.25, 0.0, 0.0], [0.0, 0.25, 0.0, 0.0], [0.0, 0.25, 0.0, 0.0]];
@@ -548,6 +602,42 @@ mod gi_low_tests {
     fn low_changes_its_probes_and_their_normals_alone() {
         let changed: Vec<usize> = (0..16).filter(|&i| LOW_PROBES[i] != MEDIUM_PROBES[i]).collect();
         assert_eq!(changed, [0, 12]);
+    }
+}
+
+#[cfg(test)]
+mod gi_tables_tests {
+    use super::*;
+
+    /// The title's own order, over an image of its numbers: its tables are made from what it keeps, then it keeps the new quality's.
+    #[test]
+    fn low_then_medium_has_its_five_levels_at_once() {
+        let mut image = vec![0u32; (LEVELS_KEPT[1] + 4) / 4];
+        for (quality, levels) in [3u32, 5, 5, 5].into_iter().enumerate() {
+            image[(quality_at(quality as i32) + LEVELS) / 4] = levels;
+        }
+        assert_eq!((quality_at(-1), quality_at(9)), (QUALITIES, QUALITIES + 3 * QUALITY));
+        LEVELS_KEPT.iter().for_each(|&k| image[k / 4] = 5);
+        let image = image.as_mut_ptr();
+        let mut reset = |quality: i32, hooked: bool| -> [u32; 2] {
+            // SAFETY: all places lie in the image; nothing else uses it or the hook's base in this test program.
+            unsafe {
+                if hooked {
+                    QUALITIES_BASE.store(image as usize, Ordering::Release);
+                    let mut regs: larp_loader::callhook::Regs = std::mem::zeroed();
+                    regs.rcx = quality as u32 as u64;
+                    light_tables_made(&mut regs);
+                    QUALITIES_BASE.store(0, Ordering::Release);
+                }
+                let made = LEVELS_KEPT.map(|k| *image.add(k / 4));
+                LEVELS_KEPT.iter().for_each(|&k| *image.add(k / 4) = *image.add((quality_at(quality) + LEVELS) / 4));
+                made
+            }
+        };
+        // As the title does it: a start at low, a reset there, then medium, short until one more.
+        assert_eq!([0, 0, 1, 1].map(|q| reset(q, false)), [[5; 2], [3; 2], [3; 2], [5; 2]]);
+        // With the hook medium has its room at once and keeps it; what goes to low is as before.
+        assert_eq!([0, 0, 1, 1, 0, 0, 3].map(|q| reset(q, true)), [[5; 2], [3; 2], [5; 2], [5; 2], [5; 2], [3; 2], [5; 2]]);
     }
 }
 

@@ -343,6 +343,10 @@ const STAYS: u64 = 4;
 pub(crate) fn in_use() -> bool {
     used(IN_USE.load(Relaxed), crate::frame::current())
 }
+/// The last frame they were.
+pub(super) fn last_used() -> Option<u64> {
+    IN_USE.load(Relaxed).checked_sub(1)
+}
 pub(crate) fn used(last: u64, now: u64) -> bool {
     last != 0 && now.saturating_sub(last - 1) <= STAYS
 }
@@ -734,7 +738,9 @@ mod tests {
         let draw = include_str!("../draw.rs");
         for call in ["bounce::rooms(", "bounce::gathered(", "bounce::summed(", "sun::traced(", "world::rooms(", "world::noted(", "world::gathered("] {
             let at = draw.find(&format!("crate::screenprobes::{call}")).expect(call);
-            let asked = draw[..at].rfind("screenprobes::title::in_use()").expect(call);
+            // (Of the world probes also over a pause, `world::goes_on`.)
+            let asks = if call.starts_with("world") { "screenprobes::world::goes_on()" } else { "screenprobes::title::in_use()" };
+            let asked = draw[..at].rfind(asks).expect(call);
             // (Asked once for a row of them, each of which then names the answer.)
             let named = draw[..at].rfind("if ours && ").is_some_and(|i| i > asked && draw[i..at].lines().count() <= 5);
             assert!(named || draw[asked..at].lines().count() <= 8, "{call} is not asked for beside its call");

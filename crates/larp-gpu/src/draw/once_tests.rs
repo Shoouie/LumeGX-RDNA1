@@ -26,13 +26,22 @@ float4 alone(uint v : SV_VertexID, uint group : SV_InstanceID) : SV_Position { r
 float4 told(uint v : SV_VertexID, uint group : SV_InstanceID) : SV_Position {
     return corner(v, item, (record(group) + 1) / 256.0);
 }
+// As a mesh's record: its number of triangles in the low byte, those past it nowhere. Each its column,
+// from the record's on (its top three bits are the copies).
+float4 many(uint v : SV_VertexID, uint group : SV_InstanceID) : SV_Position {
+    uint r = record(group), t = v / 3;
+    return t < (r & 255) ? corner(v % 3, (r >> 8 & 255) + t, 0.5) : float4(0, 0, 0, 1);
+}
 ";
 const WIDTH: u32 = 64;
+/// The most triangles of a record of `many`.
+const MOST: u32 = 128;
 const ROW: u32 = 256;
 
 struct Kit {
     alone: HostPipeline,
     told: HostPipeline,
+    many: HostPipeline,
     args: ID3D12Resource,
     depth: ID3D12Resource,
     view: D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -67,7 +76,7 @@ impl Kit {
                 pShaderBytecode: b.GetBufferPointer(),
                 BytecodeLength: b.GetBufferSize(),
             };
-            let mesh = |vs: windows::core::PCSTR, constant: bool| {
+            let mesh = |vs: windows::core::PCSTR, constant: bool, corners: u32| {
                 let write = compiled(windows::core::s!("write"), windows::core::s!("cs_5_1"));
                 let draw = compiled(vs, windows::core::s!("vs_5_1"));
                 let (cs_root, vs_root) = (root(host, true), root(host, constant));
@@ -107,14 +116,17 @@ impl Kit {
                 p.records = Some(Box::new(MeshRecords {
                     cs: HostPipeline::for_test(true, &compute, &cs_root, &uavs, Some(2)),
                     record_bytes: 256,
-                    corners: 3,
+                    corners,
                     draw: true,
                     writes_indices: false,
                     indexed: false,
+                    header: None,
                 }));
                 p
             };
-            let (alone, told) = (mesh(windows::core::s!("alone"), false), mesh(windows::core::s!("told"), true));
+            let (alone, told) = (mesh(windows::core::s!("alone"), false, 3), mesh(windows::core::s!("told"), true, 3));
+            let mut many = mesh(windows::core::s!("many"), false, 3 * MOST);
+            many.records.as_mut().unwrap().header = Some(crate::pipeline::fullest::Header { table: 1, at: 32, zero: Some(0) });
             assert!(alone.draws_records_alone() && !told.draws_records_alone());
             let (args, words) = host.upload_buffer(crate::hostmem::Pool::Bind, 12).unwrap();
             words.cast::<[u32; 3]>().write([1, 1, 1]);
@@ -140,7 +152,7 @@ impl Kit {
                 .unwrap();
             let (depth, view) = (depth.unwrap(), heap.GetCPUDescriptorHandleForHeapStart());
             host.device.CreateDepthStencilView(&depth, None, view);
-            Kit { alone, told, args, depth, view, _heap: heap }
+            Kit { alone, told, many, args, depth, view, _heap: heap }
         }
     }
 
@@ -155,7 +167,7 @@ impl Kit {
 /// The depth of every column after a list that `record` fills, with the depth buffer and its viewport set.
 fn drawn(kit: &Kit, once: bool, record: impl FnOnce(&mut State, &HostList)) -> Vec<f32> {
     let host = crate::host::host().expect("D3D12");
-    crate::meshrecords::TEST_ONCE.store(once, Relaxed);
+    crate::meshrecords::TEST_ONCE.store(u8::from(once), Relaxed);
     let bytes = u64::from(ROW);
     // SAFETY: plain D3D12 calls on live objects; the list is run and waited for before the bytes are read.
     let read = unsafe {
@@ -206,7 +218,7 @@ fn drawn(kit: &Kit, once: bool, record: impl FnOnce(&mut State, &HostList)) -> V
         list.release();
         read
     };
-    crate::meshrecords::TEST_ONCE.store(false, Relaxed);
+    crate::meshrecords::TEST_ONCE.store(2, Relaxed);
     read
 }
 
@@ -283,10 +295,10 @@ fn a_batch_names_its_programs_in_its_own_marks() {
         p.records.as_ref().unwrap().cs.card_name.set(names[0]).unwrap();
         p.card_name.set(names[1]).unwrap();
     }
-    let run = |names: bool| {
+    let run = |names: bool, once: bool| {
         BATCH_NAMES_FOR_TEST.set(Some(names));
         let mut marks = Default::default();
-        let picture = drawn(&kit, false, |state, list| {
+        let picture = drawn(&kit, once, |state, list| {
             for (n, told) in [(1, false), (2, false), (3, true)] {
                 kit.mesh(state, list, n, told);
             }
@@ -298,9 +310,10 @@ fn a_batch_names_its_programs_in_its_own_marks() {
         BATCH_NAMES_FOR_TEST.set(None);
         (picture, marks)
     };
-    let (before, (all, none)) = run(false);
-    let (after, (marks, within)) = run(true);
+    let (before, (all, none)) = run(false, false);
+    let (after, (marks, within)) = run(true, false);
     assert_eq!(after, before);
+    assert_eq!(run(true, true), (after, (marks.clone(), within.clone())), "bound once");
     assert!(before[1] == 0.75 && before[3] < 1.0);
     assert!(all.len() > marks.len() && all.iter().any(|n| n == "compute a") && none.is_empty(), "{all:?}, {none:?}");
     let batch = ["clamps", "compute", "draws"].map(|what| format!("layer: mesh records batch, {what}"));
@@ -418,15 +431,189 @@ fn the_arguments_are_those_of_a_bind() {
     }
     // A bind once leaves the graphics half of the state as it was.
     let before = (state.host_roots[0], known(&state.sent.had[0]));
-    crate::meshrecords::TEST_ONCE.store(true, Relaxed);
+    crate::meshrecords::TEST_ONCE.store(1, Relaxed);
     kit.mesh(&mut state, &list, 1, false);
-    crate::meshrecords::TEST_ONCE.store(false, Relaxed);
+    crate::meshrecords::TEST_ONCE.store(2, Relaxed);
     assert_eq!((state.host_roots[0], known(&state.sent.had[0])), before);
     assert_eq!(known(&state.deferred[0].graphics_args), bound);
     state.flush_mesh(&list);
     assert_eq!((state.host_roots, known(&state.sent.had[0]), known(&state.sent.had[1])), ([0, 0], vec![], vec![]));
     list.close();
     list.release();
+}
+
+/// A piece at `address` that holds a mesh with these groups, as its making leaves it, and the table a
+/// draw of the mesh has: the view of its header in the second entry.
+fn mesh_at(address: u64, id: u64, groups: &[u32]) -> (Vec<u8>, Box<[[u64; 4]; 2]>) {
+    use crate::pieces::{fullest, source_tests};
+    let bytes = fullest::tests::header(groups);
+    source_tests::place(address, id, &bytes);
+    fullest::known(address, *groups.iter().max().unwrap() as u8);
+    (bytes, Box::new([[0; 4], crate::descriptor::placed_for_test(address)]))
+}
+
+/// Binds `table` as the draw's second root parameter, as a table the title filled for the draw, or
+/// as one of its lasting ones.
+fn bind_table(state: &mut State, table: u64, filled: bool) {
+    set(&mut state.graphics, 1, Root::Table(table));
+    let slots = &mut state.table_slots[0];
+    if slots.len() < 2 {
+        slots.resize_with(2, SlotTable::default);
+    }
+    slots[1].table = table;
+    slots[1].described = if filled { Described::Transient(0) } else { Described::Persistent(0) };
+}
+
+/// Meshes drawn up to their fullest group give the picture of those drawn in full: whatever the
+/// groups hold, with copies packed, from both ways of clamping, and with every way a mesh's bytes
+/// change between the recording and the submission. Each triangle has a column of its own, so that one
+/// left out shows.
+#[test]
+#[ignore = "the software device: LARP_WARP=1; run alone"]
+fn a_mesh_drawn_up_to_its_fullest_group_is_the_same_picture() {
+    use crate::pieces::{fullest, gpu_written, released, source_tests};
+    let _one = crate::softdevice::one();
+    let host = crate::host::host().expect("D3D12");
+    let kit = Kit::new(host);
+    // (Below 2^40, as the title's pieces are.)
+    let base = source_tests::range_at(0x60_0000_0000);
+    let records = kit.many.records.as_deref().unwrap();
+    // Each execution draws one group: (its triangles, the mesh's other groups', copies as a power of two).
+    let meshes = [(1u32, 1, 0), (2, 9, 0), (7, 7, 0), (3, 3, 1), (6, 3, 1), (4, 1, 2), (5, 128, 0), (1, 127, 0), (8, 8, 0)];
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Then {
+        Nothing,
+        Released,
+        Written,
+        Another,
+    }
+    let picture = |mode: u8, then: Then| {
+        fullest::FOR_TEST.store(mode, Relaxed);
+        let mut kept = Vec::new();
+        let mut fewer = 0;
+        let got = drawn(&kit, true, |state, list| {
+            let mut column = 0;
+            for (k, &(live, other, copies)) in meshes.iter().enumerate() {
+                let address = base + 4096 * k as u64;
+                // (A packed group holds up to 2^copies of the mesh's one.)
+                let one = live.div_ceil(1 << copies).max(if copies == 0 { other } else { 1 });
+                let (bytes, table) = mesh_at(address, 100 + k as u64, &[live.div_ceil(1 << copies), one]);
+                // (The constant is the record too: its number, and in its top bits the copies.)
+                let constant = copies << 29 | column << 8 | live;
+                // A program that takes its groups from a list says nothing of the header's.
+                set(&mut state.graphics, 0, Root::Constants(vec![constant | 1 << 28]));
+                bind_table(state, table.as_ptr() as u64, true);
+                assert!(state.fullest(list, records).is_none());
+                set(&mut state.graphics, 0, Root::Constants(vec![constant]));
+                // A table the title may write after the bind says nothing of what the card reads.
+                bind_table(state, table.as_ptr() as u64, false);
+                assert!(state.fullest(list, records).is_none());
+                bind_table(state, table.as_ptr() as u64, true);
+                assert!(state.defer_mesh(list, &kit.many, records, (&kit.args, 0), None, 12));
+                let item = state.deferred.last().unwrap();
+                fewer += usize::from(item.fullest.is_some());
+                assert!(copies == 0 || item.fullest.is_none(), "copies are packed: in full");
+                if let Some((corners, _)) = item.fullest {
+                    assert!(corners >= 3 * live && corners < 3 * MOST, "{live} of {corners}");
+                }
+                column += live;
+                kept.push((address, bytes, table));
+            }
+            state.flush_mesh(list);
+            // Between the recording and the submission. (The records say the same: that nothing is cut is
+            // seen in what the clamp was told.)
+            for (address, bytes, _) in &kept {
+                match then {
+                    Then::Nothing => {}
+                    Then::Released => released(bytes.as_ptr() as usize, bytes.len()),
+                    Then::Written => gpu_written(*address, 4),
+                    Then::Another => {
+                        released(bytes.as_ptr() as usize, bytes.len());
+                        source_tests::place(*address, 900, bytes);
+                        fullest::known(*address, 1);
+                    }
+                }
+            }
+        });
+        for (_, bytes, _) in &kept {
+            released(bytes.as_ptr() as usize, bytes.len());
+        }
+        fullest::FOR_TEST.store(0, Relaxed);
+        (got, fewer)
+    };
+    let mut expected = vec![1.0f32; WIDTH as usize];
+    expected[..meshes.iter().map(|m| m.0 as usize).sum()].fill(0.5);
+    let (full, fewer) = picture(1, Then::Nothing);
+    assert_eq!((full, fewer), (expected.clone(), 0));
+    fullest::taken_for_test();
+    // All that pack no copies, but the mesh with a full group.
+    let some = meshes.iter().filter(|m| m.2 == 0).count() - 1;
+    for then in [Then::Nothing, Then::Released, Then::Written, Then::Another] {
+        let (got, fewer) = picture(2, then);
+        assert_eq!((got, fewer), (expected.clone(), some), "{then:?}");
+        let back = fullest::taken_for_test();
+        match then {
+            Then::Nothing => assert_eq!(back, 0),
+            // (One is made again with the number it had.)
+            Then::Another => assert_eq!(back, some as u64 - 1),
+            _ => assert_eq!(back, some as u64),
+        }
+    }
+    source_tests::range_at(0);
+}
+
+/// ns an execution to gather a mesh whose fullest group is known, in full and up to it, in turns
+/// (`LARP_BENCH_DEPTH=1` for the figures).
+#[test]
+#[ignore = "the software device: LARP_WARP=1; run alone"]
+fn benchmark_fullest() {
+    use crate::pieces::{fullest, released, source_tests};
+    let _one = crate::softdevice::one();
+    let host = crate::host::host().expect("D3D12");
+    let kit = Kit::new(host);
+    let base = source_tests::range_at(0x60_0000_0000);
+    let records = kit.many.records.as_deref().unwrap();
+    // As many meshes as a scene's, a cache line of bytes and one of a record each.
+    let meshes: Vec<_> = (0..4096u64).map(|k| mesh_at(base + (k << 14), 100 + k, &[3, 9])).collect();
+    let rounds = if std::env::var_os("LARP_BENCH_DEPTH").is_some() { 400 } else { 2 };
+    let many = 32.min(crate::meshrecords::batch_now() - 1);
+    let mut took = [Vec::new(), Vec::new()];
+    let mut next = 0;
+    crate::meshrecords::TEST_ONCE.store(1, Relaxed);
+    for round in 0..rounds {
+        for on in [round % 2 == 0, round % 2 != 0] {
+            fullest::FOR_TEST.store(1 + u8::from(on), Relaxed);
+            let list = host.new_list().unwrap();
+            let mut state = State::default();
+            for _ in 0..8 {
+                set(&mut state.graphics, 0, Root::Constants(vec![1]));
+                let started = std::time::Instant::now();
+                for _ in 0..many {
+                    // (The bind of a real draw has read the record.)
+                    next = (next + 1_021) % meshes.len();
+                    let table = meshes[next].1.as_ptr() as u64;
+                    std::hint::black_box(crate::descriptor::whole_record(table + 32));
+                    bind_table(&mut state, table, true);
+                    assert!(state.defer_mesh(&list, &kit.many, records, (&kit.args, 0), None, 12));
+                }
+                state.flush_mesh(&list);
+                took[usize::from(on)].push(started.elapsed().as_nanos() as u64 / many as u64);
+            }
+            list.close();
+            list.release();
+        }
+    }
+    crate::meshrecords::TEST_ONCE.store(2, Relaxed);
+    fullest::FOR_TEST.store(0, Relaxed);
+    for (bytes, _) in &meshes {
+        released(bytes.as_ptr() as usize, bytes.len());
+    }
+    source_tests::range_at(0);
+    let [full, known] = took.map(|mut t| {
+        t.sort_unstable();
+        (t[t.len() / 10], t[t.len() / 2])
+    });
+    println!("gathering and its batch, ns an execution (10 %, median): in full {full:?}, up to the fullest group {known:?}, {many} a batch");
 }
 
 /// ns an execution to gather, bound twice and once, in turns (`LARP_BENCH_DEPTH=1` for the figures).
@@ -441,7 +628,7 @@ fn benchmark_gathering() {
     let many = 32.min(crate::meshrecords::batch_now() - 1);
     for round in 0..rounds {
         for once in [round % 2 == 0, round % 2 != 0] {
-            crate::meshrecords::TEST_ONCE.store(once, Relaxed);
+            crate::meshrecords::TEST_ONCE.store(u8::from(once), Relaxed);
             let list = host.new_list().unwrap();
             let mut state = State::default();
             for _ in 0..8 {
@@ -456,7 +643,7 @@ fn benchmark_gathering() {
             list.release();
         }
     }
-    crate::meshrecords::TEST_ONCE.store(false, Relaxed);
+    crate::meshrecords::TEST_ONCE.store(2, Relaxed);
     let [two, one] = took.map(|mut t| {
         t.sort_unstable();
         (t[t.len() / 10], t[t.len() / 2])

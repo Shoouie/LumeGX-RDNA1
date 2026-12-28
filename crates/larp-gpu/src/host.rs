@@ -3224,6 +3224,9 @@ pub(crate) struct HostList {
     named: Mutex<FastMap<usize, Named>>,
     /// The list may name streamed geometry and was not sent yet (`crate::pieces::unsent`).
     pub(crate) names_pieces: crate::pieces::unsent::Names,
+    /// The numbers its mesh executions rest on, looked at again at each submission
+    /// (`crate::pieces::fullest`). Emptied where its upload memory is given back, and at a reset.
+    pub(crate) fullest: crate::pieces::fullest::OfList,
     /// The layouts the list's title barriers leave their textures in, in
     /// recorded order: host copy, subresource range, host layout, and
     /// whether the barrier's sync before and after are NONE
@@ -8662,6 +8665,7 @@ impl Host {
                 table_holds: Default::default(),
                 named: Mutex::default(),
                 names_pieces: Default::default(),
+                fullest: Default::default(),
                 entries: Mutex::default(),
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
@@ -12541,6 +12545,10 @@ impl Host {
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
         crate::sparse::send(self);
+        // (Behind the pieces' copies taken above: what those bring is another mesh's number by now.)
+        for run in runs {
+            run.fullest.settle();
+        }
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let card = self.card_before(runs, flown);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
@@ -13394,6 +13402,7 @@ impl HostList {
         let started = std::time::Instant::now();
         self._alive.used();
         self.names_pieces.end();
+        self.fullest.clear();
         if !crate::perf_flags::opt_list_reuse() || self.dirty.load(Ordering::Relaxed) {
             self.clear();
         }
@@ -13556,6 +13565,7 @@ impl HostList {
     fn clear(&self) {
         self._alive.used();
         self.names_pieces.end();
+        self.fullest.clear();
         if crate::tabledirect::on() {
             self.table_holds.release_all();
         }
@@ -15215,6 +15225,9 @@ impl HostList {
                 if spent >= 1 << 27 {
                     BUDGET_SPENT[1].fetch_add(1, Ordering::Relaxed);
                 }
+                // Words 5 and 6, but in a diagnostics build: triangles launched and left out.
+                #[cfg(not(feature = "diagnostics"))]
+                crate::pieces::fullest::launched(words.add(5).read_volatile(), words.add(6).read_volatile());
                 #[cfg(feature = "diagnostics")]
                 for (k, note) in CLAMP_NOTES.iter().enumerate() {
                     note.fetch_add(u64::from(words.add(5 + k).read_volatile()), Ordering::Relaxed);
@@ -17493,6 +17506,7 @@ impl Meter {
             crate::rthold::window();
             crate::spared::window(window_frames);
             crate::meshrecords::window(window_frames);
+            crate::pieces::fullest::window(window_frames);
             twins_behind_line(window_frames);
             crate::timeline::window();
             let callbacks = ON_EVERY_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();

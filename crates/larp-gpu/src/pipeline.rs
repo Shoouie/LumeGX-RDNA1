@@ -1125,6 +1125,7 @@ pub(crate) fn made_since_start() -> [u64; 2] {
 pub(crate) mod blobs;
 mod created;
 pub(crate) mod dynbias;
+pub(crate) mod fullest;
 mod kept;
 pub(crate) mod live;
 mod lost;

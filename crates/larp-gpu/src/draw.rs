@@ -425,6 +425,8 @@ struct DeferredMesh {
     src: (ID3D12Resource, u64),
     count: Option<(ID3D12Resource, u64)>,
     stride: u32,
+    /// Fewer vertices a draw, by the mesh's fullest group ([`State::fullest`]).
+    fullest: Option<(u32, crate::pieces::fullest::Number)>,
     /// Groups a part at most, vertices a draw, bytes a group.
     per_part: u32,
     corners: u32,
@@ -7866,7 +7868,7 @@ impl State {
     }
 
     /// [`State::bind_mesh_records`] of a gathered execution whose draw takes nothing of the title's
-    /// ([`HostPipeline::draws_records_alone`], `LARP_MESH_DEPTH_BIND=once`): only the compute half is
+    /// ([`HostPipeline::draws_records_alone`], `LARP_MESH_DEPTH_BIND`): only the compute half is
     /// bound. The draw's arguments, always the same, go into `args` for the batch's replay, which
     /// sets the draw's pipeline, root signature and arguments itself.
     ///
@@ -7886,7 +7888,8 @@ impl State {
         if !bound || !own_draw_args(p, args) {
             return false;
         }
-        if self.deferred.is_empty() {
+        // (Nothing of it runs here: where the batch's own marks name it, none now, as in a bind.)
+        if self.deferred.is_empty() && !(GATHERING.get() && batch_names()) {
             // For a lost card's report the targets are named once a batch, not with every draw.
             crate::cardzones::mark(list, self.targets_key | 2, || {
                 if crate::cardzones::on() { self.targets_name() } else { crate::cardzones::pipeline(p) }
@@ -7985,6 +7988,40 @@ impl State {
         }
     }
 
+    /// The vertices a group of the mesh drawn now with a pipeline run as records (`r`) needs at most,
+    /// by what the mesh's header says of its fullest group, where that is known
+    /// (`crate::pieces::fullest`). Called behind the bind, which read the same record.
+    #[inline]
+    fn fullest(&self, list: &HostList, r: &MeshRecords) -> Option<(u32, crate::pieces::fullest::Number)> {
+        use crate::pieces::fullest::{Mode, check, mode};
+        let header = r.header?;
+        // (An index list's draws are of the full count: what is not a live triangle's is written too.)
+        if r.writes_indices || mode() == Mode::Off {
+            return None;
+        }
+        let slot = usize::from(header.table);
+        let Some(&Root::Table(table)) = self.graphics.get(slot) else { return None };
+        // Only a table filled for its draws, which nothing writes after its fill
+        // (`crate::tablefill`): the record read here is the one the bind gave the card. One of the
+        // title's lasting tables may have been written since the bind.
+        if !self.table_slots[0].get(slot).is_some_and(|t| t.table == table && matches!(t.described, Described::Transient(_))) {
+            crate::pieces::fullest::lasting_table();
+            return None;
+        }
+        // (As the program reads a constant that was not set: 0.)
+        if header.zero.is_some_and(|slot| self.user_value(false, slot, RootType::Constants, 0) >> crate::pipeline::fullest::TOP != 0) {
+            crate::pieces::fullest::other_way();
+            return None;
+        }
+        let address = crate::descriptor::placed_address_at(table + u64::from(header.at))?;
+        let number = list.fullest.number(address)?;
+        if mode() == Mode::Check {
+            check(address, number);
+        }
+        let corners = number.corners(r.corners);
+        (corners < r.corners).then_some((corners, number))
+    }
+
     /// An indirect execution of one mesh dispatch record with a pipeline run as records, gathered
     /// into the list's batch ([`State::flush_mesh`]): bound now (so its root arguments are what
     /// the title has set now), run with the batch. False if it could not be bound.
@@ -8068,6 +8105,7 @@ impl State {
             src: (src.0.clone(), src.1),
             count: count.map(|(b, at)| (b.clone(), at)),
             stride,
+            fullest: self.fullest(list, r),
             per_part,
             corners: r.corners,
             rb: r.record_bytes,

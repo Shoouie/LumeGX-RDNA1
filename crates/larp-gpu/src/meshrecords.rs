@@ -923,28 +923,42 @@ pub(crate) fn clamp_to_records(list: &crate::host::HostList) {
     unsafe { list.list7().Barrier(&[group]) };
 }
 
-/// `LARP_MESH_DEPTH_BIND=once` (off): a gathered mesh execution whose draw takes nothing of the
+/// `LARP_MESH_DEPTH_BIND` (on; `0` goes back to two binds): a gathered mesh execution whose draw takes nothing of the
 /// title's (depth only: our vertex shader reads the records, and there is no pixel program) is
 /// bound for its compute pass alone (`crate::draw`, `State::bind_mesh_records_once`). As it was,
 /// the draw got a bind of its own, whose every setting the batch set again.
 pub(crate) fn depth_bound_once() -> bool {
     #[cfg(test)]
-    if TEST_ONCE.load(std::sync::atomic::Ordering::Relaxed) {
-        return true;
+    match TEST_ONCE.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => return false,
+        1 => return true,
+        _ => {}
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_MESH_DEPTH_BIND").is_ok_and(|v| v.trim() == "once");
-        if on {
-            tracing::info!("mesh records: draws of depth alone are bound once, for their compute pass (LARP_MESH_DEPTH_BIND)");
+        let on = bound_once_by(std::env::var("LARP_MESH_DEPTH_BIND").ok().as_deref());
+        if !on {
+            tracing::info!("mesh records: draws of depth alone are bound twice, as before (LARP_MESH_DEPTH_BIND=0)");
         }
         on
     })
 }
 
-/// Tests: [`depth_bound_once`] from now on.
+/// What the switch's value says: once, but for `0`.
+fn bound_once_by(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
 #[cfg(test)]
-pub(crate) static TEST_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[test]
+fn draws_of_depth_alone_are_bound_once_unless_told_otherwise() {
+    assert!([None, Some(""), Some("once"), Some("1")].into_iter().all(bound_once_by));
+    assert!(!bound_once_by(Some("0")) && !bound_once_by(Some(" 0 ")));
+}
+
+/// Tests: [`depth_bound_once`] from now on: 0 off, 1 on, else as the switch says.
+#[cfg(test)]
+pub(crate) static TEST_ONCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
 /// Binds of draws left out by [`depth_bound_once`], and the executions in batches when the last line
 /// was written.

@@ -111,8 +111,8 @@ static const uint COUNTERS = 2064;
 static const uint TAG = 0xff000000u;
 // Bit 9 of has_count: a whole batch in one dispatch, one record a thread.
 // Per record: args offset, count offset, has count, place index, groups a
-// part, corners, bytes a group.
-StructuredBuffer<uint> fold : register(t2);
+// part, corners, bytes a group, corners in full.
+StructuredBuffer<uint> fold : register(t2); // reach: (has_count & 512) != 0 ? records * FOLD_WORDS * 4 : 0
 static const uint FOLD_WORDS = 8;
 // Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
@@ -284,6 +284,16 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
+#ifdef COUNT_CORNERS
+    // Budget words 5 and 6 (`LARP_MESH_FULLEST=check`): triangles launched, and those left out.
+    if (active && folded) {
+        uint full = fold[id.x * FOLD_WORDS + 7u];
+        uint groups_drawn = min(groups.x, pp) * groups.y * groups.z;
+        uint counted;
+        InterlockedAdd(budget[5], groups_drawn * (cn / 3u), counted);
+        InterlockedAdd(budget[6], groups_drawn * ((full - cn) / 3u), counted);
+    }
+#endif
     if (active && rkind > 2) {
         // Diagnostics, in the budget buffer's next words (below): the
         // largest group count a mesh record asked for, and the groups
@@ -627,6 +637,8 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
     let mut source = String::new();
     if cfg!(feature = "diagnostics") {
         source.push_str("#define RECORD_STATS 1\n");
+    } else if crate::pieces::fullest::mode() == crate::pieces::fullest::Mode::Check {
+        source.push_str("#define COUNT_CORNERS 1\n");
     }
     if std::env::var("LARP_CLAMP_PARTIALS").as_deref() != Ok("0") {
         source.push_str("#define FAST_FOLDED 1\n");
@@ -1492,6 +1504,9 @@ pub(crate) struct FoldItem<'a> {
     pub sizes: (u32, u32, u32),
     /// Place index ([`mesh_place`]).
     pub k: usize,
+    /// Fewer corners, by the mesh's fullest group, and the number they rest on
+    /// (`crate::pieces::fullest`): for the batch in one dispatch alone.
+    pub fullest: Option<(u32, crate::pieces::fullest::Number)>,
 }
 
 const FOLD_WORDS: usize = 8;
@@ -1628,10 +1643,15 @@ pub(crate) fn mesh_batch_clamps<'a>(
                 u32::from(has),
                 place_index(it.k) as u32,
                 it.sizes.0.min(most_record_groups()),
-                it.sizes.1,
+                it.fullest.map_or(it.sizes.1, |(corners, _)| corners),
                 it.sizes.2,
-                0,
+                it.sizes.1,
             ]);
+            if let Some((_, number)) = it.fullest {
+                // SAFETY: a word of the table just written.
+                let word = unsafe { words.cast::<u32>().add(m * FOLD_WORDS + CORNERS) };
+                used.push(crate::pieces::fullest::Used { number, word, all: it.sizes.1 });
+            }
             out[i + m] = Some((dst.clone(), at + BATCH_RECORD_BYTES * m as u64, at + BATCH_RECORD_BYTES * (n + m) as u64));
         }
         let first = item(i);
@@ -2247,7 +2267,7 @@ mod tests {
         let mut words: Vec<u32> = groups.iter().flat_map(|&g| [g, 1, 1]).collect();
         let table_at = words.len() * 4;
         for k in 0..n as u32 {
-            words.extend([k * 12, 0, 0, k, 4096, 3, rb, 0]);
+            words.extend([k * 12, 0, 0, k, 4096, 3, rb, 3]);
         }
         let (dst_bytes, alloc_bytes) = (2 * n * BATCH_RECORD_BYTES as usize, PLACE_BYTES as usize);
         let given = buffer(D3D12_HEAP_TYPE_UPLOAD, words.len() * 4);

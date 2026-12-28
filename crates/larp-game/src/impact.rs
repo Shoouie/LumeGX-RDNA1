@@ -242,9 +242,9 @@ pub fn logged(key: &str, value: &str, base: &str, output: (u32, u32), rx5000: bo
         },
         // 7 PCs, +9.0 to +15.4%.
         ("upscaler", (1920, 1080), true) => &[("fsr", Some(1.0), Option::None), ("xess", Some(1.129), Option::None)],
-        // 6 PCs, +193 to +213 MB. 20 PCs, +22 to +57 MB.
+        // 6 PCs, +193 to +213 MB.
         ("local_shadow_quality", (1920, 1080), true) => &[("low", Option::None, Some(0)), ("medium", Option::None, Some(205))],
-        ("global_illumination_quality", (1920, 1080), true) => &[("low", Option::None, Some(0)), ("medium", Option::None, Some(40))],
+        // (Global illumination has none: those logs are of another light than the two of today.)
         _ => return missing,
     };
     let find = |v: &str| table.iter().find(|row| row.0 == v);

@@ -12,7 +12,7 @@ already has:
 Light is worked out again each frame; only geometry is kept between frames.
 
 No value of the `lighting` setting chooses the set any more (see [the two lights](environment-variables.md#the-two-lights)):
-one is the title's own ray light, also on a card without ray tracing, `simple` a flat fill. The set, and simple
+one is the title's own ray-traced light, also on a card without ray tracing, `simple` a flat fill. The set, and simple
 lighting as this page describes it, are what runs with `LARP_RT_LOWERED=0` and `LARP_SIMPLE_FLAT=0` set by hand.
 
 ## Switches

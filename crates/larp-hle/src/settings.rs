@@ -421,6 +421,12 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
     {
         return Some(Some(i));
     }
+    // (A width of the view as older versions wrote it, `115%`: the step next to it.)
+    if s.target == Target::FieldOfView
+        && let Some(was) = crate::fov::of_part(value)
+    {
+        return (0..s.choices.len()).min_by(|&a, &b| (s.choices[a].value - was).abs().total_cmp(&(s.choices[b].value - was).abs())).map(Some);
+    }
     let n = value.parse::<f64>().ok()?;
     s.choices
         .iter()
@@ -565,8 +571,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         // `off`: not even the hook (`crate::fov::install`).
-        Target::FieldOfView if crate::fov::is_off(&text) => Some(1.0),
-        Target::FieldOfView => parse_scale_env(&text, 0.90, 1.30),
+        Target::FieldOfView if crate::fov::is_off(&text) => Some(larp_game::settings::OWN_VIEW),
+        Target::FieldOfView => crate::fov::degrees(&text),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::Language => {
             let trimmed = text.trim();
@@ -2316,6 +2322,17 @@ mod tests {
         assert_eq!(parse(s, "0"), Some(Some(0)));
         assert_eq!(parse(s, "1"), Some(Some(1)));
         assert_eq!(parse(s, "boost"), None);
+    }
+
+    /// A width of the view from a file of 1.0.14 to 1.0.16, in percent, is the step next to it.
+    #[test]
+    fn an_older_width_of_the_view_is_the_nearest_step() {
+        let setting = SETTINGS.iter().find(|s| s.target == Target::FieldOfView).unwrap();
+        for (was, now) in [("90%", "70"), ("95%", "75"), ("100%", "80"), ("105%", "85"), ("115%", "90"), ("125%", "100"), ("130%", "100"), ("85", "85")] {
+            let pick = parse(setting, was).flatten().map(|i| setting.choices[i].text);
+            assert_eq!(pick, Some(now), "{was}");
+        }
+        assert_eq!((parse(setting, "65"), parse(setting, "default")), (None, Some(None)));
     }
 
     #[test]

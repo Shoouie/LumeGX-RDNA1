@@ -682,14 +682,15 @@ fn slide_to(s: &mut State, item: Option<Item>, to: usize) -> bool {
 
 /// Whether the option's row is a slider.
 fn is_slider(opt: &super::Opt) -> bool {
-    matches!(opt.def.target, Target::FrameGeneration | Target::RealFrameCap) && opt.env.is_none()
+    matches!(opt.def.target, Target::FrameGeneration | Target::RealFrameCap | Target::FieldOfView) && opt.env.is_none()
 }
 
 /// The marked stops of a slider's values, which Enter goes through: off, the targets and the whole multipliers;
-/// of the real frame cap those that go well with a target, and some between.
+/// of the real frame cap those that go well with a target, and some between; of the view's width every one.
 fn marks(opt: &super::Opt, picks: &[super::Pick]) -> Vec<usize> {
     let marked = |v: f64| match opt.def.target {
         Target::RealFrameCap => [15.0, 20.0, 25.0, 30.0, 40.0, 50.0, 60.0].contains(&v),
+        // (Whole numbers, the view's width among them.)
         _ => v.fract() == 0.0,
     };
     (0..picks.len()).filter(|&n| picks[n].is_none_or(|i| marked(opt.def.choices[i].value))).collect()
@@ -1468,8 +1469,8 @@ fn view(s: &State) -> View {
                 })
                 .collect();
             // A slider shows its own; a list of them all would fill the page.
-            // (So it would of the real frame cap where the variable fixes it; the note below says its value.)
-            let options = if size || is_slider(opt) || opt.def.target == Target::RealFrameCap { Vec::new() } else { options };
+            // (Nor is there anything to choose where a variable fixes it; the note below says its value.)
+            let options = if size || is_slider(opt) || opt.env.is_some() { Vec::new() } else { options };
             let mut notes = Vec::new();
             if opt.def.target == Target::FrameGeneration && is_slider(opt) && !larp_gpu::dlssfg::makes_any_rate() {
                 let kind = opt_of(s, "frame_generator").map_or("", |o| menu::setting_label(o.def));
@@ -1484,7 +1485,7 @@ fn view(s: &State) -> View {
                     _ => {}
                 }
             }
-            if matches!(opt.def.key, "upscaler" | "upscaler_mode") {
+            if opt.env.is_none() && matches!(opt.def.key, "upscaler" | "upscaler_mode") {
                 let (w, h) = output_size(s);
                 notes.push(larp_core::i18n::format("look.res.output", &[&format!("{w} × {h}")]));
             }
@@ -1721,6 +1722,7 @@ fn choice_text(opt: &super::Opt, i: usize) -> String {
         ("frame_rate", text) => format!("{text} fps"),
         ("real_frame_cap", text) if text != "off" => format!("{text} fps"),
         ("exposure", text) => format!("{text} EV"),
+        ("field_of_view", text) => format!("{text}°"),
         // (In percent on the slider under it.)
         ("upscaler_mode", _) if !larp_game::settings::is_mode(c) => t("menu.choice.custom").to_owned(),
         (_, text) => super::display_choice(opt.def.target, text),
@@ -2915,6 +2917,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The width of the view is a slider from 70 to 105 degrees in steps of 5; the game's own, 80, is the default.
+    #[test]
+    fn the_field_of_view_is_a_slider() {
+        let dir = std::env::temp_dir().join(format!("larp-view-width-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = crate::settings::test_state();
+        s.path = dir.join("settings.ini");
+        s.menu.values = Some(Default::default());
+        let o = at(&s, "field_of_view");
+        let (tab, row) = tabs(&s).iter().enumerate().find_map(|(i, t)| Some((i, rows(t).iter().position(|r| *r == Item::Opt(o))?))).unwrap();
+        s.menu.look.row = vec![0; tabs(&s).len()];
+        (s.menu.look.tab, s.menu.look.row[tab]) = (tab, row);
+        assert!(is_slider(&s.opts[o]));
+        let shown = |s: &State| pick_text(&s.opts[o], s.opts[o].wanted);
+        assert_eq!((s.opts[o].wanted, shown(&s)), (None, "80°".to_owned()));
+        for want in ["75°", "70°", "70°"] {
+            act_on(&mut s, LEFT);
+            assert_eq!(shown(&s), want);
+        }
+        for want in ["75°", "80°", "85°", "90°", "95°", "100°", "105°", "105°"] {
+            act_on(&mut s, RIGHT);
+            assert_eq!(shown(&s), want);
+        }
+        let saved = std::fs::read_to_string(&s.path).expect("saved");
+        let file = crate::settings::file::File::parse(&saved);
+        assert_eq!(file.entries().filter(|e| e.key == "field_of_view").last().map(|e| e.value.to_owned()), Some("105".to_owned()));
+        crate::fov::set(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The upscaler's mode and its render size are one value in two rows: a mode moves the slider, a percentage of no
     /// mode's makes the mode's row read custom, and from there it goes on to the next mode on either side.
     #[test]
@@ -3151,7 +3183,7 @@ mod tests {
         assert_eq!(kept.keys().collect::<Vec<_>>(), ["stretch"], "of another tab");
     }
 
-    /// With the upscaler off the size told is the one the title draws, whatever its render scale says, and that
+    /// With the upscaler off the size told is the one the title draws in this run, whatever its render scale says, and that
     /// option has no row in either menu.
     #[test]
     fn the_titles_own_size_is_told_beside_off() {
@@ -3163,7 +3195,7 @@ mod tests {
             i
         };
         for (output, told) in [("1920x1080", "Off · 1280 × 720"), ("2560x1440", "Off · 1706 × 960"), ("3840x2160", "Off · 2560 × 1440")] {
-            s.opts[resolution].wanted = size(&s, output);
+            (s.opts[resolution].wanted, s.opts[resolution].running) = (size(&s, output), size(&s, output));
             for picked in [None, Some(0), Some(1)] {
                 s.opts[scale].wanted = picked;
                 assert_eq!(with_size(&s, &s.opts[upscaler], Some(0), "Off".to_owned()), told);

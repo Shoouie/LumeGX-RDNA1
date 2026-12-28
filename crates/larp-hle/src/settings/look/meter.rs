@@ -56,11 +56,7 @@ struct Memory {
 }
 
 fn memory(s: &State, item: &Item) -> Memory {
-    let line = |line| Memory { line: Some(line), ..Memory::default() };
-    if let Item::Size(_) = item {
-        return Memory::default();
-    }
-    let &Item::Opt(o) = item else { return line("look.vram.start") };
+    let &Item::Opt(o) = item else { return Memory::default() };
     let opt = &s.opts[o];
     let key = opt.def.key;
     if opt.env.is_some() || matches!(opt.when(s.live), When::Start(_)) || vram::streamed(key) {
@@ -132,15 +128,15 @@ fn costs(s: &State, item: &Item) -> Memory {
         return m;
     }
     let key = opt.def.key;
-    if !matches!(key, "upscaler_mode" | "upscaler" | "frame_generation" | "local_shadow_quality" | "global_illumination_quality") {
+    if !matches!(key, "upscaler_mode" | "upscaler" | "frame_generation" | "local_shadow_quality") {
         return m;
     }
     let mut default_fsr = false;
-    let lighting = matches!(key, "local_shadow_quality" | "global_illumination_quality");
-    if lighting && (s.manager.is_none() || matches!(opt.when(s.live), When::Start(_))) {
+    let shadows = key == "local_shadow_quality";
+    if shadows && (s.manager.is_none() || matches!(opt.when(s.live), When::Start(_))) {
         return m;
     }
-    if !lighting {
+    if !shadows {
         use larp_gpu::{dlss, dlssfg};
         let Some((kind, [rw, rh, w, h])) = dlss::upscaled_picture() else { return m };
         if !upscaler_on(s) || (w, h) != output_size(s) {
@@ -148,7 +144,7 @@ fn costs(s: &State, item: &Item) -> Memory {
         }
         if key == "upscaler_mode" {
             let scale = value_of(opt).unwrap_or(0.5);
-            if (rw, rh) != (grid_side(w, scale), grid_side(h, scale)) {
+            if (rw, rh) != dlss::size_of_part(scale, w, h) {
                 return m;
             }
         }
@@ -751,7 +747,8 @@ mod tests {
                     ("frame_generation", "2x", "1920x1080"),
                     ("texture_detail", "1 level down", "1920x1080"),
                     ("upscaler", "xess", "1920x1080"),
-                    ("global_illumination_quality", "medium", "1920x1080"),
+                    ("field_of_view", "90", "1920x1080"),
+                    ("lighting", "normal", "1920x1080"),
                     ("local_shadow_quality", "medium", "1920x1080"),
                     ("directional_shadow_quality", "low", "1920x1080"),
                     ("particle_quality", "low", "1920x1080"),

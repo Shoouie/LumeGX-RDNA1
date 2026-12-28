@@ -49,7 +49,7 @@ Two values follow the PC:
   under 7 GB.
 
 World detail stays at default because an explicit `lod_scale` wins over the draw distance. Simple lighting is a flat
-light in place of the game's ray light, on every card; it is written to the game's `settings.ini` (`lighting`), where the
+light in place of the game's ray-traced one, on every card; it is written to the game's `settings.ini` (`lighting`), where the
 `F10` menu's **Lighting** row changes it too, for the next start. The profiles without it leave the light to the card: with 6 GB or
 less it is the simple one until it is switched off here or in F10.
 

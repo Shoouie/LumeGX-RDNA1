@@ -62,7 +62,8 @@ pub enum Target {
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
-    /// The width of the third-person view in play (`larp_hle::fov`): 1 the title's own.
+    /// The width of the third-person view in play (`larp_hle::fov`), degrees across at 16:9:
+    /// [`OWN_VIEW`] the title's own.
     FieldOfView,
     /// Mouse and keyboard as in Darner (`larp_hle` `gameinput::mnk`): 0 off, 1 on.
     DarnerMouse,
@@ -114,7 +115,8 @@ impl Target {
             Target::Language => Some("English"),
             Target::FirstPerson => Some("off"),
             Target::DarnerMouse => Some("off"),
-            Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity | Target::FieldOfView => Some("100%"),
+            Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
+            Target::FieldOfView => Some("80"),
             Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
             Target::ShaderNotice => Some("needed"),
             // (On a card with little memory the other: `larp_hle`'s settings ask the card.)
@@ -249,16 +251,18 @@ const DRAW_SCALE: &[Choice] = &[
     c("150%", 1.50),
 ];
 /// Not narrower than 90%: there the normal view nears the one for aiming, which stays the title's.
+/// The step of [`Target::FieldOfView`] that is the title's own view, left as it is (78.7 degrees to be exact).
+pub const OWN_VIEW: f64 = 80.0;
+/// Narrower than 70 the view on foot would come close to the one of aiming.
 const FIELD_OF_VIEW: &[Choice] = &[
-    c("90%", 0.90),
-    c("95%", 0.95),
-    c("100%", 1.0),
-    c("105%", 1.05),
-    c("110%", 1.10),
-    c("115%", 1.15),
-    c("120%", 1.20),
-    c("125%", 1.25),
-    c("130%", 1.30),
+    c("70", 70.0),
+    c("75", 75.0),
+    c("80", OWN_VIEW),
+    c("85", 85.0),
+    c("90", 90.0),
+    c("95", 95.0),
+    c("100", 100.0),
+    c("105", 105.0),
 ];
 /// Off, and each rate from 15 to 60.
 const REAL_FRAME_CAP: &[Choice] = {
@@ -540,7 +544,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR makes one, MVFG up to three). With the frame generator mvfg also any step from 1.1x; with mvfg, and fsr where it runs as version 3.1.6, also auto 30, 40 or 60: as many as it takes for that many pictures a second. Motion looks smoother, but the controls answer later. Needs DLSS or FSR upscaling.",
+        about: "Adds frames for smoother motion but delays controls. Auto 30, 40 or 60 aims for that many fps. 1.1x to 4x multiplies the game’s frame rate. Auto needs MVFG or FSR 3.1.6, the steps between 2x, 3x and 4x need MVFG. Use DLSS, FSR or XeSS upscaling. Choose XeSS frame generation in the launcher.",
         target: Target::FrameGeneration,
         // Pictures to each frame, or from 10 up the pictures a second to reach
         // (`larp_gpu::dlssfg::ask_rate`). In the order of the F10 menu's slider.
@@ -656,7 +660,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "field_of_view",
         page: Page::Picture,
         label: "Field of view",
-        about: "How much of the world you see to the left and right in third person, on foot and in a vehicle. 100% is the game's own view (about 79 degrees across at 16:9 on foot), 115% about 91, 130% about 102. Cutscenes, aiming, scopes and first person stay as they are. A wider view draws more and costs frame rate. Not yet confirmed in game. Game build 1.0.2.1 only.",
+        about: "How wide you see in third person, on foot and in a vehicle: degrees across on a 16:9 screen, on foot. 80 is the game's own view. Cutscenes, aiming, scopes and first person stay as they are. A wider view draws more and costs frame rate. Not yet confirmed in game. Game build 1.0.2.1 only.",
         target: Target::FieldOfView,
         choices: FIELD_OF_VIEW,
         when: When::Now,
@@ -686,7 +690,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "lighting",
         page: Page::Picture,
         label: "Lighting",
-        about: "normal is the game's own ray-traced light, worked out by shaders on cards without ray tracing. simple is a flat, even light that takes much less time and memory of the card: for cards with little memory. With nothing chosen a card with 6 GB or less of its own memory starts with simple, any other with normal.",
+        about: "normal is the game's own ray-traced light; cards without ray tracing work it out with shaders, which takes more of their time. simple is a flat, even light that is faster and takes much less memory of the card. With nothing chosen a card with 6 GB or less of its own memory starts with simple, any other with normal.",
         target: Target::Lighting,
         // (`normal` is the default light chosen by the player, whatever the card; `default` leaves it to the card.)
         choices: &[c("normal", 0.0), c("simple", 1.0)],
@@ -866,7 +870,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("water_quality", "Water quality", "How detailed the sea, rivers and pools look overall. It only matters when water is in view.", 0x4dc, Kind::I32, QUALITY, When::Now),
     untested("async_compute_enabled", "Asynchronous compute", "Lets the title run work on its asynchronous compute queue.", 0x4f0, Kind::Bool, SWITCH, When::Now),
     untested("alpha_transmission", "Glass blur", "Quality of the blur behind glass, and how large a pane must be on screen to have it.", 0x4f4, Kind::I32, QUALITY, When::Now),
-    untested("bvh_quality", "Ray-tracing structure quality", "Quality of the ray-tracing structures.", 0x4f8, Kind::I32, QUALITY, When::Now),
+    untested("bvh_quality", "Ray-tracing structure quality", "Controls how the game groups objects to check what a ray hits.", 0x4f8, Kind::I32, QUALITY, When::Now),
     untested("damage_models_enabled", "Damage models", "Damage models of vehicles and objects.", 0x4fc, Kind::Bool, SWITCH, When::Now),
     untested("decal_quality", "Decal quality", "How detailed marks on surfaces look, such as bullet holes and dirt.", 0x500, Kind::I32, QUALITY, When::Now),
     untested("decoration_resolution_shift", "Decoration texture shift", "Resolution of decoration textures, as a power-of-two shift down.", 0x504, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0)], When::Reset),
@@ -1112,11 +1116,17 @@ mod table_tests {
         );
 
         // The world-load scales rise step by step and pass through 100% = the title's own.
-        for key in ["draw_scale", "crowd_density", "traffic_density", "field_of_view"] {
+        for key in ["draw_scale", "crowd_density", "traffic_density"] {
             let choices = setting(key).choices;
             assert!(choices.windows(2).all(|w| w[0].value < w[1].value), "{key}");
             let full = choices.iter().find(|c| c.text == "100%").expect("100% is offered");
             assert_eq!(full.value, 1.0, "{key}");
         }
+        // The view's width: from 70 degrees in steps of 5, the title's own among them.
+        let view = setting("field_of_view");
+        assert_eq!(view.choices.iter().map(|c| c.value).collect::<Vec<_>>(), (14..=21).map(|n| f64::from(n) * 5.0).collect::<Vec<_>>());
+        assert!(view.choices.iter().all(|c| c.text == c.value.to_string()));
+        assert_eq!(view.target.layer_default(), Some("80"));
+        assert_eq!(OWN_VIEW, 80.0);
     }
 }

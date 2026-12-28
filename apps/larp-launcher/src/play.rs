@@ -665,7 +665,7 @@ pub fn menu_choices(s: &Settings, layer: Option<&Layer>) -> (Values, Values) {
     file.push(("darner_mouse", if s.get("keyboard") == "darner" { "on" } else { "off" }.into()));
     // The default as no choice, so that nothing of the launcher's fixes the F10 row.
     file.push(("shader_notice", match s.get("shader_notice") { v @ ("off" | "always") => v, _ => "default" }.into()));
-    // The same for the light: `default` leaves it to the card's memory, `normal` is the game's ray light chosen.
+    // The same for the light: `default` leaves it to the card's memory, `normal` is the ray-traced light chosen.
     file.push(("lighting", match s.get("simple_light") { "on" => "simple", "never" => "normal", _ => "default" }.into()));
     file.push(("borderless", if s.get("window_mode") == "windowed" { "off" } else { "on" }.into()));
     menu.push(("prompts", s.get("prompts").into()));

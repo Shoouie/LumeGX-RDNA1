@@ -1093,4 +1093,23 @@ mod tests {
                     uint i = hit ? q.CommittedInstanceIndex() : 0u;\n";
         assert_eq!(unguarded(&uncommented(code)), [2, 12, 13]);
     }
+
+    /// The ray-traced lamp shadows (07c93bfb77fecebb) keep a tile's flags in one texel from picture to
+    /// picture, and two host waves share a tile: it is read once, and stored once by thread 0 behind a
+    /// barrier that waits for both and orders the views.
+    #[test]
+    fn a_tiles_flags_are_stored_once_behind_both_halves_reads() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../shaders/replace/07c93bfb77fecebb.compute.hlsl");
+        let code = uncommented(&std::fs::read_to_string(path).unwrap());
+        let lines: Vec<&str> = code.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        // (the texel's view is the table's dword at `_254`, written out or named)
+        let mut names = vec!["_254".to_owned()];
+        names.extend(lines.iter().filter(|l| l.starts_with("uint ") && l.contains("(_254 >>")).map(|l| l[5..].split(' ').next().unwrap().to_owned()));
+        let texel = |l: &str| l.contains("[uint2(_274, _275)]") && names.iter().any(|n| super::tests::names(l).any(|w| w == n));
+        let at: Vec<usize> = (0..lines.len()).filter(|&i| texel(lines[i])).collect();
+        let [read, store] = at[..] else { panic!("the flags' texel is used in {} lines", at.len()) };
+        assert!(lines[read].starts_with("float4 ") && lines[store].starts_with("heap_rwtex2d_float("));
+        let barrier = (read..store).rfind(|&i| lines[i].contains("BarrierWithGroupSync")).expect("a barrier");
+        assert_eq!(lines[barrier..barrier + 3], ["AllMemoryBarrierWithGroupSync();", "if (0u == ((_115 << 3u) + _110))", "{"]);
+    }
 }

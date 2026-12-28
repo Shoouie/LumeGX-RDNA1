@@ -341,7 +341,7 @@
                 float gD = KPI * dterm;
                 if ((gl.fl & 3u) == 1u) {
                     Raw gfr = raw_view(ta, A_FRAME);
-                    bool sel = false;
+                    bool sel = true; // (a light without a profile takes the second start too: 0x7850-0x788c)
                     const uint prof = (r10.x >> 9) & 0x1ffu;
                     if (prof != 0x1ffu) sel = ((ld1(cb_view(ta, 0x000u), prof * 0x88u) >> 5) & 1u) != 0u;
                     const float fs = ldf(gfr, sel ? 0x660u : 0x65cu);

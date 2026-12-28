@@ -39,6 +39,7 @@ pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
     input_with_state, is_open,
 };
+pub(crate) use file::inline_comment;
 #[cfg(test)]
 pub(crate) use menu::{SWALLOW_MAX, Swallow};
 

@@ -37,7 +37,13 @@ cbuffer Constants : register(b0)
     float4 camAt[3];   // passes 2 and 3: B's to that at time t; pass 6: that at time t to B's. The camera turns about
                        // something (the player), so the way between is an arc
     float4 camOld[3];  // F_OLDER: A's to that of the frame before A
+    uint bars;      // the title's black bars: rows at the top, and as many at the bottom, of A (the low half) and of B
 };
+// What lies under a bar is no part of the picture, though the depth and the motion go on there: a sample that lands there
+// takes the picture's nearest row, and such a frame does not show the place.
+uint barA() { return bars & 0xFFFFu; }
+uint barB() { return bars >> 16; }
+bool under(uint bar, int y) { return y < int(bar) || y >= int(osz.y - bar); }
 
 // flags
 #define F_DEPTH_INVERTED 1u
@@ -694,22 +700,30 @@ float3 pq_decode(float3 e)
     return pow(max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578) * (10000.0 / 80.0);
 }
 float4 enc(float4 c) { return HDR ? float4(pq_encode(c.rgb) * 255.0, c.a) : c * 255.0; }
-float4 fetch(Texture2D<float4> s, int2 q) { return enc(s.Load(int3(clamp(q, int2(0, 0), int2(osz) - 1), 0))); }
-float4 bilinear(Texture2D<float4> s, float2 q) { return enc(s.SampleLevel(linearClamp, q / float2(osz), 0.0)); }
+float4 fetch(Texture2D<float4> s, uint bar, int2 q) { return enc(s.Load(int3(clamp(q, int2(0, bar), int2(osz.x, osz.y - bar) - 1), 0))); }
+float in_rows(uint bar, float y) { return bar != 0u ? clamp(y, float(bar) + 0.5, float(osz.y - bar) - 0.5) : y; }
+float4 bilinear(Texture2D<float4> s, uint bar, float2 q) { return enc(s.SampleLevel(linearClamp, float2(q.x, in_rows(bar, q.y)) / float2(osz), 0.0)); }
 // A sample as sharp as the picture (Catmull-Rom, five taps of the sampler: its corners weigh next to nothing): with plain bilinear ones the generated
 // frames are softer than the title's between them, which flickers on all fine detail in motion. Not of a linear picture:
 // beside a light many times as bright as white it would leave a dark ring.
-float4 sharp(Texture2D<float4> s, float2 q)
+float4 sharp(Texture2D<float4> s, uint bar, float2 q)
 {
+    q.y = in_rows(bar, q.y);
     if (HDR || (flags & F_NOSHARP) != 0u)
-        return bilinear(s, q);
+        return bilinear(s, bar, q);
     const float2 c = floor(q - 0.5) + 0.5, f = q - c;
     const float2 g = 1.0 - f;
     const float SH = 0.65; // (0.5: Catmull-Rom; more is sharper)
     const float2 w0 = -SH * f * g * g, w3 = -SH * g * f * f;
     const float2 w2 = f * (SH + f * (3.0 - 2.0 * SH + (SH - 2.0) * f)), w12 = 1.0 - w0 - w3;
     const float2 size = 1.0 / float2(osz);
-    const float2 lo = (c - 1.0) * size, mid = (c + w2 / w12) * size, hi = (c + 2.0) * size;
+    float2 lo = c - 1.0, mid = c + w2 / w12, hi = c + 2.0;
+    lo.y = in_rows(bar, lo.y);
+    mid.y = in_rows(bar, mid.y);
+    hi.y = in_rows(bar, hi.y);
+    lo *= size;
+    mid *= size;
+    hi *= size;
     const float4 a = s.SampleLevel(linearClamp, mid, 0.0) * (w12.x * w12.y)
         + s.SampleLevel(linearClamp, float2(lo.x, mid.y), 0.0) * (w0.x * w12.y)
         + s.SampleLevel(linearClamp, float2(hi.x, mid.y), 0.0) * (w3.x * w12.y)
@@ -730,8 +744,8 @@ groupshared uint least_[3], most_[3], alike;
     if (i == 0u)
         alike = 0u;
     GroupMemoryBarrierWithGroupSync();
-    const float3 a = fetch(frameA, int2(id.xy)).rgb;
-    [branch] if (all(id.xy < osz) && most(abs(a - fetch(frameB, int2(id.xy)).rgb)) < 2.5)
+    const float3 a = fetch(frameA, barA(), int2(id.xy)).rgb;
+    [branch] if (all(id.xy < osz) && !under(max(barA(), barB()), int(id.y)) && most(abs(a - fetch(frameB, barB(), int2(id.xy)).rgb)) < 2.5)
     {
         InterlockedAdd(alike, 1u);
         [unroll] for (uint k = 0u; k < 3u; ++k)
@@ -775,19 +789,21 @@ bool is_text(int2 p, float3 darkest, float3 brightest)
 {
     const int reach = max(int(osz.y) / 180, 3);
     const bool plain = (flags & F_NOSTILL) != 0u;
-    const float3 a0 = fetch(frameA, p).rgb;
+    [branch] if (under(max(barA(), barB()), p.y))
+        return false;
+    const float3 a0 = fetch(frameA, barA(), p).rgb;
     [branch] if (!plain && max(most(brightest - a0), most(a0 - darkest)) <= 80.0)
         return false;
-    [branch] if (most(abs(a0 - fetch(frameB, p).rgb)) >= 2.5)
+    [branch] if (most(abs(a0 - fetch(frameB, barB(), p).rgb)) >= 2.5)
         return false;
     bool edge = plain;
     [loop] for (int e = 0; e < 16 && !edge; ++e)
     {
         const int2 d = int2(e & 1, (e >> 1) & 1) * 2 - 1;
         const int2 n = p + ((e & 4) != 0 ? d * reach : (e & 1) != 0 ? int2(d.y * reach, 0) : int2(0, d.y * reach)) / ((e & 8) != 0 ? 2 : 1);
-        const float3 an = fetch(frameA, n).rgb;
+        const float3 an = fetch(frameA, barA(), n).rgb;
         [branch] if (most(abs(an - a0)) > 80.0)
-            edge = most(abs(an - fetch(frameB, n).rgb)) < 2.5;
+            edge = most(abs(an - fetch(frameB, barB(), n).rgb)) < 2.5;
     }
     if (!edge)
         return false;
@@ -795,7 +811,7 @@ bool is_text(int2 p, float3 darkest, float3 brightest)
     for (int k = 0; k < 4; ++k)
     {
         const int2 n = p + (k == 0 ? int2(2, 0) : k == 1 ? int2(-2, 0) : k == 2 ? int2(0, 2) : int2(0, -2));
-        ns += most(abs(fetch(frameA, n).rgb - fetch(frameB, n).rgb)) < 2.5 ? 1 : 0;
+        ns += most(abs(fetch(frameA, barA(), n).rgb - fetch(frameB, barB(), n).rgb)) < 2.5 ? 1 : 0;
     }
     return ns >= (plain ? 3 : 2);
 }
@@ -826,10 +842,10 @@ bool is_text(int2 p, float3 darkest, float3 brightest)
     {
         const float2 q = float2(id.xy * 8u) + float(k) * 4.0 + 2.0;
         const float2 uA = q * float2(rszA) / float2(osz), uB = q * float2(rsz) / float2(osz);
-        if (stands(uA, rzA(texA(uA))))
-            a += float4(bilinear(frameA, q).rgb, 1.0);
-        if (dil[clamp(texB(uB), int2(0, 0), int2(rsz) - 1)].w < 0.0)
-            b += float4(bilinear(frameB, q).rgb, 1.0);
+        if (!under(barA(), int(q.y)) && stands(uA, rzA(texA(uA))))
+            a += float4(bilinear(frameA, barA(), q).rgb, 1.0);
+        if (!under(barB(), int(q.y)) && dil[clamp(texB(uB), int2(0, 0), int2(rsz) - 1)].w < 0.0)
+            b += float4(bilinear(frameB, barB(), q).rgb, 1.0);
     }
     const uint3 a_ = uint3(clamp(a.rgb / max(a.w, 1.0) * 4.0 + 0.5, 0.0, 1023.0)), b_ = uint3(clamp(b.rgb / max(b.w, 1.0) * 4.0 + 0.5, 0.0, 1023.0));
     keys[bright(id.xy)] = a_.r | a_.g << 10 | a_.b << 20 | (a.w > 0.0 ? 1u : 0u) << 30;
@@ -851,14 +867,14 @@ bool on_text(float2 q)
     const int2 c = int2(floor(q - 0.5));
     return text_at(c) || text_at(c + int2(1, 0)) || text_at(c + int2(0, 1)) || text_at(c + 1);
 }
-float3 lp5(Texture2D<float4> s, float2 q)
+float3 lp5(Texture2D<float4> s, uint bar, float2 q)
 {
     const int2 c = int2(q);
     float3 a = float3(0.0, 0.0, 0.0);
     for (int k = 0; k < 5; ++k)
     {
         const int2 off = k == 0 ? int2(0, 0) : int2((k & 1) != 0 ? 8 : -8, k > 2 ? 8 : -8);
-        a += fetch(s, c + off).rgb;
+        a += fetch(s, bar, c + off).rgb;
     }
     return a / 5.0;
 }
@@ -957,7 +973,7 @@ bool stands_in_b(float2 u) { return dil[clamp(texB(u), int2(0, 0), int2(rsz) - 1
 float4 there_at(float2 u, float rz, float2 sc, float2 scA)
 {
     const float4 v = lvl[0][int2(floor(u))];
-    return v.w == -FROM_A ? sharp(frameA, by_camera(cam, u, rz, rsz, rszA).xy * scA) : sharp(frameB, by_camera(camAt, u, rz, rsz, rsz).xy * sc);
+    return v.w == -FROM_A ? sharp(frameA, barA(), by_camera(cam, u, rz, rsz, rszA).xy * scA) : sharp(frameB, barB(), by_camera(camAt, u, rz, rsz, rsz).xy * sc);
 }
 #if PASS == 10
 // The shadow of the car one drives keeps its place on the screen, and so do dark corners of the picture, while the ground
@@ -1014,6 +1030,12 @@ uint brighter_by(float4 there, float loose, float4 A0, float4 B0, float same)
 // False: it needs more work than most, and REST makes it.
 bool made(int2 p)
 {
+    // The bars are those of the title's newer picture, as its interface over it is.
+    if (under(barB(), p.y))
+    {
+        outImg[p] = shown.Load(int3(p, 0));
+        return true;
+    }
     // (After a turn so hard that the frames have nothing in common any picture between them is a flash of pieces.)
     if ((flags & F_SHOW_B) != 0u || (flags & F_CAMERA) != 0u && keys[rsz.x * rsz.y] == 2u)
     {
@@ -1283,12 +1305,13 @@ bool made(int2 p)
     }
     const float2 m = v.xy * sc;
     const float2 lim = float2(osz);
+    const float2 loA = float2(0.0, barA()), hiA = lim - loA, loB = float2(0.0, barB()), hiB = lim - loB;
     // (What came from B's last row may land a trace past it: that is its edge, not outside. A stood in for it, with the car
     // before the road, a bright line behind it.)
-    if (!hole && all(abs(qB - 0.5 * lim) < 0.5 * lim + 1.5))
-        qB = clamp(qB, 0.5, lim - 0.5);
-    const bool inA = all(qA >= float2(0.0, 0.0)) && all(qA < lim);
-    const bool inB = all(qB >= float2(0.0, 0.0)) && all(qB < lim);
+    if (!hole && all(abs(qB - 0.5 * lim) < 0.5 * (hiB - loB) + 1.5))
+        qB = clamp(qB, loB + 0.5, hiB - 0.5);
+    const bool inA = all(qA >= loA) && all(qA < hiA);
+    const bool inB = all(qB >= loB) && all(qB < hiB);
     bool visA = inA;
     float softA = 1.0; // A's share, lowered step by step as A's own motion disagrees (a hard switch showed as outlines)
     float2 mA_land = float2(1e4, 1e4); // A's own motion where the A sample lands (unknown: huge)
@@ -1382,7 +1405,7 @@ bool made(int2 p)
     }
     // near the edge of the frame a sample fades out, so the line where one frame stops having the scene does not show
     const float few = (flags & F_NOCORE) == 0u ? 16.0 : 48.0;
-    const float inwardA = min(min(qA.x, lim.x - qA.x), min(qA.y, lim.y - qA.y)), inwardB = min(min(qB.x, lim.x - qB.x), min(qB.y, lim.y - qB.y));
+    const float inwardA = min(min(qA.x, lim.x - qA.x), min(qA.y - loA.y, hiA.y - qA.y)), inwardB = min(min(qB.x, lim.x - qB.x), min(qB.y - loB.y, hiB.y - qB.y));
     const float fA = saturate(inwardA / few), fB = saturate(inwardB / few);
     const float shA = visA ? (1.0 - t) * softA * max(fA, 0.02) : 0.0;
     const float shB = visB ? t * max(fB, 0.02) : 0.0;
@@ -1393,9 +1416,9 @@ bool made(int2 p)
     const bool both = visA && visB;
     float4 cA = float4(0.0, 0.0, 0.0, 0.0), cB = cA;
     [branch] if (both || wA > 0.0)
-        cA = sharp(frameA, qA - awayA);
+        cA = sharp(frameA, barA(), qA - awayA);
     [branch] if (both || wA < 1.0)
-        cB = sharp(frameB, qB - awayB);
+        cB = sharp(frameB, barB(), qB - awayB);
     // (Where a shadow has gone on over what stands still, both mixed are two faint shadows: there the nearer frame alone.)
     const float one_ = both && exact ? saturate(most(abs(cA.rgb - cB.rgb)) / 48.0 - 1.0) : 0.0;
     const float wO = lerp(wA, saturate(wA * 8.0 - 3.5), one_);
@@ -1453,7 +1476,7 @@ bool made(int2 p)
                     {
                         const float share = 1.0 / float(i >> 1);
                         found = left ? float2(share, found.y) : float2(found.x, share);
-                        sum += share * (w.w == FROM_A ? sharp(frameA, (u + t * w.xy) * scA) : sharp(frameB, (u - (1.0 - t) * w.xy) * sc));
+                        sum += share * (w.w == FROM_A ? sharp(frameA, barA(), (u + t * w.xy) * scA) : sharp(frameB, barB(), (u - (1.0 - t) * w.xy) * sc));
                     }
                 }
             }
@@ -1467,7 +1490,7 @@ bool made(int2 p)
     if (filled) {}
     else if (same_ground)
     {
-        o = fetch(frameB, p);
+        o = fetch(frameB, barB(), p);
         filled = true;
     }
     else [branch] if (none && knows && !visA && !visB)
@@ -1489,7 +1512,8 @@ bool made(int2 p)
     }
     [branch] if (slid > 0.0 && (any(awayA != 0.0) || any(awayB != 0.0)))
         o = lerp(o, there_at(back_at, back_z, sc, scA), 0.35 * slid);
-    const float4 a0 = fetch(frameA, p), b0 = fetch(frameB, p);
+    // (Where a bar has just gone from, A shows nothing.)
+    const float4 b0 = fetch(frameB, barB(), p), a0 = under(barA(), p.y) ? b0 : fetch(frameA, barA(), p);
     const float3 dd = abs(a0.rgb - b0.rgb);
     const float du = max(dd.r, max(dd.g, dd.b));
     // Hidden in both frames (road seen between two legs in a turn): what is in front of it there is no picture of it. The
@@ -1540,7 +1564,7 @@ bool made(int2 p)
 #ifndef REST
             return false;
 #endif
-            const float3 A0 = lp5(frameA, float2(p)), B0 = lp5(frameB, float2(p)), A1 = lp5(frameA, from), B1 = lp5(frameB, from);
+            const float3 A0 = lp5(frameA, barA(), float2(p)), B0 = lp5(frameB, barB(), float2(p)), A1 = lp5(frameA, barA(), from), B1 = lp5(frameB, barB(), from);
             const float3 mine = visA ? A1 : B1;
             const float off = min(most(abs(mine - A0)), most(abs(mine - B0))) - max(most(abs(A0 - B0)), most(abs(A1 - B1)));
             [branch] if (off > 10.0 && lies(visA ? qA / scA : here))
@@ -1580,7 +1604,7 @@ bool made(int2 p)
                 if (!want && (flags & F_NOCORE) == 0u)
                 {
                     const float2 u = c - (1.0 - t) * mBq * sc;
-                    want = !(all(u >= float2(0.0, 0.0)) && all(u < lim));
+                    want = !(all(u >= loB) && all(u < hiB));
                 }
             }
         }
@@ -1594,7 +1618,7 @@ bool made(int2 p)
 #endif
         [branch] if (want)
         {
-            const float3 A0 = lp5(frameA, float2(p)), B0 = lp5(frameB, float2(p));
+            const float3 A0 = lp5(frameA, barA(), float2(p)), B0 = lp5(frameB, barB(), float2(p));
             const float3 d0 = abs(A0 - B0);
             float kst = kdis * (1.0 - saturate((most(d0) - (told ? 2.0 : 6.0)) / (told ? 3.0 : 6.0)));
             // An outline differs too, but only there, not what is around it; and what comes from A alone may be right.
@@ -1605,15 +1629,15 @@ bool made(int2 p)
                     return false;
 #endif
                 const bool fromB = !(visA && visB) && wA < 0.5;
-                const float3 other = visA && visB ? lp5(frameB, qB) : fromB ? B0 : A0;
-                const float3 mine = fromB ? lp5(frameB, qB) : lp5(frameA, qA);
+                const float3 other = visA && visB ? lp5(frameB, barB(), qB) : fromB ? B0 : A0;
+                const float3 mine = fromB ? lp5(frameB, barB(), qB) : lp5(frameA, barA(), qA);
                 // (A line painted on the road is brighter than the road on both sides of it; that is no sunlight beside a shadow.)
 #ifdef REST
                 if (told)
                 {
                     const float wide = float(osz.y) / 720.0 * 24.0;
-                    const float3 l = lp5(frameA, qA - float2(wide, 0.0)), r_ = lp5(frameA, qA + float2(wide, 0.0));
-                    const float3 l2 = lp5(frameA, qA - float2(wide * 2.0, 0.0)), r2 = lp5(frameA, qA + float2(wide * 2.0, 0.0));
+                    const float3 l = lp5(frameA, barA(), qA - float2(wide, 0.0)), r_ = lp5(frameA, barA(), qA + float2(wide, 0.0));
+                    const float3 l2 = lp5(frameA, barA(), qA - float2(wide * 2.0, 0.0)), r2 = lp5(frameA, barA(), qA + float2(wide * 2.0, 0.0));
                     kst *= 1.0 - saturate((dot(mine, 1.0) - max(min(dot(l, 1.0), dot(l2, 1.0)), min(dot(r_, 1.0), dot(r2, 1.0))) - 24.0) / 24.0);
                 }
 #endif
@@ -1625,7 +1649,7 @@ bool made(int2 p)
                 o.rgb = lerp(o.rgb, a0.rgb * (1.0 - t) + b0.rgb * t, kst);
             else if (kst > 0.0)
             {
-                const float3 Aw = lp5(frameA, qA), Bw = lp5(frameB, qB);
+                const float3 Aw = lp5(frameA, barA(), qA), Bw = lp5(frameB, barB(), qB);
                 o.rgb = clamp(o.rgb + kst * ((A0 * (1.0 - t) + B0 * t) - (Aw * wA + Bw * (1.0 - wA))), 0.0, 255.0);
             }
         }
@@ -1656,11 +1680,11 @@ bool made(int2 p)
             const float zg = none && ground >= 0.0 ? meters(ground) : zP;
             const float2 deep = float2(meters(rzA(texA(pA))), meters(rzB(texB(pB))));
             const bool gA = abs(deep.x - zg) < 0.25 * zg && stands(pA, rzA(texA(pA))), gB = abs(deep.y - zg) < 0.25 * zg && stands_in_b(pB);
-            const float3 sA = lp5(frameA, pA * scA), sB = lp5(frameB, pB * sc);
+            const float3 sA = lp5(frameA, barA(), pA * scA), sB = lp5(frameB, barB(), pB * sc);
             const float off = abs(dot(o.rgb, 1.0) - dot(gA && gB ? lerp(sA, sB, t) : gA ? sA : sB, 1.0));
             const float alike = gA && gB ? saturate(2.0 - most(abs(sA - sB)) / 20.0) : 1.0;
             if (gA || gB)
-                o.rgb = lerp(o.rgb, (gA && gB ? sharp(frameA, pA * scA) * (1.0 - t) + sharp(frameB, pB * sc) * t : gA ? sharp(frameA, pA * scA) : sharp(frameB, pB * sc)).rgb, alike * saturate(off / 20.0));
+                o.rgb = lerp(o.rgb, (gA && gB ? sharp(frameA, barA(), pA * scA) * (1.0 - t) + sharp(frameB, barB(), pB * sc) * t : gA ? sharp(frameA, barA(), pA * scA) : sharp(frameB, barB(), pB * sc)).rgb, alike * saturate(off / 20.0));
         }
     }
 #endif

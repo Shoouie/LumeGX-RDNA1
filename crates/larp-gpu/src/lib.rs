@@ -135,6 +135,7 @@ mod fsrfg;
 mod helixfg;
 mod fgcar;
 mod fgaside;
+mod fgbars;
 mod fgclock;
 mod fgcommit;
 mod fgdrain;

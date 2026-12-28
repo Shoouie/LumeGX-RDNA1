@@ -10725,6 +10725,8 @@ impl State {
     /// colour target without depth: if the target is one the title
     /// presents, the draw is told there, where the colour without the
     /// interface is copied in front of the title's interface composite.
+    /// The scene's own composite tells where the title's bars are
+    /// (`crate::fgbars`).
     /// `triangle`: one triangle, one instance (the composite's shape).
     /// Only copies and barriers are recorded; the target is moved back to
     /// a render target by the draw's own preparation.
@@ -10741,7 +10743,12 @@ impl State {
         if p.compute || p.mesh {
             return;
         }
-        crate::hudless::before_target_draw(list, target as This, p, triangle);
+        if triangle && crate::fgbars::wanted() {
+            crate::fgbars::drawn(list, target as This, p, self.scissors.first());
+        }
+        if crate::hudless::wanted() {
+            crate::hudless::before_target_draw(list, target as This, p, triangle);
+        }
     }
 
     pub(crate) fn draw(
@@ -10757,7 +10764,7 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        if crate::hudless::wanted() {
+        if crate::hudless::wanted() || crate::fgbars::wanted() {
             self.before_shown_target(list, vertices == 3 && instances == 1);
         }
         let ready = self.prepare(list, false);

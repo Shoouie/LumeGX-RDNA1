@@ -234,7 +234,9 @@ pub(crate) fn warm() {
         let made = [("overlay", crate::overlay::warm(host)), ("screen probes", crate::screenprobes::warm(&host.device)), ("ambient fill", crate::ambient::warm(&host.device))];
         // Last: the light not drawn, for a choice of it in the `F10` menu.
         crate::lighting::prepare();
-        let made: Vec<&str> = made.iter().filter(|(_, m)| *m).map(|(w, _)| *w).collect();
+        // Behind the light, which is not to wait for it: a present that needs it sooner has it made beside this.
+        let mvfg = ("MVFG", crate::mvfg::warm(&host.device));
+        let made: Vec<&str> = made.iter().chain([&mvfg]).filter(|(_, m)| *m).map(|(w, _)| *w).collect();
         tracing::info!(
             ms = began.elapsed().as_millis() as u64,
             made = ?made,

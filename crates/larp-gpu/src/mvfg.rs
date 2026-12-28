@@ -14,7 +14,9 @@
 //!
 //! The passes are recorded on [`crate::dlssfg`]'s list, with a root signature, pipelines and a shader-visible heap of
 //! their own; the shaders are compiled by `D3DCompile` when the first context is made (`crate::host::compile`,
-//! cs_5_1). A failure there makes no context, and [`crate::dlssfg`] says why.
+//! cs_5_1). A failure there makes no context, and [`crate::dlssfg`] says why. That took 5 to 40 s in players' logs the
+//! first time, inside the title's present: they are made at the start where MVFG is the player's choice ([`warm`]), and
+//! on a thread of ours else ([`ready`]; `LARP_MVFG_MAKE_ASIDE=0`: in that present).
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -41,7 +43,7 @@ const SRVS: u32 = 7;
 const TABLES: u32 = 96;
 
 /// The constants' 32-bit values (`Constants` in the shader).
-const CONSTANTS: u32 = 60;
+const CONSTANTS: u32 = 61;
 /// What the keys' buffer holds behind the keys: whether the camera is told, B's and A's way to the time generated, and
 /// two words each for 8 x 8 blocks of A's texels, and 8 x 8 (twice) and 16 x 16 ones of the picture (`a_used` and on in
 /// the shader).
@@ -134,6 +136,8 @@ struct Constants {
     camera: Packed,
     camera_at: Packed,
     camera_older: Packed,
+    /// The rows of the title's bars, of the picture before in the low half and of this one.
+    bars: u32,
 }
 /// Of a matrix for row vectors the columns of x, y and w (z is not used; the root signature has room for just this).
 type Packed = [[f32; 4]; 3];
@@ -274,6 +278,9 @@ pub(crate) struct Frame<'a> {
     pub outputs: &'a [ID3D12Resource],
     /// Their moments, 0 the picture before and 1 this one; `None`: at even steps.
     pub phases: Option<&'a [f32]>,
+    /// The rows a black bar of the title's covers at the top of `picture`, and as many at the bottom ([`crate::fgbars`]);
+    /// 0: none.
+    pub bars: u32,
     pub size: [u32; 2],
     pub format: DXGI_FORMAT,
     /// The part of the depth and motion vectors in use, and the vectors' scale to its pixels.
@@ -309,9 +316,70 @@ unsafe impl Send for Shared {}
 // SAFETY: as above.
 unsafe impl Sync for Shared {}
 
+static SHARED: OnceLock<Result<Shared, String>> = OnceLock::new();
+
 fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
-    static SHARED: OnceLock<Result<Shared, String>> = OnceLock::new();
-    SHARED.get_or_init(|| Shared::new(device)).as_ref().map_err(Clone::clone)
+    SHARED.get_or_init(|| caught(|| Shared::new(device))).as_ref().map_err(Clone::clone)
+}
+
+/// What `make` gives; a panic in it is a failure like another, kept, not tried again in a present, and no crash of the game's.
+fn caught<T>(make: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    larp_core::caught::run(make).unwrap_or_else(|said| Err(format!("a panic as its passes were made: {said}")))
+}
+
+/// The passes for a picture that is a linear HDR one or not, made where they are not there yet.
+fn passes(device: &ID3D12Device, hdr: bool) -> Result<&'static Shared, String> {
+    let shared = shared(device)?;
+    if hdr {
+        let make = || (RESOLVE..PASSES).map(|pass| pipeline(device, &shared.root, pass, true)).collect();
+        shared.hdr.get_or_init(|| caught(make)).as_ref().map_err(Clone::clone)?;
+    }
+    Ok(shared)
+}
+
+/// Whether [`passes`] has nothing left to compile.
+fn settled(shared: Option<&Result<Shared, String>>, hdr: bool) -> bool {
+    match shared {
+        Some(Ok(shared)) => !hdr || shared.hdr.get().is_some(),
+        Some(Err(_)) => true,
+        None => false,
+    }
+}
+
+/// Makes the passes at the start where the player has chosen MVFG by name (`crate::ours::warm`): whether it did. Those of an
+/// HDR picture are left to its first context, as no picture is there yet to say so.
+pub(crate) fn warm(device: &ID3D12Device) -> bool {
+    crate::dlssfg::named_mvfg() && passes(device, false).is_ok()
+}
+
+/// Whether the passes are made on a thread of ours (`LARP_MVFG_MAKE_ASIDE`, `0`: in the present that first needs them).
+pub(crate) fn aside_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_MVFG_MAKE_ASIDE", "MVFG frame generation's passes made on a thread of their own")
+}
+
+/// Whether [`Context::make`] for pictures of `format` has nothing left to compile. If not, a thread of ours is at it,
+/// and this is asked again at the next present. The thread only compiles and makes pipelines: it touches no list and no
+/// queue. Where it could not run or did not come through, the answer is yes: [`Context::make`] does it, as without it.
+pub(crate) fn ready(format: DXGI_FORMAT) -> bool {
+    static ASIDE: crate::fgaside::Aside<bool, ()> = crate::fgaside::Aside::new();
+    let hdr = is_hdr(format);
+    settled(SHARED.get(), hdr)
+        || made_aside(&ASIDE, hdr, move || {
+            // Below the title's threads, as `crate::ours::warm`.
+            // SAFETY: a plain call on our own thread.
+            unsafe {
+                use windows::Win32::System::Threading::*;
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            // (A failure is kept, and told by `Context::make`.)
+            crate::host::host().map(|host| drop(passes(&host.device, hdr)))
+        })
+}
+
+/// Whether `make` has run on its thread, or could not; begun by the first call.
+fn made_aside(aside: &'static crate::fgaside::Aside<bool, ()>, hdr: bool, make: impl FnOnce() -> Option<()> + Send + 'static) -> bool {
+    matches!(aside.ask(hdr, make), crate::fgaside::Asked::Done(_))
 }
 
 fn pipeline(device: &ID3D12Device, root: &ID3D12RootSignature, pass: usize, hdr: bool) -> Result<ID3D12PipelineState, String> {
@@ -455,6 +523,8 @@ struct History {
     way: Option<Before>,
     /// Its picture is the one without the interface.
     bare: bool,
+    /// The rows of its bars.
+    bars: u32,
     valid: bool,
 }
 
@@ -554,11 +624,7 @@ impl Context {
     /// A context for pictures of `size` and `format`, from inputs of `render` at most.
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2]) -> Result<Context, String> {
         let host = crate::host::host().ok_or("no host device")?;
-        let shared = shared(&host.device)?;
-        if is_hdr(format) {
-            let make = || (RESOLVE..PASSES).map(|pass| pipeline(&host.device, &shared.root, pass, true)).collect();
-            shared.hdr.get_or_init(make).as_ref().map_err(Clone::clone)?;
-        }
+        passes(&host.device, is_hdr(format))?;
         let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         let state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dilated = make_resource(&texture_desc(render, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "the dilated motion")?;
@@ -608,6 +674,7 @@ impl Context {
                 camera: None,
                 way: None,
                 bare: false,
+                bars: 0,
                 valid: false,
             }),
             memory,
@@ -692,6 +759,7 @@ impl Context {
                 }
             }
         }
+        let bars = f.bars.min(f.size[1] / 4);
         let a_render = if show_b { f.render } else { history.render };
         let a_vectors_size = if show_b { f.vectors_size } else { history.vectors_size };
         let b_scale = render_motion_scale(f.vectors_scale, f.render, f.vectors_size);
@@ -715,6 +783,7 @@ impl Context {
             camera: camera.map_or_else(Default::default, |c| packed(&c[1])),
             camera_at: Default::default(),
             camera_older: history.camera.map_or_else(Default::default, |c| packed(&c)),
+            bars: (if show_b { bars } else { history.bars }) | bars << 16,
         };
 
         // The tables: one per generated frame, alike but for the output.
@@ -873,6 +942,7 @@ impl Context {
         history.camera = f.camera.filter(|_| !f.reset).map(|c| c[0]);
         history.way = before.filter(|_| !f.reset);
         history.bare = hudless.is_some();
+        history.bars = bars;
         history.valid = true;
         Ok(())
     }
@@ -884,6 +954,37 @@ mod scatter {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+
+    /// Frames go on while the passes are made, and `Context::make` is let through once they are, could not be, or their
+    /// thread did not come through.
+    #[test]
+    fn frames_go_on_while_the_passes_are_made() {
+        use std::time::{Duration, Instant};
+        let new = || -> &'static crate::fgaside::Aside<bool, ()> { Box::leak(Box::new(crate::fgaside::Aside::new())) };
+        let until = |aside| {
+            let start = Instant::now();
+            while !made_aside(aside, false, || panic!("begun again")) {
+                assert!(start.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let aside = new();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        assert!(!made_aside(aside, false, move || wait.recv().ok()));
+        assert!(!made_aside(aside, false, || panic!("begun again")));
+        go.send(()).unwrap();
+        until(aside);
+        let failing: [fn() -> Option<()>; 2] = [|| None, || panic!("in make")];
+        for fails in failing {
+            let aside = new();
+            assert!(!made_aside(aside, false, fails));
+            until(aside);
+        }
+        assert!(!settled(None, false) && !settled(None, true), "nothing made yet");
+        assert!(settled(Some(&Err(String::new())), true), "a failure is not tried again");
+        assert!(caught(|| -> Result<(), String> { panic!("in make") }).is_err());
+        assert_eq!(caught(|| Ok(7)), Ok(7));
+    }
 
     /// A turn about something in front of the camera, halfway: half the turn, on the arc. And what no camera makes is refused.
     #[test]
@@ -1359,6 +1460,7 @@ mod card {
                         // (The first frame may have none: only kept.)
                         outputs: if phases.is_some() && bar == 100 { &[] } else { &outputs },
                         phases,
+                        bars: 0,
                         size: [W, H],
                         format: color,
                         render: [W, H],
@@ -1413,5 +1515,215 @@ mod card {
                 assert!((start - want).abs() < 1.0 && (width - 32.0).abs() < 2.0, "{}x, picture {}", count + 1, k + 1);
             }
         }
+    }
+
+    /// A scene that goes up or down behind the title's bars, which stand, slide in, slide out or are not there: what is
+    /// generated has no piece of a bar in the scene, the right scene beside them, and the bars of the newer picture. Where
+    /// the generator is not told of the bars it brings pieces of them (as before, and as this shows).
+    #[test]
+    #[ignore = "requires D3D12, no title (LARP_WARP=1: the software device)"]
+    fn no_piece_of_a_bar_comes_into_the_scene() {
+        use super::*;
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        const W: u32 = 256;
+        const H: u32 = 288;
+        const PITCH: usize = 1024;
+        let host = crate::host::host().expect("a device");
+        let device = &host.device;
+        let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        let (color, deep, motion) = (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R16G16_FLOAT);
+        let buffer = |kind, state| {
+            let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: (PITCH * H as usize) as u64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation.
+            unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }.unwrap();
+            made.unwrap()
+        };
+        let texture = |format, flags, state| make_resource(&texture_desc([W, H], format, flags), state, "a test texture").unwrap();
+        let copy = |list: &ID3D12GraphicsCommandList, tex: &ID3D12Resource, buf: &ID3D12Resource, format, up: bool| {
+            // SAFETY: borrowed pointers, which the locations never release; live resources in copy states.
+            unsafe {
+                let t = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(tex),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let b = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(buf),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: format, Width: W, Height: H, Depth: 1, RowPitch: PITCH as u32 },
+                        },
+                    },
+                };
+                if up { list.CopyTextureRegion(&t, 0, 0, 0, &b, None) } else { list.CopyTextureRegion(&b, 0, 0, 0, &t, None) }
+            }
+        };
+        // SAFETY: plain creation of a queue, its fence and event.
+        let (queue, fence, event) = unsafe {
+            (
+                device.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap(),
+                device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).unwrap(),
+                CreateEventW(None, false, false, None).unwrap(),
+            )
+        };
+        let turn = std::cell::Cell::new(0u64);
+        let run = |record: &mut dyn FnMut(&ID3D12GraphicsCommandList)| {
+            turn.set(turn.get() + 1);
+            // SAFETY: a list recorded, closed, run and waited for before anything of it is let go.
+            unsafe {
+                let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).unwrap();
+                let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None).unwrap();
+                record(&list);
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(windows::core::Interface::cast(&list).unwrap())]);
+                queue.Signal(&fence, turn.get()).unwrap();
+                fence.SetEventOnCompletion(turn.get(), event).unwrap();
+                WaitForSingleObject(event, INFINITE);
+                device.GetDeviceRemovedReason().unwrap();
+            }
+        };
+        // The scene at a row of the world: smooth, nowhere near black.
+        let scene = |x: u32, row: f32| 140.0 + 50.0 * (row * 0.11).sin() + 25.0 * (x as f32 * 0.09).cos();
+        // A picture whose first row is the world's `from`, with bars of `bar` rows; in these the last bit is noise.
+        let pixel = |x: u32, y: u32, from: f32, bar: u32| {
+            if y < bar || y >= H - bar { u8::from((x * 7 + y * 13) % 4 == 0) } else { scene(x, from + y as f32).round() as u8 }
+        };
+        let down = |by: f32| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, by, 0.0, 1.0]];
+        let (mut digest, mut pieces, mut strips, mut fast) = (0u64, 0, 0, [0; 3]);
+        let (mut without, mut untold) = (std::collections::HashMap::new(), std::collections::HashMap::new());
+        for (was, is) in [(0u32, 0u32), (40, 40), (24, 40), (40, 24), (0, 20), (20, 0)] {
+            for (way, half) in [(40.0f32, [0x00u8, 0x51]), (-40.0, [0x00, 0xD1]), (120.0, [0x80, 0x57]), (-120.0, [0x80, 0xD7])] {
+                // A(p + m) = B(p): with m down the picture, what B shows A has further down.
+                let across = -2.0 * way / H as f32;
+                for camera in [None, Some([down(across), down(-across)])] {
+                    for (told, at) in [false, true].into_iter().flat_map(|told| [0.25f32, 0.5, 0.75].map(|at| (told, at))) {
+                        let context = Context::make([W, H], color, [W, H]).unwrap();
+                        let output = texture(color, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        let back = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+                        for (from, bar) in [(200.0f32, was), (200.0 + way, is)] {
+                            let made = [color, deep, motion].map(|f| (texture(f, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST), f));
+                            let ups = [0; 3].map(|_| buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ));
+                            let fill = |buf: &ID3D12Resource, texel: &dyn Fn(u32, u32) -> [u8; 4]| {
+                                let mut p = std::ptr::null_mut();
+                                // SAFETY: an upload buffer of H rows of PITCH bytes.
+                                unsafe {
+                                    buf.Map(0, None, Some(&mut p)).unwrap();
+                                    let bytes = std::slice::from_raw_parts_mut(p.cast::<u8>(), PITCH * H as usize);
+                                    for (i, out) in bytes.chunks_exact_mut(4).enumerate() {
+                                        out.copy_from_slice(&texel(i as u32 % W, i as u32 / W));
+                                    }
+                                    buf.Unmap(0, None);
+                                }
+                            };
+                            fill(&ups[0], &|x, y| { let v = pixel(x, y, from, bar); [v, v, v, 255] });
+                            fill(&ups[1], &|_, _| 0.1f32.to_le_bytes());
+                            fill(&ups[2], &|_, _| [0, 0, half[0], half[1]]);
+                            let mut retired = Vec::new();
+                            run(&mut |list| {
+                                for ((tex, format), up) in made.iter().zip(&ups) {
+                                    copy(list, tex, up, *format, true);
+                                    // SAFETY: an open list.
+                                    unsafe { list.ResourceBarrier(&[transition(tex, D3D12_RESOURCE_STATE_COPY_DEST, read)]) };
+                                }
+                                let frame = Frame {
+                                    depth: &made[1].0,
+                                    vectors: &made[2].0,
+                                    picture: &made[0].0,
+                                    hudless: None,
+                                    outputs: std::slice::from_ref(&output),
+                                    phases: Some(std::slice::from_ref(&at)),
+                                    bars: if told { bar } else { 0 },
+                                    size: [W, H],
+                                    format: color,
+                                    render: [W, H],
+                                    vectors_size: [W, H],
+                                    vectors_scale: [1.0, 1.0],
+                                    planes: [0.1, 1000.0],
+                                    depth_inverted: true,
+                                    jitter: [0.0, 0.0],
+                                    camera,
+                                    reset: false,
+                                };
+                                context.generate(list, &frame, &mut retired).unwrap();
+                                let (uav, source) = (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                                // SAFETY: an open list.
+                                unsafe { list.ResourceBarrier(&[transition(&output, uav, source)]) };
+                                copy(list, &output, &back, color, false);
+                                // SAFETY: as above.
+                                unsafe { list.ResourceBarrier(&[transition(&output, source, uav)]) };
+                            });
+                        }
+                        let mut p = std::ptr::null_mut();
+                        // SAFETY: a readback buffer of H rows, its copy done.
+                        let out: Vec<u8> = unsafe {
+                            back.Map(0, None, Some(&mut p)).unwrap();
+                            std::slice::from_raw_parts(p.cast::<u8>(), PITCH * H as usize).iter().step_by(4).copied().collect()
+                        };
+                        if !told {
+                            digest = out.iter().fold(digest, |h, &v| (h ^ u64::from(v)).wrapping_mul(0x100_0000_01b3));
+                        }
+                        let rows = is..H - is;
+                        let black: Vec<u32> = rows.clone().filter(|&y| (0..W).any(|x| out[(y * W + x) as usize] < 30)).collect();
+                        // (Where one of the two shows the place, and not within the 16 rows beside its edge or bar, that count less.)
+                        let shows = |y: u32| {
+                            let within = |y: f32, bar: u32| y > bar as f32 + 17.0 && y < (H - bar) as f32 - 17.0;
+                            within(y as f32 + at * way, was) || within(y as f32 - (1.0 - at) * way, is)
+                        };
+                        let (all, wrong) = rows.clone().filter(|&y| shows(y)).flat_map(|y| (0..W).map(move |x| (x, y))).fold((0u32, 0u32), |n, (x, y)| {
+                            let off = (f32::from(out[(y * W + x) as usize]) - scene(x, 200.0 + at * way + y as f32)).abs();
+                            (n.0 + 1, n.1 + u32::from(off > 12.0))
+                        });
+                        let off = 100.0 * wrong as f32 / all.max(1) as f32;
+                        println!(
+                            "bars {was} to {is}, {way} rows, at {at}, camera {}, told {told}: {} rows with black in the scene{}, {off:.1} % of it wrong",
+                            camera.is_some(), black.len(), black.first().zip(black.last()).map(|(a, b)| format!(" ({a} to {b})")).unwrap_or_default()
+                        );
+                        if !told {
+                            untold.insert((way as i32, (at * 4.0) as u32, camera.is_some()), off);
+                        }
+                        if !told && (was, is) != (0, 0) {
+                            pieces += usize::from(!black.is_empty());
+                            // (Apart from both bars: a strip across the scene.)
+                            strips += usize::from(black.first().is_some_and(|&y| y > is + 8) && black.last().is_some_and(|&y| y + 8 < H - is));
+                        }
+                        if told {
+                            assert!(black.is_empty(), "black in the scene");
+                            // As right as without bars. (Not asked at 120 rows, where it is wrong beside the picture's own edge
+                            // too: there it is only counted where it is worse than without word of the bars.)
+                            let case = (way as i32, (at * 4.0) as u32, camera.is_some());
+                            let open = *without.entry(case).or_insert(off);
+                            assert!(way.abs() > 100.0 || off < open + 1.0, "another scene than there is: {off:.1} % wrong, not {open:.1}");
+                            let before: f32 = untold[&case];
+                            fast[usize::from(off > before) + usize::from(off >= before)] += usize::from(way.abs() > 100.0 && (was, is) != (0, 0));
+                            if off > before {
+                                println!("  worse than without word of the bars: {off:.1} % for {before:.1}");
+                            }
+                            for y in (0..is).chain(H - is..H) {
+                                for x in 0..W {
+                                    assert_eq!(out[(y * W + x) as usize], pixel(x, y, 200.0 + way, is), "the bar at {x}, {y}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("at 120 rows, with word of the bars: better, the same, worse in {fast:?}");
+        println!("without word of the bars: {digest:016x}, black in {pieces}, a strip across the scene in {strips}");
+        assert!(pieces > strips && strips > 0, "nothing black without word of the bars: this shows nothing");
     }
 }

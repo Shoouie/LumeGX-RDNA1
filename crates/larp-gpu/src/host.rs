@@ -3346,6 +3346,8 @@ pub(crate) struct HostList {
     repeat: std::sync::atomic::AtomicU8,
     /// The hudless copy this list recorded (`crate::hudless`), taken at its submission.
     hudless: std::sync::atomic::AtomicU64,
+    /// The title's bars by the scene's composite in this list (`crate::fgbars`), likewise.
+    bars: AtomicU32,
     /// With [`fill_late`]: fills of this submission done on the card, in its
     /// prelude: the scratch chunk and the offset in it, the host copy and
     /// the offset in its buffer, the bytes.
@@ -8713,6 +8715,7 @@ impl Host {
                 card_reads: Mutex::default(),
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
+                bars: AtomicU32::new(0),
                 card_fills: Mutex::default(),
                 card_declared: Mutex::default(),
                 card_closed: Mutex::default(),
@@ -12393,6 +12396,7 @@ impl Host {
                 crate::allocators::skipped_untouched();
                 crate::cardzones::discard(list);
                 crate::hudless::submitted(list.take_hudless());
+                crate::fgbars::submitted(list.take_bars());
             } else {
                 if scoped && runs.len() > 1 {
                     list.in_scope(&mut scope, runs, i, firsts[i]);
@@ -12433,6 +12437,7 @@ impl Host {
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
+                crate::fgbars::submitted(list.take_bars());
                 crate::draw::FIRST_PICTURE.submitted(list.id());
                 crate::descriptor::host::oldcopy::sent(list.id(), this_submission);
             }
@@ -13632,6 +13637,7 @@ impl HostList {
         }
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
+        self.bars.store(0, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // Every submission of the list has run: the buffer is free, and
             // in the common state again.
@@ -14609,6 +14615,16 @@ impl HostList {
     /// As [`HostList::hudless`], taken.
     pub(crate) fn take_hudless(&self) -> u64 {
         self.hudless.swap(0, Ordering::Relaxed)
+    }
+
+    /// The scene's composite was recorded into the list: the bars it shows (`crate::fgbars`).
+    pub(crate) fn mark_bars(&self, word: u32) {
+        self.bars.store(word, Ordering::Relaxed);
+    }
+
+    /// Those bars, taken.
+    fn take_bars(&self) -> u32 {
+        self.bars.swap(0, Ordering::Relaxed)
     }
 
     /// Marks this host list as title-owned so `Host::submit` may skip it when untouched.

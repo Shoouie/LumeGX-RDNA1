@@ -207,6 +207,11 @@ fn can(generator: Generator) -> bool {
     offered_by(generator).is_ok()
 }
 
+/// Whether frames are asked for and MVFG is named to generate them.
+pub(crate) fn named_mvfg() -> bool {
+    asked() != 0 && requested_generator() == Some(Generator::Mvfg)
+}
+
 /// The most frames `generator` can generate to one of the title's, or why
 /// it cannot in this run.
 fn offered_by(generator: Generator) -> Result<u32, String> {
@@ -1592,6 +1597,8 @@ struct Presenting {
     scope: crate::fgscope::Hold,
     /// The player's car's marks for FSR frame generation ([`crate::fgcar`]).
     car: Option<crate::fgcar::mask::Mask>,
+    /// The pictures FSR is given in a scene with the title's bars ([`crate::fgbars`]).
+    filled: crate::fgbars::Filled,
     /// How the pictures given to [`Presenting::show`] now are sent.
     how: How,
 }
@@ -1797,6 +1804,7 @@ impl Presenting {
             steps: Steps::new(),
             scope: Default::default(),
             car: None,
+            filled: Default::default(),
             how: How::Clock,
         })
     }
@@ -2700,6 +2708,7 @@ pub(crate) fn present(
         }
     }
     let inputs = held(&SUBMITTED).take();
+    let bars = crate::fgbars::take().rows(size[1]);
     // Why this frame is presented as it is, if it is. (Behind those that wait.)
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
         p.catch_up(host);
@@ -2777,6 +2786,14 @@ pub(crate) fn present(
             Asked::Done(Some(ready)) => made = Some(Some(Arc::new(ready))),
         }
     }
+    // (The title's frames are presented as they are until MVFG's passes are compiled.)
+    if generator == Generator::Mvfg
+        && crate::mvfg::aside_on()
+        && p.feature.as_ref().is_none_or(|f| f.made_for != wanted)
+        && !crate::mvfg::ready(format)
+    {
+        return aside(p, &STEPPED_ASIDE);
+    }
     if p.feature.as_ref().is_none_or(|f| f.made_for != wanted) {
         // Made below by a vendor's code, which may wait for the graphics queue: that
         // must not wait for a picture only the holder of this lock can show.
@@ -2811,6 +2828,8 @@ pub(crate) fn present(
     let mut car = p.car.take();
     let mut car_old = None;
     let mut car_table = None;
+    let mut filled = std::mem::take(&mut p.filled);
+    let mut filled_retired = Vec::new();
     let mut clock = p.clock.take();
     let mut stamp = None;
     // (Made here, its programs read from the disk or compiled, by a vendor's code or ours: the title's watchdog
@@ -2903,12 +2922,18 @@ pub(crate) fn present(
                         } else {
                             None
                         };
+                        // (Under AMD's swap chain it generates later, from the window's own buffer.)
+                        let rows = if crate::fsrfg::proxy() { 0 } else { bars };
+                        let mut fill = |n, from: &ID3D12Resource| {
+                            (rows != 0).then(|| filled.fill(n, list, from, rows, &mut filled_retired)).flatten()
+                        };
+                        let (picture, clean) = (fill(0, &pictures.kept), bare.and_then(|t| fill(1, t)));
                         let [right, up, forward, position] = view.axes();
                         let frame = crate::fsrfg::Frame {
                             swap_chain,
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
-                            picture: &pictures.kept,
+                            picture: picture.as_ref().unwrap_or(&pictures.kept),
                             output: &pictures.generated[0],
                             size,
                             format,
@@ -2923,12 +2948,17 @@ pub(crate) fn present(
                             up,
                             right,
                             forward,
-                            hudless: bare,
+                            hudless: clean.as_ref().or(bare),
                             distortion,
                         };
                         failure = context.generate(list, &frame).err();
+                        if picture.is_some() {
+                            crate::fgbars::restore(list, &pictures.kept, &pictures.generated[0], size, rows);
+                            crate::fgbars::left_out(rows, size[1]);
+                        }
                     }
                     Of::Mvfg(context) => {
+                        crate::fgbars::left_out(bars, size[1]);
                         let frame = crate::mvfg::Frame {
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
@@ -2937,6 +2967,7 @@ pub(crate) fn present(
                             // (Started anew nothing made is shown, below: the frame is only kept for the next.)
                             outputs: if reset { &[] } else { &pictures.generated[..makes as usize] },
                             phases: phases.as_ref().map(Phases::generated),
+                            bars,
                             size,
                             format,
                             render: inputs.render,
@@ -2982,10 +3013,11 @@ pub(crate) fn present(
     }
     p.clock = clock;
     p.car = car;
+    p.filled = filled;
     // What the list names, until it has run: the title's own textures too, as these lists are in no submission the
     // layer counts.
     p.makes.retire(Box::new(named_of(shown, over)));
-    p.makes.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), mvfg_retired, car_old, car_table)));
+    p.makes.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), mvfg_retired, car_old, car_table, filled_retired)));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {

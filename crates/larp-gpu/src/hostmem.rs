@@ -588,6 +588,12 @@ fn card_line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
     if let Some(written) = crate::ownedslab::line() {
         tracing::info!("card memory, {written}");
     }
+    if let Some(twins) = crate::twinheap::line() {
+        tracing::info!("card memory, {twins}");
+    }
+    if let Some(bodies) = crate::screenprobes::body_shade_line() {
+        tracing::info!("{bodies}");
+    }
     if let Some(small) = crate::smallpool::line() {
         tracing::info!("card memory, {small}");
     }

@@ -199,6 +199,7 @@ mod bufferbook;
 mod smallkeep;
 mod smallmem;
 mod smallpool;
+mod twinheap;
 mod halves;
 pub mod hdr;
 pub(crate) mod hudless;

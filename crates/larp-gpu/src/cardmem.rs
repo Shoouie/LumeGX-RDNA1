@@ -289,7 +289,7 @@ pub(crate) fn compacts(host: &crate::host::Host) -> bool {
 
 /// A card of under 7 GiB of its own memory: what `auto` of the switches that save card memory at some
 /// cost goes by. Not by the budget: that of an 8 GB card falls under 7 in play.
-fn under_7_gb(size: CardSize) -> bool {
+fn small_size(size: CardSize) -> bool {
     matches!(size, CardSize::Gb4 | CardSize::Gb6)
 }
 
@@ -302,7 +302,7 @@ fn lean_for(switch: crate::caps::Switch, compacts: bool, size: CardSize) -> bool
         && match switch {
             Switch::Off => false,
             Switch::On => true,
-            Switch::Auto => under_7_gb(size),
+            Switch::Auto => small_size(size),
         }
 }
 

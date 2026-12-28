@@ -591,28 +591,36 @@ fn twin_texture(
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
     };
-    let mut texture: Option<ID3D12Resource> = None;
-    // SAFETY: the description has the host layout, as in `host_texture`;
-    // the out pointer is ours.
-    let made = crate::shortmem::pressed(crate::shortmem::Of::Card, twin_bytes(&d), || unsafe {
-        host.device.CreateCommittedResource(
-            &heap,
-            D3D12_HEAP_FLAG_NONE,
-            (&raw const d).cast(),
-            D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
-            None,
-            &mut texture,
-        )
-    });
-    if let Err(e) = made {
-        LACKED.set(crate::shortmem::for_want_of_memory(&e));
-        tracing::warn!(error = %e, desc = ?d, "no colour twin for a depth texture");
+    // A small one in a heap with others (`crate::twinheap`); else on its own.
+    // SAFETY: the same fields (`host_texture`).
+    let described = unsafe { std::ptr::from_ref(&d).cast::<D3D12_RESOURCE_DESC>().read() };
+    let mut texture = crate::twinheap::texture(&host.device, &described, D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32));
+    let alone = texture.is_none();
+    if alone {
+        // SAFETY: the description has the host layout, as in `host_texture`;
+        // the out pointer is ours.
+        let made = crate::shortmem::pressed(crate::shortmem::Of::Card, twin_bytes(&d), || unsafe {
+            host.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                (&raw const d).cast(),
+                D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
+                None,
+                &mut texture,
+            )
+        });
+        if let Err(e) = made {
+            LACKED.set(crate::shortmem::for_want_of_memory(&e));
+            tracing::warn!(error = %e, desc = ?d, "no colour twin for a depth texture");
+        }
     }
     let Some(texture) = texture else {
         TWINS[1].fetch_add(1, Relaxed);
         return None;
     };
-    crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+    if alone {
+        crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+    }
     crate::host::name(&texture, || {
         format!("depth twin {}x{} f{}", d.width, d.height, d.format)
     });

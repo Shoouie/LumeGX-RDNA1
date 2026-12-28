@@ -110,6 +110,11 @@ struct Bench {
     r: Registry,
     buffer: ID3D12Resource,
     marks: Arc<Marks>,
+    /// What [`plan`] goes by for a buffer of ray tracing's.
+    rays: Rays,
+    /// Its chunks' bytes, and whose heaps they are cut from.
+    chunk: u64,
+    kind: crate::heaps::Kind,
     /// Over the heap of the tiles of zeros.
     over: ID3D12Resource,
     up: ID3D12Resource,
@@ -135,6 +140,10 @@ fn desc(bytes: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
 
 impl Bench {
     fn new(device: ID3D12Device, zeros: bool) -> Bench {
+        Bench::of(device, zeros, CHUNK, crate::heaps::Kind::Card)
+    }
+
+    fn of(device: ID3D12Device, zeros: bool, chunk: u64, kind: crate::heaps::Kind) -> Bench {
         // SAFETY: plain creations.
         unsafe {
             let own = |kind, bytes, flags, state| {
@@ -155,10 +164,10 @@ impl Bench {
             let heap = make_zero_heap(&device).unwrap();
             let mut made: Option<ID3D12Resource> = None;
             device.CreatePlacedResource(&heap, 0, &desc(ZERO_TILES * TILE, uav), D3D12_RESOURCE_STATE_COMMON, None, &mut made).unwrap();
-            let marks = Arc::new(Marks::new(WIDTH / CHUNK));
+            let marks = Arc::new(Marks::new(WIDTH / chunk));
             let entry = Entry {
                 resource: buffer.clone(),
-                chunk: CHUNK,
+                chunk,
                 width: WIDTH,
                 class: Class::Geometry,
                 chunks: BTreeMap::new(),
@@ -204,6 +213,9 @@ impl Bench {
                 r,
                 buffer,
                 marks,
+                rays: Rays::default(),
+                chunk,
+                kind,
                 over: made.unwrap(),
                 up,
                 up_at: at.cast(),
@@ -302,8 +314,8 @@ impl Bench {
 
     /// Chunk `c` takes memory, as [`Sparse::span`] does it.
     fn take(&mut self, c: u32) {
-        let tiles = crate::heaps::tiles(&self.device, crate::heaps::Kind::Card, crate::hostmem::Pool::Geometry, CHUNK).unwrap();
-        self.r.buffers.get_mut(&0).unwrap().chunks.insert(c, Chunk { users: 1, tiles, mapped: false, idle_at: None });
+        let tiles = crate::heaps::tiles(&self.device, self.kind, crate::hostmem::Pool::Geometry, self.chunk).unwrap();
+        self.r.buffers.get_mut(&0).unwrap().chunks.insert(c, Chunk { users: 1, tiles, mapped: false, moved: false, idle_at: None });
         self.r.to_map.insert((0, c));
     }
 
@@ -318,6 +330,7 @@ impl Bench {
 #[test]
 #[ignore = "the software device; run alone, as it takes from the layer's heaps"]
 fn places_without_memory_show_the_tile_they_should() {
+    crate::softdevice::layer();
     // SAFETY: plain creations.
     let device = unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
@@ -377,7 +390,7 @@ fn places_without_memory_show_the_tile_they_should() {
     assert_eq!(look(119), []);
     assert_eq!(look(120), [(2, 0, [5; 4])]);
     // Without the tiles: nothing, as before.
-    let mut b = Bench::new(device, false);
+    let mut b = Bench::new(device.clone(), false);
     b.send(0);
     assert_eq!(b.copied(5 * CHUNK), [0; 4]);
     assert_eq!(crate::softdevice::said(&device), [""; 0]);

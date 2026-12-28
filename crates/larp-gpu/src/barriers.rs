@@ -1079,10 +1079,8 @@ impl Read {
             if open(from) || open(to) {
                 self.opens.push(twin.clone());
             }
-            if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((true, at, twin, r.sub, after.0));
-            } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((false, at, twin, r.sub, after.0));
+            if let Some(filled) = twin_copied(from, to) {
+                self.twins.push((filled, at, twin, r.sub, after.0));
             }
         }
         if let Some(method) = plan_zero(r, &copy.texture, self.direct, self.compute) {
@@ -1506,6 +1504,46 @@ fn leaves_depth_target(textures: &[Texture], says: &[(usize, bool)], at: usize) 
         && t.sync[0] != SYNC_NONE
         && t.sync[1] & (SYNC_ALL | SYNC_DEPTH_STENCIL) != 0
         && t.access[1] & ACCESS_DEPTH_STENCIL_WRITE != 0
+}
+
+/// What a title's barrier of a depth texture from layout `from` to `to` copies: `true`, what the depth
+/// texture holds into its colour twin, before the shaders that follow read or write that; `false`, the
+/// twin back; none, nothing.
+fn twin_copied(from: u32, to: u32) -> Option<bool> {
+    let holds = |l| !matches!(l, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED);
+    match (from, to) {
+        (_, LAYOUT_UNORDERED_ACCESS) if holds(from) => Some(true),
+        (LAYOUT_UNORDERED_ACCESS, _) if holds(to) => Some(false),
+        _ => None,
+    }
+}
+
+/// Every way of a depth texture into unordered access: its twin is filled first wherever the depth
+/// texture holds something, and the ways it is not are these alone.
+#[cfg(test)]
+#[test]
+fn a_twin_is_filled_before_shaders_reach_it() {
+    // The numbers `D3D12_BARRIER_LAYOUT` has, and none.
+    let all = || (0..=31).chain([LAYOUT_UNDEFINED]);
+    let mut not_filled = Vec::new();
+    for (from, to) in all().flat_map(|from| all().filter(|&to| is_uav_layout(to)).map(move |to| (from, to))) {
+        // (From one unordered layout to another: filled when it came into the first.)
+        if !is_uav_layout(from) && twin_copied(from, to) != Some(true) {
+            not_filled.push((from, to));
+        }
+    }
+    // Out of UNDEFINED there is nothing to fill it with: what the texture held has ended, and the twin
+    // shows its last use, or at its first what new memory holds.
+    let expected = |&(from, to): &(u32, u32)| {
+        from == LAYOUT_UNDEFINED || matches!(to, LAYOUT_DIRECT_UNORDERED_ACCESS | LAYOUT_COMPUTE_UNORDERED_ACCESS)
+    };
+    // shortcut: nor into the unordered layouts of one kind of queue, which the title was not seen to
+    // take a texture to.
+    assert!(not_filled.iter().all(expected), "{not_filled:?}");
+    assert!(not_filled.contains(&(LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS)));
+    assert_eq!(all().filter(|&from| twin_copied(from, LAYOUT_UNORDERED_ACCESS) == Some(true)).count(), 31);
+    // Back to the depth texture the same way.
+    assert!(all().all(|l| twin_copied(LAYOUT_UNORDERED_ACCESS, l) == twin_copied(l, LAYOUT_UNORDERED_ACCESS).map(|into| !into)));
 }
 
 /// Whether a texture entry with range `sub`, host layouts `layout` and

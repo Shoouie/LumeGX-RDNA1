@@ -288,7 +288,8 @@ mod tests {
 
     #[test]
     fn the_shader_starts_where_the_frames_do() {
-        assert!(SOURCE.contains(&format!("#define FROM {:?}\n", TRAVEL.start)));
+        let from = format!("#define FROM {:?}", TRAVEL.start);
+        assert!(SOURCE.lines().any(|line| line == from));
         assert!(KEPT_FROM < TRAVEL.start);
     }
 }

@@ -562,6 +562,11 @@ impl Title {
     }
     fn starve(&self) {
         limit::loads_refused();
+        self.starve_for_detail();
+    }
+    /// [`Title::starve`] where no load was refused: texture detail alone is to make room. (The
+    /// title's own refusals of texture levels raise the same flag, with no note of ours either.)
+    fn starve_for_detail(&self) {
         pressure::refused(self);
         // SAFETY: the title's flag, a byte in its image. (Written only where it is not set: a
         // thread that is refused over and over leaves the counters' line to the others.)
@@ -898,6 +903,11 @@ impl Locked {
         }
         Pause::Held { ceiling, room }
     }
+}
+
+/// Whether loads fill the pool by `crate::cardmem::LOADS_LEAVE` (`LARP_POOL_LINES`).
+pub(crate) fn lines() -> bool {
+    needed::lines()
 }
 
 /// The title's streamed pool: in use and its budget, in bytes, read without its lock.
@@ -2265,7 +2275,7 @@ mod tests {
     // tests run one at a time ([`title_of_statics`]) and set what they read.
     static T_USED: AtomicU64 = AtomicU64::new(0);
     static T_BUDGET: AtomicU64 = AtomicU64::new(0);
-    static T_STARVED: AtomicU8 = AtomicU8::new(0);
+    pub(super) static T_STARVED: AtomicU8 = AtomicU8::new(0);
     static T_PEAK: AtomicU64 = AtomicU64::new(0);
     static T_CATEGORIES: [AtomicU64; CATEGORIES] = [const { AtomicU64::new(0) }; CATEGORIES];
     pub(super) static T_PAUSE: AtomicU8 = AtomicU8::new(0);

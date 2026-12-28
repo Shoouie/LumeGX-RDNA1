@@ -1234,7 +1234,7 @@ pub struct StreamPager {
     /// (`larp_gpu::pager::needed::pass`).
     pub load_pass: Function,
     /// The table of the loads' numbers (a pointer to entries of 16 bytes: the
-    /// store, its first number at +8, its index at +12) and its count (two
+    /// store, the number its range ends before at +8, its index at +12) and its count (two
     /// bytes), and the bytes of texture detail in use, eight for each category
     /// (`larp_gpu::pager::needed::Stores`).
     pub store_ranges: usize,

@@ -662,6 +662,31 @@ fn texture_room_of(f: Figures, free: u64) -> u64 {
     f.target().saturating_add(free.min(HEAP_SPACE_MOST)).saturating_sub(f.used)
 }
 
+/// What is free under the card's budget at the least once each of these has taken what it may. Who
+/// asks at a higher line stops first, so nobody takes what another gives up:
+/// - [`LOADS_LEAVE`]: the streamed pool, for loads (`crate::pager`'s loans, with `LARP_POOL_LINES`;
+///   without it the target's margin and 256 MB more, about 680 MB on a card of 8 GB);
+/// - the target's margin, a sixteenth: heaps for streamed textures, copies kept past their use;
+/// - [`BACK_ROOM`], 224 MB, once it is back: the texture level taken off a full card, with what it
+///   needs free on top;
+/// - [`BACK_ROOM`] as well, for the seconds it takes: HelixSR's shaders made ahead beside another
+///   upscaler (`crate::dlss`; without `LARP_POOL_LINES` the target);
+/// - [`NEAR`], 160 MB, once it is there: the ray tree (64 MB, so 224 before it).
+///
+/// Under [`NEAR`] a card that waits counts as full, and [`FULL_PAST`] past the budget any card:
+/// that is where the level goes. Loads stop where the tree still fits, and a level that needs up
+/// to 224 MB.
+pub(crate) const LOADS_LEAVE: u64 = 448 << 20;
+const _: () = assert!(LOADS_LEAVE >= BACK_ROOM + (224 << 20) && BACK_ROOM > NEAR);
+
+/// The margin between the budget and the target at the last look.
+static MARGIN: AtomicU64 = AtomicU64::new(MARGIN_LEAST);
+
+/// [`MARGIN`]; without a look, as [`room`].
+pub(crate) fn margin() -> u64 {
+    MARGIN.load(Relaxed)
+}
+
 /// Publishes a look's `room` and, for textures, `textures`: that one first, so that who has read
 /// the look's room finds the other of it or of a later look.
 fn publish_rooms(room: Option<u64>, textures: Option<u64>) {
@@ -669,10 +694,50 @@ fn publish_rooms(room: Option<u64>, textures: Option<u64>) {
     publish_room(&ROOM_LOOK, room);
 }
 
+/// [`publish_rooms`] of a look at the card this runs on. In tests, not once a test has given a look of
+/// its own: others make things on the real card meanwhile, and its room is none of a made-up one's.
+fn publish_look(room: Option<u64>, textures: Option<u64>) {
+    #[cfg(test)]
+    let given = GIVEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(test)]
+    if *given {
+        return;
+    }
+    publish_rooms(room, textures);
+}
+
+/// [`MARGIN`] of a look at the card this runs on, as [`publish_look`].
+fn publish_margin(margin: u64) {
+    #[cfg(test)]
+    let given = GIVEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(test)]
+    if *given {
+        return;
+    }
+    MARGIN.store(margin, Relaxed);
+}
+
+/// Whether a test gave a look ([`publish_look`]).
+#[cfg(test)]
+static GIVEN: Mutex<bool> = Mutex::new(false);
+
+#[cfg(test)]
+fn give_look(room: Option<u64>, textures: Option<u64>) {
+    let mut given = GIVEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *given = true;
+    publish_rooms(room, textures);
+}
+
+/// A look at the card this runs on, for tests of what others' looks do.
+#[cfg(test)]
+pub(crate) fn real_look(room: u64) {
+    publish_look(Some(room), Some(room));
+}
+
 /// A look at the card that gave `room` (`None`: no figures), for tests.
 #[cfg(test)]
 pub(crate) fn set_room(room: Option<u64>) {
-    publish_rooms(room, room);
+    give_look(room, room);
 }
 
 /// A look at a card with `used` in use, its target at `target`, and `free` in the textures' heaps.
@@ -681,7 +746,8 @@ pub(crate) fn set_card(used: u64, target: u64, free: u64) {
     let budget = target / 15 * 16;
     let f = Figures { budget, system: budget, used };
     assert_eq!(f.target(), target, "a budget the target is a sixteenth under");
-    publish_rooms(Some(target.saturating_sub(used)), Some(texture_room_of(f, free)));
+    MARGIN.store(budget - target, Relaxed);
+    give_look(Some(target.saturating_sub(used)), Some(texture_room_of(f, free)));
 }
 
 
@@ -702,7 +768,10 @@ fn lock_look() -> std::sync::MutexGuard<'static, Look> {
     });
     let [heaps, taken] = crate::texheap::bytes().unwrap_or_default();
     l.sample(figures, heaps);
-    publish_rooms(
+    if let Some(f) = figures {
+        publish_margin(f.budget - f.target());
+    }
+    publish_look(
         l.figures.map(|f| f.target().saturating_sub(f.used)),
         l.figures.map(|f| texture_room_of(f, heaps.saturating_sub(taken))),
     );

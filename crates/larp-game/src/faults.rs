@@ -1,7 +1,7 @@
 //! Places in the title's code where a fault says more than its address
 //! (`larp_loader::title_faults`), by build.
 
-use larp_loader::{BadRead, Interpreter, NoFile, Places, Step};
+use larp_loader::{BadRead, Call, Interpreter, NoFile, Places, Step};
 
 const FAULTS: &[(&str, Places)] = &[(
     "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
@@ -9,13 +9,27 @@ const FAULTS: &[(&str, Places)] = &[(
         // sub_143DE2550(thread). One way in, sub_143DE1F10: the title calls
         // a script function, each frame's update, a finished request's and
         // a waiting script's next step alike.
-        interpreter: Interpreter { start: 0x3DE_2550, end: 0x3DE_9BAB, thread_at: 0x58, frame: 0x48 },
+        interpreter: Interpreter {
+            start: 0x3DE_2550,
+            end: 0x3DE_9BAB,
+            thread_at: 0x58,
+            frame: 0x48,
+            top: 0x90,
+            // Steps 135, 136, 137 and 399: mov rdi, [r15]. On at the table of
+            // steps put back in r12, then the next step.
+            call: Call { at: 0x3DE_5CEA, on: 0x3DE_5E47, code: &[0x4C, 0x8D, 0x25, 0xB2, 0xDA, 0x76, 0x02, 0xE9, 0xD2, 0x37, 0x00, 0x00] },
+        },
         steps: &[
             // sub_140810F10, a task that follows a synchronised scene: it
             // asks the scene (+0x780) for its phase, moves the ped, which
             // can end and clear the scene, and asks again. On at its "the
             // scene is over".
-            Step { at: 0x81_104F, to: 0x81_1082, what: "a synchronised scene that ended while its task ran; the task ends" },
+            Step { at: 0x81_104F, to: 0x81_1082, reads: None, what: "a synchronised scene that ended while its task ran; the task ends" },
+            // sub_140FA8A60(record), a new draw record for a thing of the world: it asks for the
+            // thing's own record of its model and reads that untested, where sub_140FA8B70, which it
+            // called just before, tests the same answer. On at its way for a thing with no more to
+            // set (mov rcx, rdi: the thing, still in its register).
+            Step { at: 0xFA_8ABA, to: 0xFA_8B4D, reads: Some(0x2B), what: "a thing of the world that was being taken away as its draw record was made" },
         ],
         files: &[
             // sub_142236E00: no archive of the game's own list was found

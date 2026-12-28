@@ -24,6 +24,7 @@ mod record_sets;
 mod rtbooks;
 mod lampmaps;
 mod run;
+mod session_end;
 mod shader;
 mod stuck;
 mod stuckjoin;

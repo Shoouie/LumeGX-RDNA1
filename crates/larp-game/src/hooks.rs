@@ -796,6 +796,40 @@ impl TintLookup {
     }
 }
 
+/// The end of a session (a save is loaded, the way back to the menu): the title collects its
+/// scripts' objects once, then takes their pools down, and stops for a debugger (`int3`) where a
+/// pool still has an object. A collection keeps what an object's last call can still reach, and it
+/// tells whether there were such calls: everywhere else the title collects until there are none.
+#[derive(Debug, Clone, Copy)]
+pub struct SessionEnd {
+    /// The one call of `collector() -> bool`, its answer not looked at.
+    pub collect: CallSite,
+    pub collector: usize,
+    /// A pool's marks cleared where any was left, the stop, and the pool taken down.
+    pub stop_at: usize,
+    pub stop: &'static [u8],
+    /// Where in `stop` the `int3` is.
+    pub int3: usize,
+    /// How many pools (32 bits), and the first; each `pool` bytes, with the address of its marks
+    /// (a bit an object) and how many words of 32 bits those are.
+    pub count: usize,
+    pub pools: usize,
+    pub pool: usize,
+    pub marks: usize,
+    pub words: usize,
+}
+impl SessionEnd {
+    /// Whether the code is what the table says, by `read` of `len` bytes at an offset.
+    pub fn holds(&self, read: impl Fn(usize, usize) -> Option<Vec<u8>>) -> bool {
+        let [call, a, b, c, d] = self.collect.bytes;
+        read(self.collect.rva, 5).as_deref() == Some(&self.collect.bytes[..])
+            && read(self.stop_at, self.stop.len()).as_deref() == Some(self.stop)
+            && call == 0xE8
+            && self.collect.rva as i64 + 5 + i64::from(i32::from_le_bytes([a, b, c, d])) == self.collector as i64
+            && self.stop.get(self.int3) == Some(&0xCC)
+    }
+}
+
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
 #[derive(Debug, Clone, Copy)]
 pub struct UpscalerMode {
@@ -2029,6 +2063,7 @@ pub struct Hooks {
     pub video_planes: Option<VideoPlanes>,
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
+    pub session_end: Option<SessionEnd>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
@@ -2958,6 +2993,21 @@ const HOOKS: &[Hooks] = &[Hooks {
         draw_record_at: 0x60,
         draw_record: 92,
     }),
+    session_end: Some(SessionEnd {
+        collect: CallSite { rva: 0x29D_FB69, bytes: [0xE8, 0xB2, 0x70, 0x66, 0x01] },
+        collector: 0x404_6C20,
+        // cmp dword [rsi+2Ch], 0; je +0Bh; shl r8, 2; xor edx, edx; call memset; int3; mov edi, [rsi].
+        stop_at: 0x3DD_E89C,
+        stop: &[
+            0x83, 0x7E, 0x2C, 0x00, 0x74, 0x0B, 0x49, 0xC1, 0xE0, 0x02, 0x31, 0xD2, 0xE8, 0xD3, 0x1C, 0x16, 0x02, 0xCC, 0x8B, 0x3E,
+        ],
+        int3: 17,
+        count: 0x98C_16EC,
+        pools: 0x98C_16F0,
+        pool: 48,
+        marks: 32,
+        words: 40,
+    }),
     rain_height_range: Some(RainHeightRange {
         // push rsi, rdi; sub rsp, 38h.
         prepare: Function { rva: 0x200_E050, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38], rip_relative: &[] },
@@ -3193,6 +3243,67 @@ pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The title's own upscaler's mask call and the function put in its place are what the table
+    /// says, by their bytes always, and in the executable `LARP_TITLE_EXE` names (not compared when
+    /// it names none); one byte different at either, or another target, refuses it.
+    #[test]
+    fn the_own_upscalers_mask_call_holds() {
+        let m = HOOKS[0].upscaler_mode.expect("the build's upscaler").own_mask;
+        let table = |at: usize, len: usize| {
+            [(m.site.rva, &m.site.bytes[..]), (m.spread.rva, m.spread.entry)]
+                .iter()
+                .find(|(rva, b)| *rva == at && b.len() == len)
+                .map(|(_, b)| b.to_vec())
+        };
+        assert!(m.holds(table));
+        for at in [m.site.rva, m.spread.rva] {
+            assert!(!m.holds(|rva, len| {
+                let mut v = table(rva, len)?;
+                v[4] ^= u8::from(rva == at);
+                Some(v)
+            }));
+        }
+        assert!(!m.holds(|_, _| None));
+        assert!(!OwnUpscalerMask { plain: m.plain + 1, ..m }.holds(table));
+        let Some(image) = std::env::var("LARP_TITLE_EXE").ok().and_then(|p| std::fs::read(p).ok()) else {
+            eprintln!("LARP_TITLE_EXE names no executable: the call is not compared");
+            return;
+        };
+        assert!(m.holds(|at, len| image_bytes(&image, at, len)));
+    }
+
+    /// The session's end is what the table says, by its bytes always, and in the executable
+    /// `LARP_TITLE_EXE` names (not compared when it names none); one byte different refuses it.
+    #[test]
+    fn the_sessions_end_holds() {
+        let e = HOOKS[0].session_end.expect("the build's session end");
+        let table = |at: usize, len: usize| {
+            [(e.collect.rva, &e.collect.bytes[..]), (e.stop_at, e.stop)]
+                .iter()
+                .find(|(rva, b)| *rva == at && b.len() == len)
+                .map(|(_, b)| b.to_vec())
+        };
+        assert!(e.holds(table));
+        for at in [e.collect.rva, e.stop_at] {
+            assert!(!e.holds(|rva, len| {
+                let mut v = table(rva, len)?;
+                v[4] ^= u8::from(rva == at);
+                Some(v)
+            }));
+        }
+        assert!(!e.holds(|_, _| None));
+        assert!(!SessionEnd { collector: e.collector + 1, ..e }.holds(table) && !SessionEnd { int3: e.int3 + 1, ..e }.holds(table));
+        let Some(image) = std::env::var("LARP_TITLE_EXE").ok().and_then(|p| std::fs::read(p).ok()) else {
+            eprintln!("LARP_TITLE_EXE names no executable: the session's end is not compared");
+            return;
+        };
+        assert!(e.holds(|at, len| image_bytes(&image, at, len)));
+        // The draw record's read that is passed over (`crate::faults`): test byte [rax+2Bh], 2 behind
+        // the call whose answer it reads, and where it goes on: mov rcx, rdi before a call.
+        assert_eq!(image_bytes(&image, 0xFA_8ABA, 4).as_deref(), Some(&[0xF6, 0x40, 0x2B, 0x02][..]));
+        assert_eq!(image_bytes(&image, 0xFA_8B4D, 4).as_deref(), Some(&[0x48, 0x89, 0xF9, 0xE8][..]));
+    }
 
     /// The three calls for the ray-tracing scene's records go where the table says: by their bytes
     /// always, and in the executable `LARP_TITLE_EXE` names (not compared when it names none).

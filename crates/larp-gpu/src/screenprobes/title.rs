@@ -477,12 +477,33 @@ fn all_in_rooms(outside: u64, probes: u64) -> bool {
 /// The counts are looked at once in so many frames, and hold for four times as many.
 const LOOKS: u64 = 16;
 
+/// Things used in turn: one that is lent comes back when its [`Lent`] goes, which for a buffer a list writes is once the card is
+/// done with the list (`HostList::hold`). At most four wait here.
+struct Turns<T: 'static>(Mutex<Vec<T>>);
+struct Lent<T: 'static>(Option<T>, &'static Turns<T>);
+impl<T> Turns<T> {
+    fn lend(&'static self, new: impl FnOnce() -> Option<T>) -> Option<Lent<T>> {
+        let waiting = self.0.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        Some(Lent(Some(waiting.or_else(new)?), self))
+    }
+}
+impl<T> Drop for Lent<T> {
+    fn drop(&mut self) {
+        let mut waiting = self.1.0.lock().unwrap_or_else(|e| e.into_inner());
+        if waiting.len() < 4 {
+            waiting.extend(self.0.take());
+        }
+    }
+}
+static COUNTED: Turns<ID3D12Resource> = Turns(Mutex::new(Vec::new()));
+
 /// The counts, back from the card: whether the view is all in rooms, and every few seconds a line with a frame's share (`2`).
-struct Counted(ID3D12Resource, u64, bool);
+struct Counted(Lent<ID3D12Resource>, u64, bool);
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Counted {}
 impl Drop for Counted {
     fn drop(&mut self) {
+        let Some(back) = &self.0.0 else { return };
         // SAFETY: our readback buffer of so many words, which nothing writes any more.
         let now = unsafe {
             let mut data = std::ptr::null_mut();
@@ -587,13 +608,34 @@ fn counts(list: &HostList, device: &ID3D12Device, list7: &ID3D12GraphicsCommandL
     // SAFETY: an open list; both buffers live, the range inside them.
     unsafe { list.list().CopyBufferRegion(&back, 0, hits, COUNTS_AT, COUNTS * 4) };
     wait(list7, COPIED_FROM, SHADED);
-    list.hold(Box::new(Counted(back, frame, said)));
+    list.hold(Box::new(Counted(lent, frame, said)));
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::worldcache::tests::Card;
     use super::PROBES;
+
+    /// A buffer a list still holds, as one the card has not finished does, is lent to no other; one let go is used again.
+    #[test]
+    fn what_is_still_held_is_not_lent_again() {
+        static OF: super::Turns<u32> = super::Turns(std::sync::Mutex::new(Vec::new()));
+        let made = std::cell::Cell::new(0);
+        let lend = || OF.lend(|| Some(made.replace(made.get() + 1))).unwrap();
+        let mut held: Vec<Box<dyn std::any::Any>> = Vec::new();
+        let mut names = Vec::new();
+        for _ in 0..6 {
+            let one = lend();
+            names.push(one.0.unwrap());
+            held.push(Box::new(one));
+        }
+        assert_eq!(names, [0, 1, 2, 3, 4, 5], "all six are out: each its own");
+        drop(held.remove(2));
+        let again = lend();
+        assert_eq!((again.0, lend().0), (Some(2), Some(6)), "the one let go, then a new one");
+        drop((again, held));
+        assert_eq!((OF.0.lock().unwrap().len(), made.get()), (4, 7), "no more than four wait");
+    }
 
     /// Our programs refused: Windows' software device has no waves of 32 lanes, which they ask for. Then the rays end, and no pass of
     /// theirs runs though their tree stands.

@@ -348,6 +348,53 @@ fn what_has_no_room_is_drawn_bound_once_too() {
     }
 }
 
+/// A thread's later batches work in the vectors of its first, which hold nothing between them.
+#[test]
+#[ignore = "the software device: LARP_WARP=1; run alone"]
+fn a_threads_batches_share_their_room() {
+    let _one = crate::softdevice::one();
+    let host = crate::host::host().expect("D3D12");
+    let kit = Kit::new(host);
+    let list = host.new_list().unwrap();
+    let mut state = State::default();
+    let mut batch = |many: u32| {
+        (0..many).for_each(|n| kit.mesh(&mut state, &list, n, false));
+        state.flush_mesh(&list);
+        let (items, room) = (ITEMS.take(), crate::indirect::FoldRoom::take());
+        assert!(items.is_empty() && room.out.is_empty());
+        let at = (items.as_ptr() as usize, room.out.as_ptr() as usize, items.capacity(), room.out.capacity());
+        ITEMS.set(items);
+        room.give_back();
+        at
+    };
+    let first = batch(12);
+    assert!(first.2 >= 12 && first.3 >= 12);
+    assert_eq!([batch(3), batch(12), batch(1)], [first; 3]);
+    list.close();
+    list.release();
+}
+
+/// The signatures of indirect executions are lent: one object a kind and stride for every thread, and an
+/// ask takes no reference of it.
+#[test]
+#[ignore = "the software device: LARP_WARP=1; run alone"]
+fn a_signature_is_lent_not_counted() {
+    let _one = crate::softdevice::one();
+    let held = |s: &ID3D12CommandSignature| {
+        let other = std::mem::ManuallyDrop::new(s.cast::<windows::core::IUnknown>().unwrap());
+        // SAFETY: a live object; the reference taken above is given back by hand.
+        unsafe { (other.vtable().Release)(other.as_raw()) }
+    };
+    // (Draws, indexed draws, dispatches.)
+    for (kind, stride) in [(0, 16), (1, 20), (2, 12)] {
+        let mine = host_signature(kind, stride).unwrap();
+        let before = held(mine);
+        (0..1000).for_each(|_| assert!(std::ptr::eq(host_signature(kind, stride).unwrap(), mine)));
+        let others = std::thread::spawn(move || std::ptr::from_ref(host_signature(kind, stride).unwrap()) as usize).join().unwrap();
+        assert_eq!((others, held(mine)), (std::ptr::from_ref(mine) as usize, before));
+    }
+}
+
 /// What a bind of such a draw leaves for the batch is what [`own_draw_args`] gives, also where the
 /// vector is another item's.
 #[test]

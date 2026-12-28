@@ -1134,6 +1134,7 @@ mod shipped;
 mod took;
 pub(crate) mod host;
 mod make;
+pub(crate) use make::hit_shading_left_out;
 pub(crate) use make::{CardWaitFeed, card_wait_feeds, lacking, phases_done};
 
 /// Has the blobs' writer append to the lists of the title's creations

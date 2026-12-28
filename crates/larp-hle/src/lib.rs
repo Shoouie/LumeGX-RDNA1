@@ -49,6 +49,7 @@ pub mod vehicle;
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use larp_gpu::bvh;
+pub use larp_gpu::hitloops;
 pub use larp_gpu::scenepass;
 pub use larp_gpu::swrt;
 pub use larp_gpu::rtbooks;

@@ -19,6 +19,10 @@
 //! The feed knows nothing of the title's structures: the hooks turn the
 //! title's calls into byte ranges.
 //!
+//! In card memory the CPU maps (`LARP_FED_MAPPED`) the bytes go straight
+//! into the card buffer, each part of the heap (`LARP_FEED_RANGES`)
+//! under a lock of its own (`ranges`, with the order of the locks).
+//!
 //! The feed's lock protects what the feed holds; upload memory is made with
 //! no lock held, since every submission takes the lock, and the range it
 //! was made for is worked out again under the lock before it is cut
@@ -63,6 +67,7 @@ use crate::staging::{Made, Piece, Staging, Want};
 #[cfg(feature = "diagnostics")]
 mod poolcheck;
 pub mod poolnarrow;
+mod ranges;
 
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,8 +224,9 @@ struct Heap {
 struct Feed {
     heap: Option<Heap>,
     /// The card buffer's first byte as the CPU maps it, where it lies in card
-    /// memory the CPU maps (`Shadow::fed_mapped`): an announcement's bytes go
-    /// there at once, and no copy is queued. 0: fed by copies.
+    /// memory the CPU maps (`Shadow::fed_mapped`): the first fill goes there
+    /// at once, and no copy is queued; so do the announcements behind it,
+    /// but by [`DIRECT`] where that is set. 0: fed by copies.
     mapped: usize,
     queued: Vec<Queued>,
     staging: Staging,
@@ -336,6 +342,12 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
 /// before): asked with no lock. Set once, under the feed's lock.
 static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// The heap in card memory the CPU maps, with a lock for each part of it:
+/// set once, when the first fill is done, still under the feed's lock.
+/// Unset with `LARP_FEED_RANGES=0`, where the heap is fed by copies, and
+/// with the check (its model is under the feed's lock).
+static DIRECT: OnceLock<ranges::Direct> = OnceLock::new();
+
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
 
@@ -343,7 +355,7 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// then ranges refused (in the card's own memory) and their bytes; ranges
 /// dropped before the card buffer was made and their bytes; reads of title
 /// memory that faulted and went through the kernel; microseconds the
-/// feed's lock was held by announcements.
+/// feed's lock, or a range's ([`DIRECT`]), was held by announcements.
 static COUNTS: [AtomicU64; 2 * EVENTS + 6] = [const { AtomicU64::new(0) }; 2 * EVENTS + 6];
 const REFUSED: usize = 2 * EVENTS;
 const DROPPED: usize = 2 * EVENTS + 2;
@@ -375,8 +387,9 @@ fn take(src: usize, dst: *mut u8, len: usize) {
         return;
     }
     count(FAULTED, 1);
-    // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
-    // by this thread under the feed's lock.
+    // SAFETY: `dst` is mapped upload memory of `len` bytes, or as much of the
+    // mapped card buffer, written only by this thread under the feed's lock
+    // or its range's.
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     if !crate::host::read_title(src as *const u8, into) {
         into.fill(0);
@@ -430,7 +443,7 @@ impl Feed {
 }
 
 /// Bytes went straight into the mapped card buffer: the CPU's write-combined
-/// stores are drained before the feed's lock is let go, so that a submission
+/// stores are drained before the lock is let go, so that a submission
 /// made after the announcement sees them (a store fence: write-combined
 /// stores are not ordered by the lock alone).
 fn written_through() {
@@ -599,6 +612,12 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
+        if feed.mapped != 0 && ranges::on() && !checking() {
+            // SAFETY: the card buffer's mapping, of the heap's length; the
+            // heap keeps it for the run. All is copied, and an announcement
+            // that waits for the feed's lock now looks here first.
+            let _ = DIRECT.set(unsafe { ranges::Direct::new(start, end, feed.mapped, &feed.cards_own) });
+        }
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
@@ -607,7 +626,11 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if mapped {
             tracing::info!(
                 "the title's graphics heap {start:#x}+{len:#x}: one buffer in card memory the CPU maps, written from title \
-                 memory at the title's announcements (LARP_FED_MAPPED); no copies, nothing compared, nothing fetched back"
+                 memory at the title's announcements (LARP_FED_MAPPED); no copies, nothing compared, nothing fetched back; {}",
+                match DIRECT.get() {
+                    Some(_) => format!("a lock for each {} KB (LARP_FEED_RANGES)", ranges::BYTES >> 10),
+                    None => "one lock".to_owned(),
+                }
             );
         } else {
             tracing::info!(
@@ -740,6 +763,10 @@ fn goes_up(address: usize, len: usize, event: Event) -> bool {
     if len >= REPEAT_FROM && crate::safecopy::sizes::on() {
         note_repeat(address, end, event);
     }
+    if let Some(direct) = DIRECT.get() {
+        direct.written(address, end, event);
+        return true;
+    }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -759,6 +786,13 @@ fn goes_up(address: usize, len: usize, event: Event) -> bool {
             count(DROPPED + 1, len as u64);
             return true;
         };
+        // Made while this waited: under the ranges' locks, as those that came
+        // after it, or its bytes could land behind newer ones.
+        if let Some(direct) = DIRECT.get() {
+            drop(feed);
+            direct.written(address, end, event);
+            return true;
+        }
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
@@ -842,7 +876,18 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    if let Some(direct) = DIRECT.get() {
+        direct.cards_own(&joined);
+        return;
+    }
+    let mut feed = feed();
+    feed.cards_own = joined;
+    // Made while this waited.
+    if let Some(direct) = DIRECT.get() {
+        let own = std::mem::take(&mut feed.cards_own);
+        drop(feed);
+        direct.cards_own(&own);
+    }
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -1839,6 +1884,7 @@ pub(crate) fn report(frames: f64) {
 /// `copy_line`.)
 pub(crate) fn line(frames: f64) {
     let c: [u64; 2 * EVENTS + 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let waits = ranges::waits();
     if !made() {
         return;
     }
@@ -1863,8 +1909,8 @@ pub(crate) fn line(frames: f64) {
          enqueue {:.1} ({:.2}), the material constants {:.1} \
          ({:.2}), the record pool {:.1} ({:.2}), views' instance lists {:.1} ({:.2}), writes of ours {:.1} ({:.2}); ranges refused in the card's own \
          memory {:.2} ({:.3} MB), dropped before \
-         the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.0} microseconds; reads of \
-         title memory that faulted {:.2}",
+         the card buffer was made {:.2} ({:.3} MB); the feed's lock held by announcements {:.0} microseconds; waits for a \
+         range's lock {:.1} ({:.0} microseconds, the longest {:.0}); reads of title memory that faulted {:.2}",
         w.0,
         w.1,
         f.0,
@@ -1888,6 +1934,9 @@ pub(crate) fn line(frames: f64) {
         n(c[DROPPED]),
         mb(c[DROPPED + 1]),
         n(c[HELD_US]),
+        n(waits[0]),
+        n(waits[1]) / 1e3,
+        waits[2] as f64 / 1e3,
         n(c[FAULTED]),
     );
     if crate::safecopy::sizes::on() {

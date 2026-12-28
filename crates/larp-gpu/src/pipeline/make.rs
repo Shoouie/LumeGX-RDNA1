@@ -3815,12 +3815,12 @@ fn count_workers() -> usize {
     let env_val = std::env::var("LARP_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
-    let workers = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("low") => (logical / 4).max(1),
-        Some("medium" | "med") => (logical / 2).max(2),
-        Some("high") => (logical * 3 / 4).clamp(2, 24),
-        Some("max" | "full") => logical.clamp(2, 32),
-        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)).unwrap_or((logical * 3 / 4).clamp(2, 24)),
+    let asked = env_val.as_deref().and_then(|value| workers_asked(value, logical));
+    if let Some(value) = env_val.as_deref().filter(|v| asked.is_none() && !v.trim().is_empty()) {
+        tracing::warn!(value, "LARP_PRELOAD_THREADS: not low, medium, high, max or a number; taken as not set");
+    }
+    let workers = match asked {
+        Some(workers) => workers,
         None => {
             let _ = WITHOUT_ASKING.set(workers_for_ram(installed_ram()));
             logical.saturating_sub(1).clamp(2, 24)
@@ -3829,6 +3829,28 @@ fn count_workers() -> usize {
     let without_asking = WITHOUT_ASKING.get_or_init(|| usize::MAX);
     tracing::info!(workers, whatever_the_memory = workers.min(*without_asking), "host pipeline workers: started");
     workers
+}
+
+/// The workers `LARP_PRELOAD_THREADS` asks for on a PC of `logical` processors; none for a value that
+/// says nothing, which is as if it were not set: only what was really asked for goes past the look at
+/// the PC's memory ([`has_room`]).
+fn workers_asked(value: &str, logical: usize) -> Option<usize> {
+    Some(match value.trim().to_ascii_lowercase().as_str() {
+        "low" => (logical / 4).max(1),
+        "medium" | "med" => (logical / 2).max(2),
+        "high" => (logical * 3 / 4).clamp(2, 24),
+        "max" | "full" => logical.clamp(2, 32),
+        n => n.parse::<usize>().ok()?.clamp(1, 32),
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_number_of_workers_that_says_nothing_is_none() {
+    let asked = |value| workers_asked(value, 16);
+    assert_eq!(["low", " Medium", "med", "HIGH", "max", "full"].map(asked), [4, 8, 8, 12, 16, 16].map(Some));
+    assert_eq!(["1", "0", "7 ", "99"].map(asked), [1, 1, 7, 32].map(Some));
+    assert_eq!(["", " ", "fast", "-1", "4.5", "low8", "99999999999999999999999"].map(asked), [None; 7]);
 }
 
 /// The PC's installed memory in bytes, from `GlobalMemoryStatusEx`.
@@ -4372,10 +4394,14 @@ fn leave_out_named() -> &'static [String] {
 /// colour they write is cleared behind its filter each frame
 /// (`crate::ambient`). `LARP_RT_RESOLVES=1` keeps them.
 fn rt_resolve_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    !*KEEP.get_or_init(|| std::env::var("LARP_RT_RESOLVES").is_ok_and(|v| v.trim() == "1"))
-        && !larp_shader::emit::host_ray_queries()
+    hit_shading_left_out()
         && shaders.iter().any(|s| s.stage == "compute" && s.name().is_some_and(|n| n.starts_with(RT_RESOLVE)))
+}
+
+/// Whether they are left out here, once the host's ray queries are known (`crate::hitloops` too).
+pub(crate) fn hit_shading_left_out() -> bool {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    !*KEEP.get_or_init(|| std::env::var("LARP_RT_RESOLVES").is_ok_and(|v| v.trim() == "1")) && !larp_shader::emit::host_ray_queries()
 }
 
 /// The hit shading of ray-traced reflections, a program for each material.

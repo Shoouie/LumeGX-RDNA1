@@ -1495,6 +1495,45 @@ pub(crate) struct FoldItem<'a> {
 }
 
 const FOLD_WORDS: usize = 8;
+/// The word of a record that says its corners.
+const CORNERS: usize = 5;
+
+/// What [`mesh_batch_clamps`] works in: a thread keeps one from batch to batch ([`FoldRoom::take`]).
+#[derive(Default)]
+pub(crate) struct FoldRoom {
+    /// Each record's arguments; None where it can't be clamped.
+    pub out: Vec<Option<Clamped>>,
+    addressed: Vec<Option<(u64, u32, u64, u32, bool)>>,
+    passes: Vec<Pass>,
+    /// The numbers its records rest on.
+    used: Vec<crate::pieces::fullest::Used>,
+}
+
+thread_local! {
+    static FOLD_ROOM: std::cell::Cell<FoldRoom> = const {
+        std::cell::Cell::new(FoldRoom { out: Vec::new(), addressed: Vec::new(), passes: Vec::new(), used: Vec::new() })
+    };
+}
+
+impl FoldRoom {
+    /// The thread's, empty. (A batch has at most [`MOST_PLACES`] records, so it stays small.)
+    pub(crate) fn take() -> FoldRoom {
+        FOLD_ROOM.take()
+    }
+
+    /// Emptied, so that it holds no buffer, for the thread's next batch.
+    pub(crate) fn give_back(mut self) {
+        self.clear();
+        FOLD_ROOM.set(self);
+    }
+
+    fn clear(&mut self) {
+        self.out.clear();
+        self.addressed.clear();
+        self.passes.clear();
+        self.used.clear();
+    }
+}
 
 /// `LARP_MESH_CLAMP_FOLD=0` goes back to one clamp dispatch per record.
 fn fold_on() -> bool {
@@ -1504,56 +1543,56 @@ fn fold_on() -> bool {
 
 /// Clamps a batch's records in as few dispatches as possible: records whose arguments (and
 /// counts) live in the same buffers share one dispatch. Same output as
-/// [`mesh_records_batch_args`] per record; None where a record can't be clamped. `again`: with
-/// the arguments of a second run, after the batch, for what the ring has no room for.
-pub(crate) fn mesh_batch_clamps(
+/// [`mesh_records_batch_args`] per record, in `room.out`; None where a record can't be clamped.
+/// `item` gives record `0..count`. `again`: with the arguments of a second run, after the batch,
+/// for what the ring has no room for.
+pub(crate) fn mesh_batch_clamps<'a>(
     list: &HostList,
-    items: &[FoldItem<'_>],
+    (count, item): (usize, impl Fn(usize) -> FoldItem<'a>),
     (ring, ring_bytes): (u64, u64),
     pair: Pair,
     again: bool,
-) -> Vec<Option<Clamped>> {
+    room: &mut FoldRoom,
+) {
+    room.clear();
+    let FoldRoom { out, addressed, passes, used } = room;
     if !fold_on() {
-        return items
-            .iter()
-            .map(|it| mesh_records_batch_args(list, it.src, it.count, it.stride, it.sizes, (ring, ring_bytes), it.k, pair, again))
-            .collect();
+        out.extend((0..count).map(&item).map(|it| {
+            mesh_records_batch_args(list, it.src, it.count, it.stride, it.sizes, (ring, ring_bytes), it.k, pair, again)
+        }));
+        return;
     }
-    let mut out: Vec<Option<Clamped>> = (0..items.len()).map(|_| None).collect();
-    let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return out };
-    let addressed: Vec<Option<(u64, u32, u64, u32, bool)>> = items
-        .iter()
-        .map(|it| {
-            let bytes = validate_layout((10, it.stride, 1), it.src.1, it.count.map(|(_, off)| off))?;
-            // SAFETY: a live D3D12 buffer resource.
-            let src_base = unsafe { it.src.0.GetGPUVirtualAddress() };
-            if !src_base.is_multiple_of(4) {
-                return None;
-            }
-            let (src_gpu, args_off) = match it.src.1.checked_add(bytes).filter(|&end| end <= u64::from(u32::MAX)) {
-                Some(_) => (src_base, it.src.1 as u32),
-                None => (src_base.checked_add(it.src.1)?, 0),
-            };
-            let (count_gpu, count_off, has) = match it.count {
-                Some((buf, off)) => {
-                    // SAFETY: a live D3D12 buffer resource.
-                    let base = unsafe { buf.GetGPUVirtualAddress() };
-                    if !base.is_multiple_of(4) {
-                        return None;
-                    }
-                    match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
-                        Some(_) => (base, off as u32, true),
-                        None => (base.checked_add(off)?, 0, true),
-                    }
+    out.resize_with(count, || None);
+    let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return };
+    addressed.extend((0..count).map(&item).map(|it| {
+        let bytes = validate_layout((10, it.stride, 1), it.src.1, it.count.map(|(_, off)| off))?;
+        // SAFETY: a live D3D12 buffer resource.
+        let src_base = unsafe { it.src.0.GetGPUVirtualAddress() };
+        if !src_base.is_multiple_of(4) {
+            return None;
+        }
+        let (src_gpu, args_off) = match it.src.1.checked_add(bytes).filter(|&end| end <= u64::from(u32::MAX)) {
+            Some(_) => (src_base, it.src.1 as u32),
+            None => (src_base.checked_add(it.src.1)?, 0),
+        };
+        let (count_gpu, count_off, has) = match it.count {
+            Some((buf, off)) => {
+                // SAFETY: a live D3D12 buffer resource.
+                let base = unsafe { buf.GetGPUVirtualAddress() };
+                if !base.is_multiple_of(4) {
+                    return None;
                 }
-                None => (0, 0, false),
-            };
-            Some((src_gpu, args_off, count_gpu, count_off, has))
-        })
-        .collect();
-    let mut passes: Vec<Pass> = Vec::new();
+                match off.checked_add(4).filter(|&end| end <= u64::from(u32::MAX)) {
+                    Some(_) => (base, off as u32, true),
+                    None => (base.checked_add(off)?, 0, true),
+                }
+            }
+            None => (0, 0, false),
+        };
+        Some((src_gpu, args_off, count_gpu, count_off, has))
+    }));
     let mut i = 0;
-    while i < items.len() {
+    while i < count {
         let Some((src_gpu, ..)) = addressed[i] else {
             i += 1;
             continue;
@@ -1561,7 +1600,7 @@ pub(crate) fn mesh_batch_clamps(
         // Find the run of records sharing buffers.
         let mut run_count: Option<u64> = None;
         let mut j = i;
-        while j < items.len() {
+        while j < count {
             let Some((s, _, count_gpu, _, has)) = addressed[j] else { break };
             if s != src_gpu || (has && run_count.is_some_and(|r| r != count_gpu)) {
                 break;
@@ -1580,8 +1619,9 @@ pub(crate) fn mesh_batch_clamps(
         };
         // SAFETY: `n * FOLD_WORDS` words of upload memory the list holds until it is reset.
         let table_words = unsafe { std::slice::from_raw_parts_mut(words.cast::<u32>(), n * FOLD_WORDS) };
-        for (m, it) in items[i..j].iter().enumerate() {
+        for m in 0..n {
             let Some((_, args_off, _, count_off, has)) = addressed[i + m] else { continue };
+            let it = item(i + m);
             table_words[m * FOLD_WORDS..(m + 1) * FOLD_WORDS].copy_from_slice(&[
                 args_off,
                 count_off,
@@ -1594,7 +1634,7 @@ pub(crate) fn mesh_batch_clamps(
             ]);
             out[i + m] = Some((dst.clone(), at + BATCH_RECORD_BYTES * m as u64, at + BATCH_RECORD_BYTES * (n + m) as u64));
         }
-        let first = &items[i];
+        let first = item(i);
         let constants = [
             10,
             first.stride,
@@ -1617,8 +1657,8 @@ pub(crate) fn mesh_batch_clamps(
         passes.push((src_gpu, run_count.unwrap_or(src_gpu), dst_gpu, constants, n as u32, table));
         i = j;
     }
-    record_passes(c, &list.list(), budget, &passes);
-    out
+    record_passes(c, &list.list(), budget, passes);
+    list.fullest.add(used);
 }
 
 /// Words of the clamp's constants (`b0`): the mesh records' three

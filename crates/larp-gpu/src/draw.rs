@@ -4342,6 +4342,12 @@ thread_local! {
 /// The most of them kept: two batches' worth.
 const ARGS_KEPT: usize = 256;
 
+thread_local! {
+    /// The vector of the executions a batch has replayed ([`State::flush_mesh_items`]), empty, for
+    /// those of the thread's next batch.
+    static ITEMS: std::cell::Cell<Vec<DeferredMesh>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
 /// The root arguments the host list has, by bind point (graphics, compute)
 /// and root parameter, as the binds sent them under the root signature set
 /// there ([`State::host_roots`]): a bind sends an argument only if it is
@@ -8093,6 +8099,9 @@ impl State {
         }
         crate::meshsteps::phase(0);
         crate::meshsteps::lap(crate::meshsteps::Step::D_KEEP);
+        if self.deferred.capacity() == 0 {
+            self.deferred = ITEMS.take();
+        }
         self.deferred.push(item);
         self.deferred_heaps = self.heaps;
         // What the binds sent stands on the host list; the title's topology is set again.
@@ -8180,22 +8189,23 @@ impl State {
         pair.second = !wait;
         let places_from = if pair.early { pair.own_places() } else { usize::from(half) * crate::indirect::MOST_PLACES };
         lap(Step::F_BARRIER0);
-        let fold: Vec<crate::indirect::FoldItem<'_>> = items
-            .iter()
-            .enumerate()
-            .map(|(k, it)| {
-                note_batched(list, it, "clamp");
-                crate::indirect::FoldItem {
-                    src: (&it.src.0, it.src.1),
-                    count: it.count.as_ref().map(|(b, at)| (b, *at)),
-                    stride: it.stride,
-                    sizes: (it.per_part, it.corners, it.rb),
-                    k: places_from + k,
-                }
-            })
-            .collect();
-        let args = crate::indirect::mesh_batch_clamps(list, &fold, (buffer.gpu, buffer.bytes), pair, again);
-        drop(fold);
+        items.iter().for_each(|it| note_batched(list, it, "clamp"));
+        let record = |k: usize| {
+            let it = &items[k];
+            crate::indirect::FoldItem {
+                src: (&it.src.0, it.src.1),
+                count: it.count.as_ref().map(|(b, at)| (b, *at)),
+                stride: it.stride,
+                sizes: (it.per_part, it.corners, it.rb),
+                k: places_from + k,
+                fullest: it.fullest,
+            }
+        };
+        let with = items.iter().filter(|it| it.fullest.is_some()).count();
+        crate::pieces::fullest::batch(with, items.len() - with);
+        let mut room = crate::indirect::FoldRoom::take();
+        crate::indirect::mesh_batch_clamps(list, (items.len(), record), (buffer.gpu, buffer.bytes), pair, again, &mut room);
+        let args = &room.out;
         lap(Step::F_A_TAIL);
         if pair.early {
             crate::meshrecords::clamped_early(list, buffer, wait);
@@ -8208,7 +8218,7 @@ impl State {
         let plain = (crate::meshrecords::plain_signature(false), crate::meshrecords::plain_signature(true));
         let skip_binds = skip_binds();
         crate::cardzones::own(list, "layer: mesh records batch, compute");
-        name_batch(list, &items, &args, false);
+        name_batch(list, &items, args, false);
         // SAFETY: an open list; the pipelines and root signatures are held by the items (and
         // the list keeps them), the arguments' places are the list's scratch; each item's root
         // arguments were sent under its own root signature, set again here.
@@ -8220,7 +8230,7 @@ impl State {
             // (`crate::recordshortcuts`); kept for this loop of this flush only.
             let mut sigs = crate::recordshortcuts::Reuse::new(shortcuts);
             skip();
-            for (k, (it, a)) in items.iter().zip(&args).enumerate() {
+            for (k, (it, a)) in items.iter().zip(args).enumerate() {
                 let Some((res, at, _)) = a else { continue };
                 // No root argument: the place comes through the place view.
                 if let (Some(place), Some(signature), Some(gpu)) =
@@ -8285,7 +8295,7 @@ impl State {
         crate::meshrecords::after_compute(list, buffer, None);
         lap(Step::F_AFTER);
         crate::cardzones::own(list, "layer: mesh records batch, draws");
-        name_batch(list, &items, &args, true);
+        name_batch(list, &items, args, true);
         // SAFETY: as above.
         unsafe {
             l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
@@ -8294,7 +8304,7 @@ impl State {
             let mut prev: Option<&DeferredMesh> = None;
             let mut prev_sig = 0usize;
             let mut sigs = crate::recordshortcuts::Reuse::new(shortcuts);
-            for (k, (it, a)) in items.iter().zip(&args).enumerate() {
+            for (k, (it, a)) in items.iter().zip(args).enumerate() {
                 let (Some((res, at, _)), Some((pso, rs)), Some(param)) = (a, &it.draw, it.records_vs) else {
                     continue;
                 };
@@ -8358,7 +8368,7 @@ impl State {
         }
         if again {
             crate::cardzones::own(list, "layer: mesh records batch, what had no room");
-            for (k, (it, a)) in items.iter().zip(&args).enumerate() {
+            for (k, (it, a)) in items.iter().zip(args).enumerate() {
                 let Some((res, _, at)) = a else { continue };
                 self.run_again(list, buffer, it, (res, *at), crate::indirect::mesh_place(Some(places_from + k)), &plain);
             }
@@ -8389,8 +8399,10 @@ impl State {
                 kept.push((std::mem::take(&mut it.compute_args), std::mem::take(&mut it.graphics_args)));
             }
         });
-        drop(items);
-        drop(args);
+        // Both let go of what they held here, as ever; their room is the next batch's.
+        items.clear();
+        ITEMS.set(items);
+        room.give_back();
         lap(Step::F_DROP);
         laps.lap(crate::census::STEP_R_FLUSH);
         if let Some(started) = timed {
@@ -8595,7 +8607,7 @@ impl State {
                     if let Some((param, dword)) = base {
                         l.SetComputeRoot32BitConstant(param, k * per_part, dword);
                     }
-                    l.ExecuteIndirect(&dispatch, 1, &args, off, None, 0);
+                    l.ExecuteIndirect(dispatch, 1, &args, off, None, 0);
                     let to_read = ix.filter(|_| indexed).and_then(|ix| {
                         let t = crate::meshrecords::transition(ix, ix_state, D3D12_RESOURCE_STATE_INDEX_BUFFER);
                         ix_state = D3D12_RESOURCE_STATE_INDEX_BUFFER;
@@ -8606,7 +8618,7 @@ impl State {
                     p.first_bind().run(|| l.SetPipelineState(&p.pso));
                     self.bias_after(list, p);
                     if r.draw {
-                        l.ExecuteIndirect(&draw, 1, &args, off + 12, None, 0);
+                        l.ExecuteIndirect(draw, 1, &args, off + 12, None, 0);
                     }
                 }
             }
@@ -11246,14 +11258,14 @@ impl State {
                 for part in 0..pieces {
                     list.list().SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.list().ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+                    list.list().ExecuteIndirect(*signature, 1, &bounded, at, None, 0);
                 }
                 list.list().SetComputeRoot32BitConstant(*param, 0, *dword);
                 self.sent.forget(true, *param);
             } else {
                 crate::drawcalls::timed(crate::drawcalls::Call::ExecuteIndirect, || {
                     list.list().ExecuteIndirect(
-                        &signature,
+                        signature,
                         max,
                         &bounded,
                         at,
@@ -11492,30 +11504,30 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
 
 /// The host command signature for one argument of `kind` with records
 /// `stride` bytes apart (no root arguments, so no root signature), made
-/// once.
-fn host_signature(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    type Made = Vec<((u32, u32), ID3D12CommandSignature)>;
+/// once and never released: lent, it outlives every list that names it.
+fn host_signature(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
+    type Made = Vec<((u32, u32), &'static ID3D12CommandSignature)>;
     // Each thread keeps the ones it asked for: the lock is taken at a
     // thread's first ask of a kind only.
     thread_local! {
         static MINE: std::cell::RefCell<Made> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let mine = MINE.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|(_, s)| s.clone()));
+    let mine = MINE.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|&(_, s)| s));
     if mine.is_some() {
         return mine;
     }
     let signature = host_signature_made(kind, stride)?;
-    MINE.with_borrow_mut(|m| m.push(((kind, stride), signature.clone())));
+    MINE.with_borrow_mut(|m| m.push(((kind, stride), signature)));
     Some(signature)
 }
 
 /// [`host_signature`], from the signatures every thread shares.
-fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
-    static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
+fn host_signature_made(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignature> {
+    static MADE: std::sync::Mutex<Vec<((u32, u32), &'static ID3D12CommandSignature)>> =
         std::sync::Mutex::new(Vec::new());
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
-        return Some(s.clone());
+    if let Some(&(_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
+        return Some(s);
     }
     let argument = D3D12_INDIRECT_ARGUMENT_DESC {
         Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32),
@@ -11540,10 +11552,11 @@ fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature>
         once!(error = %e, kind, stride, "host command signature: refused");
         return None;
     }
-    let signature = signature?;
+    // (One a kind and stride for the whole process, as the list of them always kept.)
+    let signature: &'static ID3D12CommandSignature = Box::leak(Box::new(signature?));
     #[cfg(feature = "diagnostics")]
-    crate::passes::signature(&signature, kind);
-    made.push(((kind, stride), signature.clone()));
+    crate::passes::signature(signature, kind);
+    made.push(((kind, stride), signature));
     Some(signature)
 }
 

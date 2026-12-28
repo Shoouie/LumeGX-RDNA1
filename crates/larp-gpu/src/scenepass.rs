@@ -82,6 +82,7 @@ static HOST_KNOWN: AtomicBool = AtomicBool::new(false);
 /// Called by the host device's set-up right after the host's ray queries are known.
 pub(crate) fn host_known() {
     HOST_KNOWN.store(true, std::sync::atomic::Ordering::Release);
+    crate::hitloops::decide();
 }
 
 /// Whether [`host_known`] was called.

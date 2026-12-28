@@ -379,8 +379,8 @@ fn mapped_read(caller: usize, bytes: usize) {
 ///    its shaders write and once as a range its card copies write (it is
 ///    released once);
 /// 2. a snapshot given back with parts still noted for
-///    [`take_snapshots`] (they would be copied into memory handed to
-///    another copy, and the range compared with nothing);
+///    [`take_snapshots`] (they are not taken: that memory may be handed to
+///    another copy. The range is compared with nothing);
 /// 3. unused;
 /// 4. a landing's compare or merge of a declared range of a copy in the
 ///    PC's memory that found no snapshot: what shaders wrote there is not
@@ -987,6 +987,22 @@ const WIDE_JOB: usize = 1 << 20;
 /// The snapshots noted while a submission is prepared
 /// (from, to, bytes), taken by [`take_snapshots`].
 static SNAPS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
+
+/// Takes the parts that go into `[lo, hi)` out of `snaps`: how many.
+fn forget_noted(snaps: &mut Vec<(usize, usize, usize)>, lo: usize, hi: usize) -> usize {
+    let before = snaps.len();
+    snaps.retain(|&(_, to, _)| to < lo || to >= hi);
+    before - snaps.len()
+}
+
+#[cfg(test)]
+#[test]
+fn parts_noted_for_a_snapshot_given_back_are_not_copied() {
+    let mut snaps = vec![(1, 99, 1), (2, 100, 8), (3, 200, 1), (4, 192, 8), (5, 150, 9)];
+    assert_eq!(forget_noted(&mut snaps, 100, 200), 3);
+    assert_eq!(snaps, [(1, 99, 1), (3, 200, 1)]);
+    assert_eq!(forget_noted(&mut snaps, 100, 200), 0);
+}
 
 /// When a submission's refreshes are done and before its lists go to the
 /// card: takes the snapshots [`Shadow::writing`] noted.
@@ -2813,8 +2829,8 @@ impl Shadow {
             // `pending`, `before`, `SNAPS`, as in `writing`).
             {
                 let (lo, hi) = (bytes.as_ptr() as usize, bytes.as_ptr() as usize + bytes.capacity());
-                let snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
-                let noted = snaps.iter().filter(|&&(_, to, _)| to >= lo && to < hi).count();
+                // (Not copied then: the memory may be another's by that time.)
+                let noted = forget_noted(&mut SNAPS.lock().unwrap_or_else(|e| e.into_inner()), lo, hi);
                 if noted > 0 {
                     let (id, start) = (self.id, self.start);
                     race(2, || format!("copy {id} at {start:#x}: snapshot given back with {noted} parts noted, {} ranges released now", ranges.len()));

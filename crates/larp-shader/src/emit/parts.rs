@@ -1,5 +1,6 @@
-//! Parts of the translator that are tried one by one, each behind a switch of its own that is
-//! off by default, on RDNA 1 (RX 5000) alone.
+//! Parts of the translator that name the programs they change, each behind a switch of its own,
+//! on RDNA 1 (RX 5000) alone: three are on there unless their switch is `0`, the others are tried
+//! one by one and off unless it is `1` ([`List::usual`]).
 //!
 //! A switch that is part of the global key ([`crate::SWITCHES`]) makes every program again.
 //! These name the programs they change ([`LISTS`], data beside the rules by hash), and the key
@@ -38,20 +39,22 @@ pub enum Part {
 struct List {
     part: Part,
     switch: &'static str,
+    /// Whether it is on where its switch is not set.
+    usual: bool,
     /// Sorted.
     programs: &'static [u64],
 }
 
 const LISTS: [List; 7] = [
-    List { part: Part::CarExits, switch: "LARP_CAR_EXITS", programs: include!("by_hash/car_exits.rs") },
-    List { part: Part::KillSplits, switch: "LARP_KILL_SPLITS", programs: include!("by_hash/kill_splits.rs") },
-    List { part: Part::LoopExits, switch: "LARP_LOOP_EXITS", programs: include!("by_hash/loop_exits.rs") },
-    List { part: Part::AlikeReads, switch: "LARP_ALIKE_READS", programs: include!("by_hash/alike_reads.rs") },
+    List { part: Part::CarExits, switch: "LARP_CAR_EXITS", usual: false, programs: include!("by_hash/car_exits.rs") },
+    List { part: Part::KillSplits, switch: "LARP_KILL_SPLITS", usual: true, programs: include!("by_hash/kill_splits.rs") },
+    List { part: Part::LoopExits, switch: "LARP_LOOP_EXITS", usual: true, programs: include!("by_hash/loop_exits.rs") },
+    List { part: Part::AlikeReads, switch: "LARP_ALIKE_READS", usual: true, programs: include!("by_hash/alike_reads.rs") },
     // cascadeshadows_classify:CS_ShadowTileClassify, which reads the boxes of the interiors.
-    List { part: Part::BoxDwords, switch: "LARP_BOX_DWORDS", programs: &[0x9991_e29f_eaa2_6e3e] },
+    List { part: Part::BoxDwords, switch: "LARP_BOX_DWORDS", usual: false, programs: &[0x9991_e29f_eaa2_6e3e] },
     // TL_PS_NoDir_PBR_MATERIAL_TRANSLUCENCY, the draw one player's RX 5600 XT stopped at three times.
-    List { part: Part::LightWalk, switch: "LARP_LIGHT_WALK", programs: &[0x1702_071f_810b_ed34] },
-    List { part: Part::LightWalks, switch: "LARP_LIGHT_WALKS", programs: include!("by_hash/light_walks.rs") },
+    List { part: Part::LightWalk, switch: "LARP_LIGHT_WALK", usual: false, programs: &[0x1702_071f_810b_ed34] },
+    List { part: Part::LightWalks, switch: "LARP_LIGHT_WALKS", usual: false, programs: include!("by_hash/light_walks.rs") },
 ];
 
 /// The lists turned on beside the switches ([`turn_on`]), a bit each.
@@ -64,13 +67,22 @@ pub fn turn_on(switch: &str) {
     }
 }
 
-/// Whether each list's switch is `1` or it was turned on, in the order of [`LISTS`]; the card is asked at each use.
+/// Whether each list is on by its switch or was turned on, in the order of [`LISTS`]; the card is asked at each use.
 fn asked() -> [bool; LISTS.len()] {
     static ASKED: std::sync::OnceLock<[bool; LISTS.len()]> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
         let turned = TURNED_ON.load(std::sync::atomic::Ordering::Relaxed);
-        std::array::from_fn(|k| turned & 1 << k != 0 || std::env::var(LISTS[k].switch).is_ok_and(|v| v.trim() == "1"))
+        std::array::from_fn(|k| turned & 1 << k != 0 || is_on(LISTS[k].usual, std::env::var(LISTS[k].switch).ok().as_deref()))
     })
+}
+
+/// A switch's value: `1` on, `0` off, anything else as it is without it.
+fn is_on(usual: bool, value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => usual,
+    }
 }
 
 fn listed(asked: &[bool; LISTS.len()], h: u64) -> Option<Part> {
@@ -122,12 +134,17 @@ pub fn on() -> Vec<(&'static str, usize)> {
     LISTS.iter().zip(asked()).filter(|(_, on)| *on).map(|(l, _)| (l.switch, l.programs.len())).collect()
 }
 
+/// Whether the part of `switch` is on for its programs on this host.
+pub fn is_on_here(switch: &str) -> bool {
+    on().iter().any(|(s, _)| *s == switch)
+}
+
 /// The switches that are set to `1` and do nothing on this host.
 pub fn without_effect() -> Vec<&'static str> {
     if super::lower::host_rdna1() {
         return Vec::new();
     }
-    LISTS.iter().zip(asked()).filter(|(_, on)| *on).map(|(l, _)| l.switch).collect()
+    LISTS.iter().filter(|l| std::env::var(l.switch).is_ok_and(|v| v.trim() == "1")).map(|l| l.switch).collect()
 }
 
 #[cfg(test)]
@@ -148,6 +165,17 @@ mod tests {
             for h in l.programs {
                 assert!(all.insert(h), "{h:016x} is in {} and in another list", l.switch);
             }
+        }
+    }
+
+    /// Three are on where nothing is set and `0` takes each back; the others wait for a `1`.
+    #[test]
+    fn what_is_on_without_a_switch() {
+        let usual: Vec<_> = LISTS.iter().filter(|l| is_on(l.usual, None)).map(|l| l.switch).collect();
+        assert_eq!(usual, ["LARP_KILL_SPLITS", "LARP_LOOP_EXITS", "LARP_ALIKE_READS"]);
+        for l in &LISTS {
+            assert!(is_on(l.usual, Some(" 1 ")) && !is_on(l.usual, Some("0")));
+            assert_eq!(is_on(l.usual, Some("")), l.usual);
         }
     }
 

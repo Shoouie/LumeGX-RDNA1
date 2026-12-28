@@ -389,8 +389,8 @@ thread_local! {
 }
 
 /// Whether the program being translated is a big pixel program that kills pixels itself and gets
-/// structured regions too (`bitcode::joins`, as [`structured_exits`]; `LARP_KILL_SPLITS=1`,
-/// [`parts`]). Their kills lie at different depths of their branches and share exits and tails,
+/// structured regions too (`bitcode::joins`, as [`structured_exits`]; on for RX 5000 unless
+/// `LARP_KILL_SPLITS=0`, [`parts`]). Their kills lie at different depths of their branches and share exits and tails,
 /// and AMD's compiler then keeps some 45 registers more all the way (gfx1010: 229 to 185, a
 /// fifth wave, in each of the eleven lit forward programs two scenes draw). Exact either way.
 /// Other pixel programs are left alone: those of people came out longer.
@@ -423,14 +423,16 @@ pub fn path_conditions(pixel: bool) -> bool {
 
 /// Whether a pixel stopped by the loop limit leaves the loop by the loop's own exit and goes on
 /// from there, as loops that end in a test do, in place of a discard (`lower`'s `loop_ends`), in
-/// the program being translated (`LARP_LOOP_EXITS=1`, [`parts`]). A program that kills nothing
-/// itself then has no discard, and AMD's compiler no killed lanes to keep.
+/// the program being translated (RX 5000 unless `LARP_LOOP_EXITS=0`, [`parts`]). A program that kills nothing
+/// itself then has no discard, and AMD's compiler no killed lanes to keep. Not in a program's form for
+/// draws with a sample mask ([`translate_quad_masked`]): that one kills pixels first of all, so it keeps
+/// its first-lane reads (`bitcode::lanes`) and nothing would be won.
 pub(crate) fn loop_exits() -> bool {
-    parts::here() == Some(parts::Part::LoopExits)
+    parts::here() == Some(parts::Part::LoopExits) && !lower::quad_masked()
 }
 
 /// Whether first-lane reads of values alike in every lane are left out of the program being
-/// translated (`bitcode::lanes`; `LARP_ALIKE_READS=1`, or the programs of [`loop_exits`]).
+/// translated (`bitcode::lanes`; RX 5000 unless `LARP_ALIKE_READS=0`, and the programs of [`loop_exits`]).
 pub(crate) fn alike_reads_left_out() -> bool {
     matches!(parts::here(), Some(parts::Part::AlikeReads | parts::Part::LoopExits))
 }

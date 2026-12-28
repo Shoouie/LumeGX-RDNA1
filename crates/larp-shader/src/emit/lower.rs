@@ -2987,6 +2987,11 @@ pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
     crate::setting::with(&QUAD_MASK, true, f)
 }
 
+/// Whether [`with_quad_mask`] holds on this thread.
+pub(super) fn quad_masked() -> bool {
+    QUAD_MASK.get()
+}
+
 /// Runs `f` with console wave64 compute programs lowered as for a host of 64-lane waves and
 /// then rewritten so that every host thread carries console lanes `n` and `n + 32`
 /// ([`super::shader::Shader::pair_lanes`]): a host wave of 32 then is a whole console wave.

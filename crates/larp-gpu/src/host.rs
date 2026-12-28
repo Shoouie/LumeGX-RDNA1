@@ -2833,6 +2833,14 @@ fn create() -> windows::core::Result<Host> {
         // for them hung the GPU there (`docs/rx5700xt-records-hang.md`).
         let rdna1 = generation == Some(crate::amdgen::AmdGen::Rdna1);
         larp_shader::emit::set_host_rdna1(rdna1);
+        // Halves rounded by the adder in the listed programs (`LARP_HALF_ADDER`), for cards that
+        // round by the remainder, once this one has shown the same bits.
+        if rdna1
+            && larp_shader::emit::half_adder_asked() != Some(false)
+            && larp_shader::emit::host_half_convert(false) == larp_shader::emit::half_check::CardHalf::Remainder
+        {
+            larp_shader::emit::set_host_half_adder(crate::half_check::adder_passes(&device, &queue));
+        }
         if larp_shader::emit::ps_nonuniform_first_lane() {
             tracing::info!(
                 rdna1,
@@ -2957,6 +2965,12 @@ fn say_features(caps: &crate::caps::Caps, native_half: bool, rdna2: bool) {
         larp_shader::emit::ps_nonuniform_first_lane(),
         "on an RDNA 1 card",
     );
+    for (what, switch) in [
+        ("pixel programs without first-lane reads of what every lane holds alike", "LARP_ALIKE_READS"),
+        ("pixel programs that leave a loop past its limit by its own end", "LARP_LOOP_EXITS"),
+    ] {
+        said(what, switch, larp_shader::emit::parts::is_on_here(switch), "listed programs on an RDNA 1 card");
+    }
     said("structure builder fences", "LARP_BVH_FENCES", larp_shader::emit::bvh_fences_enabled(), "on an AMD card");
     let threads = crate::threadpol::policy_name();
     said("frame threads' priorities by role", "LARP_FRAME_THREADS", threads != "off", threads);

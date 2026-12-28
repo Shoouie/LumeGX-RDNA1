@@ -448,6 +448,8 @@ fn translation_profile() {
     larp_shader::emit::set_host_max_wave(host.max_wave);
     larp_shader::emit::set_host_native_half(host.native_half);
     larp_shader::emit::set_host_half_convert(host.half[0], host.half[1]);
+    // (every AMD card seen passes; the translator asks it on RDNA 1 only, by the program)
+    larp_shader::emit::set_host_half_adder(host.amd);
     larp_shader::emit::set_host_barycentrics(host.barycentrics);
     larp_shader::emit::set_host_ray_queries(host.ray_queries);
     let (heap, title) = crate::descriptor::host::portable_view_limits();

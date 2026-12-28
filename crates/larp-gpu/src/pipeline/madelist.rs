@@ -165,7 +165,8 @@ fn file() -> Option<PathBuf> {
 /// translator, its rules by program, the layer's own stages, the host descriptions), the host's
 /// translation settings, the graphics card and its driver, the replacements, the programs an earlier
 /// run learned to translate another way, the switches of the host descriptions, and those that change
-/// single programs alone ([`BY_PROGRAM`], and whether the title lights our rays' hits). `None` where
+/// single programs alone ([`BY_PROGRAM`], whether the title lights our rays' hits, and what the card's
+/// check of `LARP_HALF_ADDER` said). `None` where
 /// each pipeline is to be looked at.
 fn stamp() -> Option<[u8; 32]> {
     let settings = super::make::name_settings()?;
@@ -183,6 +184,7 @@ fn stamp() -> Option<[u8; 32]> {
         learned,
         format!("{settings} {}", super::host::name_settings()).into_bytes(),
         by_program(|name| std::env::var(name).ok()).into_bytes(),
+        vec![crate::half_check::adder_answer()],
         crate::swrttitle::stamp().into_bytes(),
     ];
     Some(stamp_of(&parts))

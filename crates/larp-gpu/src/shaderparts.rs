@@ -1,4 +1,4 @@
-//! What of the translator's parts on trial (`larp_shader::emit::parts`) a run used: a line at the
+//! What of the translator's parts by program (`larp_shader::emit::parts`) a run used: a line at the
 //! first program for each switch that is on, and at the end of the pipeline hold and of the run
 //! how many of its programs came through, and how many of those were made in this run.
 

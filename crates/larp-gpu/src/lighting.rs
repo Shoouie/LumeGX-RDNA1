@@ -375,6 +375,11 @@ pub(crate) fn prepare() -> bool {
 fn make_both() {
     let first = CHOICE.drawn();
     for light in [first, first.other()] {
+        // (The flat fill is for small cards: the other light is made only when it is asked for.)
+        if light != first && CHOICE.asked() == first && crate::screenprobes::flat_fill() {
+            PREPARING.store(false, Relaxed);
+            return;
+        }
         if light != first {
             tracing::info!(?light, "lighting: the other light's programs made too, for the F10 menu's choice (its parts are named below; it is not drawn)");
         }

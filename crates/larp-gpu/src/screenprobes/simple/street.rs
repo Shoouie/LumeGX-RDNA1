@@ -14,6 +14,7 @@ mod drives;
 mod fars;
 mod films;
 mod filter;
+mod flat;
 mod held;
 mod levels;
 mod loops;
@@ -313,6 +314,8 @@ enum Way {
     Glowing,
     /// The simple light held steady, its levels counted.
     Steady,
+    /// The flat fill.
+    Flat,
     Trace,
     /// The trace as in play, with the parts of the lighting set that keep light by its place.
     Now,
@@ -320,7 +323,7 @@ enum Way {
 
 impl Way {
     fn simple(self) -> bool {
-        matches!(self, Way::Simple | Way::Glowing | Way::Steady)
+        matches!(self, Way::Simple | Way::Glowing | Way::Steady | Way::Flat)
     }
     fn in_play(self) -> bool {
         self == Way::Now
@@ -449,6 +452,7 @@ impl Bench {
             Way::Simple => tried(carried_as_asked(super::mended()) + super::glare::define(true) + &super::levels(super::room::left() || std::env::var_os("LARP_SIMPLE_ROOM_LEFT").is_none()) + &super::text(true, false, false)),
             Way::Glowing => super::mended().to_owned() + &super::text(false, false, false),
             Way::Steady => super::mended().to_owned() + &super::text(true, true, true),
+            Way::Flat => super::flat::text(),
             Way::Trace => source_with(true, false, &["OCC_OWN", "OCC_START", "OCC_THIN", "OCC_NO_BODIES"]),
             Way::Now => kept::nights().to_owned() + &swapped(source_with(true, false, &NOW.into_iter().chain(kept::glow_held().then_some(kept::GLOW_HELD)).chain(kept::trials()).chain(super::solid::TRIED.get().unwrap_or_else(|| std::env::var("LARP_PROBE_SKYWARD").is_ok_and(|v| v.trim() == "1")).then_some(SKYWARD)).chain(NEAREST.get().then_some(PIXEL_NEAREST)).chain(std::env::var("LARP_PROBE_FAR").map_or(true, |v| v.trim() != "0").then_some(street::FAR_LIGHT)).collect::<Vec<_>>())),
         };
@@ -468,6 +472,7 @@ impl Bench {
                     .chain([(card.pso(&text, s!("simple_probes")), [PROBES, 1, 1], true), (card.pso(&text, s!("keep_view")), [W.div_ceil(16), H.div_ceil(16), 1], true)])
                     .collect::<Vec<_>>(),
             ),
+            Way::Flat => (vec![], vec![(card.pso(&text, s!("flat_probes")), [PROBES, 1, 1], true)]),
             Way::Trace => (vec![(card.pso(&text, s!("sky_mean")), [1, 1, 1], true)], traced_steps().collect()),
             Way::Now => {
                 let own = |entry, groups: [u32; 3]| (card.pso(&text, entry), groups, true);

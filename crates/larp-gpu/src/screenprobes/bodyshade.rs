@@ -61,7 +61,7 @@ pub(super) fn passes() -> impl Iterator<Item = &'static str> {
 }
 /// Whether a dispatch of `hash` is one to put the light back before and to shade behind.
 pub(crate) fn wanted(hash: &str) -> bool {
-    crate::ambient::PROBES.contains(&hash) && level() != 0
+    crate::ambient::PROBES.contains(&hash) && level() != 0 && !simple::flat::on()
 }
 
 pub(super) struct Made {

@@ -264,6 +264,7 @@ pub(super) fn pipe(device: &ID3D12Device, pass: &Pass) -> Option<&'static Probes
     .as_ref()
 }
 
+pub(crate) mod flat;
 pub(super) mod glare;
 mod room;
 pub(super) mod solid;

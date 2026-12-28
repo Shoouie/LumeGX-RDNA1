@@ -91,7 +91,7 @@ fn later(reach: u32) -> u32 {
 
 /// Whether a dispatch of `hash` is followed by the fill ([`dispatched`]).
 pub(crate) fn after_wanted(hash: &str) -> bool {
-    crate::ambient::PROBES.contains(&hash) && on()
+    crate::ambient::PROBES.contains(&hash) && on() && !simple::flat::on()
 }
 
 /// How much shorter than a neighbour's a pixel's history is before it takes the neighbour's (in frames).

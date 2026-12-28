@@ -40,7 +40,7 @@ fn traced() -> bool {
     })
 }
 pub(super) fn on() -> bool {
-    simple::on() || traced()
+    (simple::on() && !simple::flat::asked()) || traced()
 }
 
 /// The shader's name of [`glow_held`].

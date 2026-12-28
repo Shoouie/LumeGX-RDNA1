@@ -76,6 +76,10 @@ pub(super) fn keeps(device: &ID3D12Device) -> windows::core::Result<ID3D12Resour
     if !by_need() {
         return counted(device, KEEPS, SKY_BYTES + lamppics::room());
     }
+    // (The flat fill keeps nothing: the least a view of it may stand on.)
+    if simple::flat::on() {
+        return counted(device, KEEPS, 65_536);
+    }
     static ONE: Mutex<Option<ID3D12Resource>> = Mutex::new(None);
     let mut one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(have) = one.as_ref() {

@@ -185,6 +185,11 @@ pub(crate) fn simple_lit() -> bool {
     simple::on()
 }
 
+/// Whether the simple light, where it is drawn, is the flat fill and it is chosen.
+pub(crate) fn flat_fill() -> bool {
+    simple::flat::on()
+}
+
 /// Whether our pass traces the probes' light (`LARP_SCREEN_PROBES_TRACE=0`: the light is left at zero).
 fn trace() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1342,6 +1347,7 @@ pub(crate) fn warm(device: &ID3D12Device) -> bool {
                 sun::passes(device);
             }
         }
+        simple::flat::pipe(device, pass);
         simple::pipe(device, pass);
         simple::steady::pipe(device, pass);
         lean::warm(device, pass);
@@ -1364,7 +1370,7 @@ pub(crate) fn make(light: crate::lighting::Light) -> bool {
     bodyshade::warm(&host.device, pass);
     lean::warm(&host.device, pass);
     lamppics::warm(&host.device);
-    !simple::on() || simple::pipe(&host.device, pass).is_some()
+    !simple::on() || simple::flat::pipe(&host.device, pass).is_some() || simple::pipe(&host.device, pass).is_some()
 }
 
 /// Whether what `light` is drawn with beside its programs is there, or made at its first trace ([`buffers`]).
@@ -1795,6 +1801,10 @@ fn traced_pass(
         SAID.call_once(|| tracing::warn!(format = d.Format.0, "screen probes: the scene's depth is of a format not read; no trace"));
         return false;
     };
+    if let Some(pipe) = simple::flat::pipe(device, pass) {
+        simple::flat::record(list, device, pass, pipe, list7, t, probes, table, at);
+        return false;
+    }
     let (width, height) = (d.Width as u32, d.Height);
     let history = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
     let history = history.as_ref().filter(|h| h.width == width.div_ceil(2) && h.height == height.div_ceil(2));
@@ -2357,6 +2367,10 @@ pub(crate) fn lit(list: &HostList, state: &mut crate::draw::State, colour: This,
         return;
     }
     let _light = crate::lighting::hold();
+    // (The flat fill reads no picture.)
+    if simple::flat::on() {
+        return;
+    }
     // (Nothing, where the trace of this frame was told of the cut by the title's own word.)
     let reset = reset && cutword::WORD.lock().unwrap_or_else(|e| e.into_inner()).picture(cutword::now(), crate::frame::current());
     if reset {

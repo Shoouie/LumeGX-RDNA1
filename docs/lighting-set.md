@@ -1,4 +1,8 @@
-# Lighting without ray tracing
+# The earlier light without ray tracing
+
+Since 1.0.17 there are [two lights](environment-variables.md#the-two-lights) to choose from: the game's own ray-traced light,
+also on cards without ray tracing, and a simple one. This page is about the light LumeGX had before. It still runs with
+`LARP_RT_LOWERED=0`, and with a build of the game LumeGX does not know `LARP_RT_LOWERED` for.
 
 On a card without ray tracing (RX 5000 series and older), or with the title's ray tracing turned off
 (`LARP_RAY_QUERIES=0`), the title's screen probes get no light from their rays, and rooms, windows and covered streets

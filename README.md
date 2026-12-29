@@ -47,7 +47,7 @@ card's own caps); the switches force the same on other cards, for testing.
 |---|---|---|
 | **Mesh shaders** (tier 0) | Every mesh program is translated a second way, as a compute program that writes what it outputs into a buffer of ours (**mesh records**); a vertex shader of ours draws those records with the game's pixel shader. Indirect mesh executions are run in batches, and the barriers between a part's compute pass and its draw name their stages. | `LARP_MESH_RECORDS=1`, `LARP_MESH_RECORDS_MB` (128), `LARP_MESH_RECORDS_BATCH` (32), `LARP_MESH_RECORDS_SYNC` |
 | **Barycentrics** | Pixel programs that read `SV_Barycentrics` or `GetAttributeAtVertex` read inputs a geometry stage of ours writes. | `LARP_BARYCENTRICS=0` |
-| **Ray tracing 1.1** | Ray queries miss, and structure walks over title memory answer as an empty structure: the passes run and find nothing. In place of the bounce light, the [lighting set](docs/lighting-set.md) traces the screen probes' light against the picture. The ray-traced reflections' hit shading is left out and their misses (the sky) are scaled down. | `LARP_RAY_QUERIES=0`, `LARP_EMPTY_WALKS`, `LARP_LIGHT_SET`, `LARP_RT_MISS_SCALE` (0.25) |
+| **Ray tracing 1.1** | With the light *Ray traced* the game's own ray programs run as ordinary shaders. *Simple* is a flat, even light that takes much less of the card. See [the two lights](docs/environment-variables.md#the-two-lights); with a build of the game LumeGX does not know this for, the earlier [lighting set](docs/lighting-set.md) stands in. | `LARP_RT_LOWERED`, `LARP_SIMPLE_FLAT` |
 
 Also on RDNA 1: pixel programs read heap indices marked non-uniform as one value for the wave
 (`LARP_PS_NONUNIFORM_FIRST_LANE`, on by default by the card's PCI id). AMD's own waterfall loops
@@ -110,9 +110,8 @@ changed translates every shader again.
   runs some 15 passes more from then on. Change those settings, then restart.
 - **A GPU hang on this card can take Windows down** (unexpected shutdowns, once a bug check
   `0xD1`). Save your work elsewhere before a test.
-- Ray-traced light is a stand-in: the fill is chosen by eye against the console's picture, not
-  the console's light. `LARP_EXPOSURE_DROP` (a lower ceiling for the title's auto exposure) is
-  there but off by default.
+- *Simple* light is flatter than the game's, and leaves out what rays add, such as the light bounced from wall to wall and
+  ray-traced reflections.
 
 ### Diagnostics
 
@@ -176,7 +175,7 @@ Such a PC gets the message `LumeGX cannot use this PC's graphics` before the gam
 | **`exit -2005270523`** (`0x887A0005` after loading screen) | **GPU Device Removed.** On NVIDIA, run `& "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048` (or `1024`) from **Admin PowerShell**. On 8–12 GB cards, use `series-s.cmd`, a lighter upscaler mode or a lower resolution, no frame generation, and leave `stream_budget = auto`. |
 | **`DXGI_ERROR_DEVICE_HUNG`** (`0x887A0006`) on an **RX 5000 (RDNA 1)** | Use a build of this branch with `LARP_PS_NONUNIFORM_FIRST_LANE` on (the default there). If a hang comes back, `LARP_SKINNED_RECORDS=0` leaves peds and vehicles out; the next run turns `LARP_D3D12_DRED` on by itself, so send that run's log. |
 | **No mesh shaders / missing geometry on an RX 5000** | Builds without mesh records drop every mesh dispatch there. Build this branch; the log says `mesh programs: run as compute programs`. |
-| **Rooms too dark or blown out on a card without ray tracing** | The [lighting set](docs/lighting-set.md) stands in for ray-traced bounce light. Check that `LARP_LIGHT_SET` is not `0`; its page lists the switches. |
+| **Rooms too dark or blown out on a card without ray tracing** | Look at **Lighting** in `F10`: *Ray traced* is the game's own light, *Simple* is flatter. A change takes a restart. Where the log says that the earlier [lighting set](docs/lighting-set.md) runs, check that `LARP_LIGHT_SET` is not `0`. |
 | **`exit -1073741819`** (`0xC0000005` on **AMD RX 9060 XT / 9070 / 9070 XT**) | **AMD `amdxc64` shader compiler crash.** Replace `Larp\bin\larp.exe` with [**v2+**](https://github.com/gamingwithhomie/larp/releases/latest) AND **delete the entire `Larp\cache` folder** before launching so broken cached DXIL is rebuilt. |
 | **`exit -1073740791`** (`WaterTarget: no host copy`) | **Wrong GPU or out of VRAM.** Force `Larp\bin\larp.exe` to **High Performance** in Windows Graphics Settings (fixes laptops/iGPUs), launch `series-s.cmd`, use a lighter upscaler mode or a lower resolution, and leave `stream_budget = auto`. |
 | **`exit -2147483645`** (`+0x3e42541` in `crashes.log` after title screen) | **Missing texture DB file.** Verify `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes) exists. If it’s missing, check the game folder set in `Larp\game-dir.txt`. |
@@ -208,7 +207,7 @@ Open an issue at [gabztoo/LumeGX-RDNA1](https://github.com/gabztoo/LumeGX-RDNA1/
 ### For cards without mesh shaders, barycentrics or ray tracing (RDNA 1)
 
 - **Mesh records** in place of mesh shaders, kept in a ring, indirect executions batched 32 at a time, stage-precise barriers ([above](#amd-radeon-rx-5000-rdna-1)).
-- **Barycentrics** from a geometry stage of ours; **ray queries that miss**, empty structure walks, and the **lighting set** in place of ray-traced bounce light.
+- **Barycentrics** from a geometry stage of ours; the **game's ray programs run as ordinary shaders**, or a flat **simple light** in their place.
 - **The RDNA 1 GPU hang fixed** (`LARP_PS_NONUNIFORM_FIRST_LANE`), with `CS_ProjDecalCut` left out where mesh programs run as records (it read unmapped memory).
 - **CPU time on a 4-core CPU:** table lists built from the best of a root slot's recent lists (`LARP_TABLE_SHELF`), descriptor stage tables swept outside the submit lock, DirectStorage archives read about 4x faster (a file handle per worker).
 - **Card memory:** the alias pool's heap let go after an F10 change that rebuilds the frame (some 620 MB were held; `LARP_POOL_LET_GO_STALE`).
@@ -286,7 +285,6 @@ build: it fetches 13 files of AMD's FidelityFX SDK. Without them the build warns
 - **[PengVIn](https://git.gtahub.st/joshdude/PengVIn)** (`GPL-3.0`), after Hufflez's Linux build, for where the game chooses its PS5 Pro preset.
 - **[VODKA](https://github.com/skuza-oss/vodka)** (`GPL-3.0`) for the far street lamps (PandaChanMan) and the reflections at the ultra quality (MarkPorohnja and others), and for where a moved texture is exchanged while the textures' heaps are compacted.
 - **[Mandy](https://git.gtahub.st/Mandy/Mandy)** (`GPL-3.0-or-later`) for keeping our frame generation off while OptiScaler generates frames, and for taking the raw mouse back from a plugin or overlay (see [NOTICE](NOTICE)).
-- **coroq** (`GPL-3.0-or-later`) by Coroq for the finding that shapes with a header not loaded yet can harm the ray tracing structures, which came to us through clancy-larp (see [NOTICE](NOTICE)).
 - **icyFri** for the study of graphics cards with little memory and the order of memory that comes from it.
 - **[VIda-LARP](https://github.com/Zelbrad/VIda-LARP)** (`GPL-3.0`) by Zelbrad for the even frame pacing: a frame after a late one is not made up for by a faster one.
 - **[Whiskey](https://github.com/nerofrizzy/Whiskey)** (`GPL-3.0`) by frizzynero for the sun's shadow tiles.

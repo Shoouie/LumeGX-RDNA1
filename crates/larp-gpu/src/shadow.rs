@@ -5161,6 +5161,29 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
     filled
 }
 
+/// The largest mirrored copy that is a piece of a standing heap ([`zeroed`]).
+const PLACED_MOST: u64 = 1 << 20;
+
+/// A buffer in the PC's memory for a mirrored copy, all zeros: a small one a piece of a heap that stands
+/// (`crate::heaps`), cleared here, others committed.
+///
+/// Where the title makes its small buffers by the dozen in one frame (the structures of people a scene brings in), each
+/// copy was an allocation of the system's, 0.3 ms on an RX 5700 XT: 59 in the middle of such frames, 18 ms, most of what
+/// made them long. `LARP_PLACED_COPIES=0`: all committed, as before.
+fn zeroed(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| !std::env::var("LARP_PLACED_COPIES").is_ok_and(|v| v.trim() == "0"));
+    let host = host()?;
+    if !on || size > PLACED_MOST {
+        return host.shared_buffer(crate::hostmem::Pool::Copies, size);
+    }
+    let (buffer, data) = host.shared_scratch(crate::hostmem::Pool::Copies, size)?;
+    // (The piece holds what the buffer before it held, and a copy is read where nothing was written.)
+    // SAFETY: a new buffer of `size` bytes, mapped whole; nothing else has it yet.
+    unsafe { data.write_bytes(0, size as usize) };
+    Some((buffer, data))
+}
+
 /// A mirrored copy of the title buffer `[start, start + len)`: a buffer in
 /// the PC's memory of its size on 64 KiB (views ending in the buffer's last
 /// 256 bytes fit; shaders write some buffers, so not upload memory), and,
@@ -5172,7 +5195,7 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     if !crate::shortmem::may_ask(crate::shortmem::Of::Pc, size) {
         return None;
     }
-    let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
+    let (buffer, data) = zeroed(size)?;
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
     let (buffer, card) = match card_for(size) {
         Some(on_card) => {

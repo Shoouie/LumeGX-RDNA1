@@ -2645,6 +2645,19 @@ fn made() -> Option<&'static Host> {
     HOST.get()?.as_ref()
 }
 
+/// RX 5000 versus newer Radeon or NVIDIA. None before device creation, on other vendors,
+/// on unknown chips and when the card is full (the samples exclude memory pressure).
+pub fn card_is_rx5000() -> Option<bool> {
+    let caps = &made()?.caps;
+    if crate::cardmem::full_card().1 {
+        return None;
+    }
+    if matches!(caps.ids, Some((0x10de, _))) {
+        return Some(false);
+    }
+    Some(caps.amd_generation? == crate::amdgen::AmdGen::Rdna1)
+}
+
 /// Whether there is a host GPU by now.
 pub(crate) fn is_made() -> bool {
     made().is_some()

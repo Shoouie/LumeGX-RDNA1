@@ -1460,7 +1460,7 @@ fn view(s: &State) -> View {
                 .iter()
                 .enumerate()
                 .map(|(n, &p)| {
-                    let text = with_size(s, opt, p, pick_text(opt, p));
+                    let text = with_size(s, opt, p, pick_text(opt, p)).replace(" × ", "×");
                     // Which one is the default, where it has no line of its own.
                     let own_line = p.is_none() && default_choice(opt).is_none();
                     let text = if own_line || !is_default(opt, p) { text } else { format!("{text} · {}", t("menu.value.default")) };
@@ -1516,8 +1516,9 @@ fn view(s: &State) -> View {
         }
         None => (String::new(), String::new(), Vec::new(), Vec::new()),
     };
-    if matches!(list.get(at), Some(&Item::Opt(o)) if s.opts[o].def.page == Page::Untested) {
-        notes.push(format!("\t{}", t("menu.page_about.untested")));
+    let impact = meter::of(s, &tabs[tab], at);
+    if impact.unmeasured() && matches!(list.get(at), Some(&Item::Opt(o)) if s.opts[o].def.page == Page::Untested) {
+        notes.push(format!("\t{}", t("menu.page.untested")));
     }
     for l in &mut lines {
         if let Line::Row { value, values, .. } = l {
@@ -1539,7 +1540,7 @@ fn view(s: &State) -> View {
     drop(scrolls);
     let pressable = list.get(at).is_some_and(|i| values_of(s, i).is_some());
     View {
-        impact: meter::of(s, &tabs[tab], at),
+        impact,
         scroll,
         pressable,
         chinese,
@@ -1587,9 +1588,9 @@ fn value_of(opt: &super::Opt) -> Option<f64> {
     }
 }
 
-/// The output size chosen (at the next start), else the console's default.
+/// The output for this run. A pending resolution change leaves the back buffers as they are.
 fn output_size(s: &State) -> (u32, u32) {
-    match opt_of(s, "resolution").and_then(value_of) {
+    match opt_of(s, "resolution").and_then(|o| o.written().or(o.title)) {
         Some(v) => larp_game::settings::size_of(v),
         None if crate::console::current() == crate::console::Console::SeriesS => (1920, 1080),
         None => (3840, 2160),
@@ -1982,6 +1983,14 @@ impl Canvas {
         size.cx as f32
     }
 
+    /// Keep a single line within its column, shrinking only when necessary.
+    fn fit_font(&mut self, text: &str, mut font: Font, room: f32) -> Font {
+        while font.1 > 8 && self.width(text, font) > room {
+            font.1 -= 1;
+        }
+        font
+    }
+
     /// Text at `x` with its middle at `mid`.
     pub(super) fn text(&mut self, x: f32, mid: f32, text: &str, font: Font, (r, g, b): Rgb) {
         if self.audit.is_some() {
@@ -2027,8 +2036,24 @@ impl Canvas {
         let mut lines = Vec::new();
         let mut line = String::new();
         let cjk = text.chars().any(|c| larp_core::i18n::char_width(c) > 1);
-        let pieces: Vec<String> =
-            if cjk { text.chars().map(String::from).collect() } else { text.split_whitespace().map(|w| format!("{w} ")).collect() };
+        let pieces: Vec<String> = if cjk {
+            // Keep names such as XeSS and percentages intact, and closing punctuation
+            // with the preceding character rather than alone on the next line.
+            let mut pieces = Vec::<String>::new();
+            let mut latin = false;
+            for ch in text.chars() {
+                let word = ch.is_ascii_alphanumeric() || ".%+-−".contains(ch);
+                if (word && latin || "，。、；：！？）」】 ".contains(ch)) && let Some(last) = pieces.last_mut() {
+                    last.push(ch);
+                } else {
+                    pieces.push(ch.to_string());
+                }
+                latin = word;
+            }
+            pieces
+        } else {
+            text.split_whitespace().map(|w| format!("{w} ")).collect()
+        };
         for p in pieces {
             let next = format!("{line}{p}");
             if !line.is_empty() && self.width(next.trim_end(), font) > room {
@@ -2372,7 +2397,6 @@ fn paint_with(
     let heading_font = (HEAD_FACE, geo.px(35.0), 400);
     let label_font = (BODY_FACE, geo.px(24.0), 400);
     let help_font = (BODY_FACE, geo.px(25.0), 400);
-    let help_strong = (BODY_FACE, geo.px(25.0), 600);
 
     // The title and the tabs.
     c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px_head(37.0), 400), TEXT);
@@ -2580,59 +2604,80 @@ fn paint_with(
     // then the text 39 a line.
     let (hx0, hx1): (f32, f32) = (1182.0, 1869.0);
     let mut hy = top;
-    c.text(geo.x(hx0), geo.y(hy + 35.0), &v.help_title, heading_font, TEXT);
+    let width = geo.s(hx1 - hx0);
+    let title_font = c.fit_font(&v.help_title, heading_font, width);
+    c.text(geo.x(hx0), geo.y(hy + 35.0), &v.help_title, title_font, TEXT);
     c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + line_t, ACCENT, 0.9, true);
     hy += 109.0;
     hy += v.impact.draw_meter(&mut c, geo, (hx0, hx1), hy, v.choosing);
-    let step = 39.0;
-    for l in c.wrap(&v.help_text, help_font, geo.s(hx1 - hx0)) {
-        c.text(geo.x(hx0), geo.y(hy), &l, help_font, TEXT);
+    // Reserve space for every value and note before drawing. Tighten leading first, then
+    // reduce the body font only if long translations would push lines below the panel.
+    let mut body = help_font;
+    let values = if v.options.len() > 1 { v.options.len() + 1 } else { 0 };
+    let (help, notes, step) = loop {
+        let help = c.wrap(&v.help_text, body, width);
+        let mut notes = Vec::new();
+        let warn_font = (BODY_FACE, geo.px(23.0).min(body.1), 400);
+        for note in &v.notes {
+            let (warn, plain) = note.split_once('\t').unwrap_or((note.as_str(), ""));
+            for (part, ink, f) in [(warn, NOTE, warn_font), (plain, TEXT, body)] {
+                notes.extend(c.wrap(part, f, width).into_iter().map(|line| (line, ink, f)));
+            }
+        }
+        let gaps = (help.len() + values + notes.len()).saturating_sub(1).max(1);
+        let step = ((976.0 - hy - 36.0) / gaps as f32).min(39.0);
+        if step * k >= body.1 as f32 * 1.08 || body.1 <= 8 {
+            break (help, notes, step);
+        }
+        body.1 -= 1;
+    };
+    for l in help {
+        c.text(geo.x(hx0), geo.y(hy), &l, body, TEXT);
         hy += step;
     }
-    if v.options.len() > 1 {
+    if values > 0 {
+        let strong = (BODY_FACE, body.1, 600);
         hy += 18.0;
-        c.text(geo.x(hx0), geo.y(hy), &v.words.options, help_strong, TEXT);
-        hy += 40.0;
-        // Many values stand closer together, as far as their letters let them.
-        let gap = ((976.0 - hy) / (v.options.len() - 1) as f32).clamp((26.0 * geo.text).min(38.0), 38.0);
+        let columns = v.impact.columns(&mut c, geo, body.1);
+        let room = geo.s(hx1 - hx0 - 26.0) - columns.draw_heads(&mut c, geo, hx1, geo.y(hy));
+        let heading = c.fit_font(&v.words.options, strong, room);
+        c.text(geo.x(hx0), geo.y(hy), &v.words.options, heading, TEXT);
+        // A long label can use the empty space on its own line. Never shrink every
+        // option just to fit one default tag alongside the widest pair of figures.
+        let labels = geo.s(hx1 - hx0 - 26.0);
+        let size = v.options.iter().enumerate().map(|(n, (o, current))| {
+            let font = (BODY_FACE, body.1, if *current { 600 } else { 400 });
+            let available = labels - v.impact.figure_width(&mut c, geo, n, columns);
+            c.fit_font(o, font, available).1
+        }).min().unwrap_or(body.1);
+        hy += step;
+        let gap = step.min(38.0);
         let half = gap / 2.0;
         for (n, (o, current)) in v.options.iter().enumerate() {
-            if hy > 976.5 {
-                break;
-            }
             if v.choosing == Some(n) {
                 c.gradient(geo.x(hx0), geo.y(hy - half), geo.x(hx1), geo.y(hy + half), PICKED_LEFT, PICKED_RIGHT);
                 c.rect(geo.x(hx0), geo.y(hy - half), geo.x(hx0 + 6.0), geo.y(hy + half), ACCENT, 1.0, true);
             }
             v.impact.draw_value(&mut c, geo, n, geo.x(hx0 + 13.0), geo.y(hy));
-            // A long name goes on in the next line, not past the edge.
-            let (f, ink) = if *current { (help_strong, TEXT) } else { (help_font, if v.choosing == Some(n) { TEXT } else { SUB }) };
+            let (f, ink) = if *current { ((BODY_FACE, size, 600), TEXT) } else { ((BODY_FACE, size, 400), if v.choosing == Some(n) { TEXT } else { SUB }) };
             let from = hy - half;
-            let room = v.impact.draw_figure(&mut c, geo, n, hx1, geo.y(hy));
-            for l in c.wrap(o, f, geo.s(hx1 - hx0 - 26.0) - room) {
-                c.text(geo.x(hx0 + 26.0), geo.y(hy), &l, f, ink);
-                hy += gap;
-            }
+            v.impact.draw_figure(&mut c, geo, n, hx1, geo.y(hy), columns);
+            c.text(geo.x(hx0 + 26.0), geo.y(hy), o, f, ink);
+            hy += gap;
             if v.pressable {
                 c.parts.push(((geo.x(hx0), geo.y(from), geo.x(hx1), geo.y(hy - half)), Hit::Value(n)));
             }
         }
     }
-    if !v.notes.is_empty() {
-        hy += 18.0;
-        for note in &v.notes {
-            // A line after a tab: plain help under the note, in the text's colour.
-            let (warn, plain) = note.split_once('\t').unwrap_or((note.as_str(), ""));
-            for (part, ink, f) in [(warn, NOTE, (BODY_FACE, geo.px(23.0), 400)), (plain, TEXT, help_font)] {
-                for l in c.wrap(part, f, geo.s(hx1 - hx0)) {
-                    if hy > 990.0 {
-                        break;
-                    }
-                    c.text(geo.x(hx0), geo.y(hy), &l, f, ink);
-                    hy += step;
-                }
-            }
-        }
+    hy += 18.0;
+    for (line, ink, f) in notes {
+        c.text(geo.x(hx0), geo.y(hy), &line, f, ink);
+        hy += step;
+    }
+
+    #[cfg(test)]
+    if audit && v.impact.has_meter() {
+        assert!(hy - step <= 996.0, "help runs past the panel: {}", v.help_title);
     }
 
     // The foot: what the menu says, and the buttons.

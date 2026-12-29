@@ -639,6 +639,12 @@ fn more_by_mvfg(asked: u32, runs: Generator, mvfg: bool) -> bool {
     asked == 0 && runs == Generator::Fsr && mvfg
 }
 
+/// Whether this run can use the FSR or MVFG cost estimates in the menu. A launcher override or
+/// a memory limit can leave the generator offered but unable to show any frames.
+pub fn estimates_available() -> bool {
+    !crate::xefg::presents() && !crate::optiscaler::holds() && !crate::fgcommit::off() && matches!(offered(), Ok((Generator::Fsr | Generator::Mvfg, 1..)))
+}
+
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {

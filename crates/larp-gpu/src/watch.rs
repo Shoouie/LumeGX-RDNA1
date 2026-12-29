@@ -791,6 +791,12 @@ fn is_view(start: usize, end: usize) -> bool {
 /// Makes blocks `[from, to)` read-only and notes them guarded and clean;
 /// block by block if they span views, leaving out any that fail, and
 /// noting those not committed (unmapped) absent.
+///
+/// Only what views of the runtime's show ([`crate::titleviews`]). A range is taken for view memory by its first pages
+/// ([`is_view`]), and a window of 4 MB around whatever a shader names by address can go on over other memory of the
+/// process. Heaps of Windows' lay there, and made read-only they hung the game: a write of the heap's own faulted with the
+/// heap's lock held, one to the list of handlers with the lock every fault needs, and an allocation of ours under the
+/// guards' lock waited for that lock. Such blocks get no guard and count as written at every look.
 fn protect(g: &mut Guards, from: usize, to: usize) {
     let _zone = larp_tracy::zone!("guards: protect blocks");
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, VirtualProtect};
@@ -808,18 +814,32 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
         g.protected.extend(from..to);
         g.clean.extend(from..to);
     };
-    if set(from, to) {
+    let titles = |from: usize, to: usize| crate::titleviews::shown(from * BLOCK, (to - from) * BLOCK);
+    if titles(from, to) && set(from, to) {
         note(g, from, to);
     } else {
         for block in from..to {
-            if set(block, block + 1) {
+            if titles(block, block + 1) && set(block, block + 1) {
                 note(g, block, block + 1);
             } else if block < uncommitted_end(block) {
                 g.absent.insert(block);
+            } else {
+                foreign(block);
             }
         }
     }
     protect_aliases(g, from, to);
+}
+
+/// Blocks a look found to be committed and no view of the runtime's ([`protect`]), since the start.
+static FOREIGN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `block` lies in a range taken for view memory and is none of the title's: said the first times.
+fn foreign(block: usize) {
+    let n = FOREIGN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 4 || n.is_power_of_two() {
+        tracing::info!(n, at = format_args!("{:#x}", block * BLOCK), "guards: memory within a range of the title's that is not its own, left as it is");
+    }
 }
 
 /// The runtime mapped a view at `[at, at + len)` of bytes that other views
@@ -2061,6 +2081,32 @@ fn test_block() -> usize {
     at
 }
 
+/// [`test_block`], told of as a view the runtime mapped.
+#[cfg(test)]
+fn test_view() -> usize {
+    let at = test_block();
+    crate::titleviews::title_memory_view(at, BLOCK, 0x5EC9, at as u64);
+    at
+}
+
+/// A range that begins in a view of the title's and goes on over other memory of the process (a heap of Windows') guards
+/// the view alone; the rest can be written all the time, and counts as written at every look.
+#[cfg(test)]
+#[test]
+fn memory_that_is_not_the_titles_is_never_made_read_only() {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    // SAFETY: new memory.
+    let at = unsafe { VirtualAlloc(std::ptr::null(), 4 * BLOCK, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
+    assert!(at != 0 && at % BLOCK == 0);
+    crate::titleviews::title_memory_view(at, 2 * BLOCK, 0x5ECA, 0);
+    let pages = |from: usize, to: usize| ((at + from * BLOCK) / PAGE..(at + to * BLOCK) / PAGE).collect::<Vec<_>>();
+    assert_eq!(guard_view(at, at + 4 * BLOCK), pages(0, 4));
+    assert_eq!([0, 1, 2, 3].map(|k| writable(at + k * BLOCK)), [false, false, true, true]);
+    assert_eq!(guard_view(at, at + 4 * BLOCK), pages(2, 4));
+    assert!(writable(at + 2 * BLOCK) && writable(at + 3 * BLOCK));
+    unguarded(at, 4 * BLOCK);
+}
+
 /// A write whose guard a change of mapping has just given up waits for the change and is run again; one to a page that is
 /// read-only for a reason that is not ours is passed on.
 #[cfg(test)]
@@ -2068,7 +2114,7 @@ fn test_block() -> usize {
 fn a_write_whose_guard_a_change_gave_up_waits_for_it() {
     use std::time::Duration;
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE};
-    let at = test_block();
+    let at = test_view();
     protect(&mut guards(), at / BLOCK, at / BLOCK + 1);
     let change = title_memory_remapping(at, BLOCK);
     unguarded(at, BLOCK);
@@ -2094,7 +2140,7 @@ fn a_write_whose_guard_a_change_gave_up_waits_for_it() {
 #[cfg(test)]
 #[test]
 fn no_guard_is_laid_on_a_page_whose_mapping_changes() {
-    let at = test_block();
+    let at = test_view();
     let change = title_memory_remapping(at, BLOCK);
     assert!(!guard_view(at, at + BLOCK).is_empty());
     assert!(writable(at) && !guards().protected.contains(&(at / BLOCK)));
@@ -2125,7 +2171,7 @@ fn writes_race_guards_and_changes_of_mapping() {
         std::thread::sleep(std::time::Duration::from_millis(1));
         -1
     }
-    let at = test_block();
+    let at = test_view();
     AT.store(at, Relaxed);
     // The guards' handler first, so that the one for changes is asked before it.
     install();
@@ -2157,6 +2203,7 @@ fn writes_race_guards_and_changes_of_mapping() {
         assert!(set_block(at / BLOCK, PAGE_READWRITE));
         std::thread::yield_now();
         unguarded(at, BLOCK);
+        crate::titleviews::title_memory_view(at, BLOCK, 0x5EC9, at as u64);
         drop(change);
     }
     DONE.store(true, Relaxed);

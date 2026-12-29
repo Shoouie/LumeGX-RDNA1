@@ -1695,6 +1695,13 @@ pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     staged_in(read_record::<8>(handle))
 }
 
+/// The address of the placed memory the record at `handle` names a view of, if it names one.
+#[inline]
+pub(crate) fn placed_address_at(handle: u64) -> Option<u64> {
+    let [tag, i, generation] = read_record::<3>(handle);
+    (tag == VIEW_TAG && generation >> KIND_SHIFT == PLACED).then(|| payload(i, generation) & ((1 << PLACED_ADDRESS_BITS) - 1))
+}
+
 /// The 32 bytes of the record at `handle`, never parts of two writes.
 pub(crate) fn whole_record(handle: u64) -> [u64; 4] {
     let w = read_record::<8>(handle);
@@ -1715,6 +1722,13 @@ pub(crate) fn view_of(record: &[u64; 4]) -> Option<View> {
 /// [`staged_record`] of a record's 32 bytes.
 pub(crate) fn staged_of(record: &[u64; 4]) -> Option<Record> {
     staged_in(std::array::from_fn(|k| (record[k / 2] >> (32 * (k % 2))) as u32))
+}
+
+/// The 32 bytes of the record of a view of the placed memory at `address`.
+#[cfg(test)]
+pub(crate) fn placed_for_test(address: u64) -> [u64; 4] {
+    let [i, generation] = placed_words(3, address);
+    [u64::from(VIEW_TAG) | u64::from(i) << 32, u64::from(generation), 0, 0]
 }
 
 /// The 32 bytes of record `r` as the title's heap holds them ([`staged_of`] backwards).
@@ -1798,6 +1812,11 @@ pub(crate) extern "system" fn create_placed_srv(
             return;
         }
         crate::texevents::left(&view);
+        // (A buffer's view: its first element.)
+        if desc[1] == 1 {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            crate::pieces::fullest::viewed(address, u64::from(desc[4]) | u64::from(desc[5]) << 32);
+        }
         placed_record(handle, view);
     }
 }

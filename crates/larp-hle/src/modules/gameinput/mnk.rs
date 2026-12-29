@@ -78,11 +78,21 @@ static NATIVE_MOUSE_ALLOWED: LazyLock<bool> = LazyLock::new(|| !var_is("LARP_NAT
 static MOUSE_INVERT_Y: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MOUSE_INVERT_Y", "1"));
 static BINDINGS_ONLY: LazyLock<bool> = LazyLock::new(|| var_is("LARP_BINDINGS_ONLY", "1"));
 static MOUSE_SENS_BITS: LazyLock<AtomicU32> = LazyLock::new(|| {
-    let sens = var_f32("LARP_MOUSE_SENS")
-        .unwrap_or(DEFAULT_MOUSE_SENS)
-        .clamp(MIN_MOUSE_SENS, MAX_MOUSE_SENS);
-    AtomicU32::new(sens.to_bits())
+    AtomicU32::new(asked_sens(var_f32("LARP_MOUSE_SENS")).to_bits())
 });
+
+/// The radians a count of the mouse turns for `LARP_MOUSE_SENS`: the radians themselves, or from 0.2 on,
+/// far more than any mouse is set to, how many times the default (what the launcher sends, and what the
+/// variable means to the built-in mouse).
+fn asked_sens(value: Option<f32>) -> f32 {
+    const TIMES_FROM: f32 = 0.2;
+    match value {
+        Some(times) if times >= TIMES_FROM => DEFAULT_MOUSE_SENS * times,
+        Some(radians) => radians,
+        None => DEFAULT_MOUSE_SENS,
+    }
+    .clamp(MIN_MOUSE_SENS, MAX_MOUSE_SENS)
+}
 static WHEEL_SENS: LazyLock<f32> = LazyLock::new(|| {
     var_f32("LARP_WHEEL_SENS")
         .unwrap_or(DEFAULT_WHEEL_SENS)
@@ -876,6 +886,13 @@ mod tests {
                 ..Default::default()
             })
             .collect()
+    }
+
+    #[test]
+    fn the_launchers_sensitivity_is_a_multiple_of_the_default() {
+        for (value, radians) in [(None, 0.0015), (Some(1.0), 0.0015), (Some(0.5), 0.00075), (Some(2.0), 0.003), (Some(0.0022), 0.0022), (Some(0.05), 0.05)] {
+            assert!((asked_sens(value) - radians).abs() < 1e-6, "{value:?}: {}", asked_sens(value));
+        }
     }
 
     #[test]

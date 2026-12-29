@@ -56,9 +56,19 @@ const WITHIN: usize = 16384;
 /// all are kept. A report so names up to as many works for the place the card stood at, for a
 /// quarter of the cost.
 const STEP: u32 = 4;
+
+/// [`STEP`], or 1 with `LARP_CARD_MARKS_ALL=1`: every mark is written, so that a report names one work.
+fn step() -> u32 {
+    static ALL: OnceLock<bool> = OnceLock::new();
+    step_of(*ALL.get_or_init(|| std::env::var("LARP_CARD_MARKS_ALL").is_ok_and(|v| v.trim() == "1")))
+}
+
+fn step_of(all: bool) -> u32 {
+    if all { 1 } else { STEP }
+}
 /// Works with a mark on the card of their own, whatever [`STEP`] says, by the end of their name: where a card
 /// stopped and four works were all that could be said.
-const APART: [u128; 13] = [
+const APART: [u128; 15] = [
     // The lamps' shadow masks and what follows them in one list.
     tail("0a5ecfee6b79e13b"),
     tail("5cf00dc39042edaf"),
@@ -76,6 +86,9 @@ const APART: [u128; 13] = [
     tail("layer: NIS sharpening of DLSS's picture"),
     tail("layer: the second sharpening pass"),
     tail("layer: the frame's inputs copied for frame generation"),
+    // The ray-tracing structures: what is decoded for them, the copies of positions behind it, and the builds.
+    tail("layer: indices and positions decoded for the builds"),
+    tail("layer: ray-tracing structure builds"),
 ];
 
 /// The same on the cards of [`crate::indirect::skin_list_bound`] alone: the list of the light under skin, by the
@@ -100,11 +113,15 @@ const fn tail(name: &str) -> u128 {
 
 /// Whether mark `number` of a list whose marks have these `names` is written on the card.
 fn written(number: u32, names: &[Cow<'static, str>], skin: bool) -> bool {
+    written_by(step(), number, names, skin)
+}
+
+fn written_by(step: u32, number: u32, names: &[Cow<'static, str>], skin: bool) -> bool {
     // (A name ends with the program's hash, unless a file of names gives it another.)
     let apart = |n: u32| {
         names.get(n as usize - 1).map(|name| tail(name)).is_some_and(|t| APART.contains(&t) || skin && APART_SKIN.contains(&t))
     };
-    number % STEP == 1 || apart(number) || number > 1 && apart(number - 1)
+    (number - 1) % step == 0 || apart(number) || number > 1 && apart(number - 1)
 }
 
 /// The words' memory, for the run.
@@ -201,7 +218,31 @@ struct Row {
     layer: bool,
     /// The works of [`LOOKED`] whose words the list copies, a bit each.
     sizes: AtomicU32,
+    /// The ray-tracing structures it builds ([`Marks::builds`]), and how many more there are.
+    builds: Mutex<(Vec<Build>, u32)>,
 }
+
+/// A ray-tracing structure a list builds, in counts alone, for a report.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Build {
+    /// "built", "updated" or "rehydrated".
+    pub(crate) how: &'static str,
+    pub(crate) top: bool,
+    /// Instances of a top level, geometries of a bottom level.
+    pub(crate) count: u32,
+    pub(crate) triangles: u64,
+    pub(crate) vertices: u64,
+    /// The most triangles of one geometry, and the vertices it has.
+    pub(crate) largest: (u32, u32),
+    /// Geometries whose indices, and whose positions, were decoded just before.
+    pub(crate) decoded: (u32, u32),
+    /// Bytes: the structure at most, the scratch it needs, and the scratch the title gave (none: the layer's own).
+    pub(crate) bytes: u64,
+    pub(crate) scratch: u64,
+    pub(crate) given: Option<u64>,
+}
+/// Structures told of a list at most.
+const BUILDS: usize = 24;
 
 impl Row {
     /// Nothing is copied yet, for a list that copies them.
@@ -254,7 +295,7 @@ fn take(words: &Words, layer: bool) -> Option<std::sync::Arc<Row>> {
     for word in words.of(slot) {
         word.store(0, Relaxed);
     }
-    let row = std::sync::Arc::new(Row { slot, names: Mutex::default(), within: Mutex::default(), closed: AtomicU32::new(0), sent: Mutex::default(), layer, sizes: AtomicU32::new(0) });
+    let row = std::sync::Arc::new(Row { slot, names: Mutex::default(), within: Mutex::default(), closed: AtomicU32::new(0), sent: Mutex::default(), layer, sizes: AtomicU32::new(0), builds: Mutex::default() });
     table.rows[slot as usize] = Some(row.clone());
     Some(row)
 }
@@ -313,6 +354,15 @@ impl Marks {
         Some((&words.buffer, Words::sizes_at(row.slot, which) as u64))
     }
 
+    /// The list is to build these, in turn: kept for a report, with nothing written on the card.
+    pub(crate) fn builds(&self, builds: impl IntoIterator<Item = Build>) {
+        let Some(row) = self.row() else { return };
+        let (kept, more) = &mut *lock(&row.builds);
+        for build in builds {
+            if kept.len() < BUILDS { kept.push(build) } else { *more += 1 }
+        }
+    }
+
     /// `list` is about to be closed.
     pub(crate) fn close(&self, list: &ID3D12GraphicsCommandList) {
         let (Some(words), Some(row)) = (words(), self.row()) else { return };
@@ -340,6 +390,7 @@ impl Marks {
             *lock(&row.names) = vec![Cow::Borrowed("layer: a list's barriers alone, its work lost or left out for want of memory")];
             row.closed.store(2, Relaxed);
             row.sizes.store(0, Relaxed);
+            *lock(&row.builds) = Default::default();
         }
     }
 
@@ -378,6 +429,11 @@ impl Marks {
         lock(&row.within).clear();
         row.closed.store(0, Relaxed);
         row.sizes.store(0, Relaxed);
+        {
+            let (kept, more) = &mut *lock(&row.builds);
+            kept.clear();
+            *more = 0;
+        }
         *lock(&row.sent) = (0, 0, 0);
         for word in words.of(row.slot) {
             word.store(0, Relaxed);
@@ -490,6 +546,8 @@ struct Stand {
     /// Its words of [`SIZES_BYTES`], if it copies them.
     /// Those the list copies, each with its place in [`LOOKED`].
     sizes: Vec<(usize, [u32; 4])>,
+    /// The structures it builds, and how many more.
+    builds: (Vec<Build>, u32),
 }
 
 /// Of a list's works those that may be begun and not finished.
@@ -599,7 +657,8 @@ fn stands() -> Option<Vec<Stand>> {
                 .filter(|w| copied & 1 << w != 0)
                 .filter_map(|w| Some((w, words.sizes_of(row.slot, w)?.map(|word| word.load(Relaxed)))))
                 .collect();
-            Some(Stand { queue, submission, place, begun, done, closed, names, sizes })
+            let builds = row.builds.try_lock().ok()?.clone();
+            Some(Stand { queue, submission, place, begun, done, closed, names, sizes, builds })
         })
         .collect();
     all.sort_by_key(|s| (s.queue, s.submission, s.place));
@@ -643,6 +702,26 @@ fn sizes_said(which: usize, [x, y, z, count]: [u32; 4]) -> String {
     format!("compute {of} was given {x} x {y} x {z} groups, made of a count of {count} (32 a group; at most 163840 are expected)")
 }
 
+/// The structures a list builds, in turn.
+fn builds_said((builds, more): &(Vec<Build>, u32)) -> String {
+    let kb = |bytes: u64| bytes.div_ceil(1024);
+    let one = |b: &Build| {
+        let scratch = b.given.map_or("of the layer's own".to_owned(), |g| format!("of {} KB given", kb(g)));
+        let sizes = format!("{} KB, scratch {} KB {scratch}", kb(b.bytes), kb(b.scratch));
+        if b.top {
+            return format!("top level {}, {} instances, {sizes}", b.how, b.count);
+        }
+        let (indices, positions) = b.decoded;
+        format!(
+            "bottom level {}, {} geometries ({indices} with indices decoded, {positions} with positions), {} triangles, {} vertices, \
+             the largest {} triangles of {} vertices, {sizes}",
+            b.how, b.count, b.triangles, b.vertices, b.largest.0, b.largest.1
+        )
+    };
+    let left = if *more > 0 { format!("; {more} more") } else { String::new() };
+    format!("builds {} structures in turn: {}{left}", builds.len() + *more as usize, builds.iter().map(one).collect::<Vec<_>>().join("; "))
+}
+
 fn told(all: &[Stand]) -> Vec<String> {
     let mut lines = Vec::new();
     for queue in all.chunk_by(|a, b| a.queue == b.queue) {
@@ -669,6 +748,9 @@ fn told(all: &[Stand]) -> Vec<String> {
             for &(which, sizes) in &s.sizes {
                 lines.push(format!("card marks: {name} queue, submission {}, {place}: {}", s.submission, sizes_said(which, sizes)));
             }
+            if !s.builds.0.is_empty() {
+                lines.extend(parted(&format!("card marks: {name} queue, submission {}, {place}: {}", s.submission, builds_said(&s.builds))));
+            }
         }
         if let Some(next) = queue.iter().find(|s| s.begun == 0) {
             lines.push(format!(
@@ -691,7 +773,7 @@ mod tests {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 
     fn stand(submission: u64, place: u32, begun: u32, done: u32, names: &[&str]) -> Stand {
-        Stand { queue: crate::queues::GRAPHICS, submission, place, begun, done, closed: 9, names: names.iter().map(|n| n.to_string()).collect(), sizes: Vec::new() }
+        Stand { queue: crate::queues::GRAPHICS, submission, place, begun, done, closed: 9, names: names.iter().map(|n| n.to_string()).collect(), sizes: Vec::new(), builds: Default::default() }
     }
 
     #[test]
@@ -714,6 +796,41 @@ mod tests {
         assert!(lines[2].contains("compute e3730d3d043e0d90, the record given: 240 x 1 x 1 groups"), "{}", lines[2]);
         assert!(lines[3].contains("vertex 5661fc67ffeefd94, the last record given: count 0x6, instances 0x3f5faabd, then 0x0, 0x1"), "{}", lines[3]);
         assert!(sizes_said(3, [NO_SIZES; 4]).starts_with("no sizes of draws: vertex 5661fc67ffeefd94 arrived"));
+    }
+
+    #[test]
+    fn a_report_says_what_structures_the_list_builds() {
+        let bottom = Build { how: "built", count: 3, triangles: 900, vertices: 700, largest: (500, 400), decoded: (1, 2), bytes: 70_000, scratch: 9_000, given: Some(65_536), ..Default::default() };
+        let top = Build { how: "built", top: true, count: 40, bytes: 1, scratch: 2, ..Default::default() };
+        let with = |builds| Stand { builds, ..stand(7, 8, 1, 1, &["layer: ray-tracing structure builds"]) };
+        let lines = told(&[with((vec![bottom, top], 0))]);
+        assert_eq!(
+            lines[2],
+            "card marks: graphics queue, submission 7, list 8: builds 2 structures in turn: bottom level built, 3 geometries (1 with \
+             indices decoded, 2 with positions), 900 triangles, 700 vertices, the largest 500 triangles of 400 vertices, 69 KB, scratch \
+             9 KB of 64 KB given; top level built, 40 instances, 1 KB, scratch 1 KB of the layer's own"
+        );
+        // A full list stays readable in a crash record, and one not begun says nothing.
+        let long = told(&[with((vec![bottom; BUILDS], 9))]);
+        assert!(long.iter().all(|l| l.len() <= WIDE + 40) && long[2].contains("builds 33 structures") && long[long.len() - 1].ends_with("; 9 more"), "{long:?}");
+        assert!(long[3..].iter().all(|l| goes_on(l)));
+        assert_eq!(told(&[Stand { begun: 0, done: 0, ..with((vec![top], 0)) }]).len(), 2);
+    }
+
+    /// The decoders of a build's inputs, the copies behind them and the builds each have a mark of their own.
+    #[test]
+    fn the_works_of_a_build_are_told_apart() {
+        let names: Vec<Cow<'static, str>> = [
+            "compute 72f552f4553fb5f9",
+            "layer: indices and positions decoded for the builds",
+            "layer: position copies for the builds",
+            "layer: ray-tracing structure builds",
+            "compute 969c1cef8b783b39",
+            "compute a",
+        ]
+        .map(Cow::Borrowed)
+        .to_vec();
+        assert_eq!((1..=6).filter(|&n| written(n, &names, false)).collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
     }
 
     /// Each work of the light under skin and the windows' glow behind it has a mark on the card where it is
@@ -739,6 +856,14 @@ mod tests {
         let on = |skin| (1..=names.len() as u32).filter(|&n| written(n, &names, skin)).collect::<Vec<_>>();
         assert_eq!(on(false), [1, 5, 9], "one in four, as before");
         assert_eq!(on(true), [1, 4, 5, 6, 7, 8, 9, 10, 11]);
+    }
+
+    #[test]
+    fn every_mark_is_written_when_asked() {
+        let names: Vec<Cow<'static, str>> = (0..9).map(|k| Cow::Owned(format!("compute {k:016x}"))).collect();
+        let of = |all| (1..=9).filter(|&n| written_by(step_of(all), n, &names, false)).collect::<Vec<_>>();
+        assert_eq!(of(true), (1..=9).collect::<Vec<_>>());
+        assert_eq!(of(false), [1, 5, 9]);
     }
 
     #[test]
@@ -853,7 +978,7 @@ mod tests {
 
     /// A list's marks as [`Marks::mark`] leaves them, on no device and in no table.
     fn marks_of(names: Vec<Cow<'static, str>>) -> std::mem::ManuallyDrop<Marks> {
-        let row = Row { slot: 0, names: Mutex::new(names), within: Mutex::default(), closed: AtomicU32::new(0), sent: Mutex::default(), layer: false, sizes: AtomicU32::new(0) };
+        let row = Row { slot: 0, names: Mutex::new(names), within: Mutex::default(), closed: AtomicU32::new(0), sent: Mutex::default(), builds: Mutex::default(), layer: false, sizes: AtomicU32::new(0) };
         std::mem::ManuallyDrop::new(Marks(OnceLock::from(Some(std::sync::Arc::new(row)))))
     }
 

@@ -39,6 +39,7 @@ pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, TOGGLE, UP, from_pad,
     input_with_state, is_open,
 };
+pub(crate) use file::inline_comment;
 #[cfg(test)]
 pub(crate) use menu::{SWALLOW_MAX, Swallow};
 
@@ -91,7 +92,7 @@ impl Opt {
     fn text(&self, pick: Pick) -> String {
         match pick {
             Some(i) => self.def.choices[i].text.to_owned(),
-            None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
+            None if let Some(ours) = layer_default(self.def.target) => format!("default ({ours})"),
             None if self.def.key == "taa" && larp_gpu::dlss::external_active() && !keep_game_taa() => {
                 "default (0)".to_owned()
             }
@@ -106,7 +107,7 @@ impl Opt {
     fn display_text(&self, pick: Pick) -> String {
         match pick {
             Some(i) => display_choice(self.def.target, self.def.choices[i].text),
-            None if let Some(ours) = self.def.target.layer_default() => {
+            None if let Some(ours) = layer_default(self.def.target) => {
                 let default_word = larp_core::i18n::text("menu.value.default");
                 let ours_label = match self.def.target {
                     Target::Upscaler => larp_core::i18n::text("menu.default.dlss_or_fsr").to_owned(),
@@ -357,12 +358,49 @@ fn withdrawn_said(s: &Setting, value: &str) -> Option<String> {
     withdrawn(s, value).map(|w| format!("{} {value} is no longer offered ({}), taken as {}", s.key, w.why, w.now))
 }
 
+/// The light a value of `lighting` chooses, by its name or its number: whether it is the simple one. None is chosen by
+/// `default`, which the layer and the launcher write untouched, nor by anything else.
+fn light(value: &str) -> Option<bool> {
+    let value = value.trim();
+    let is = |name: &str, number: &str| value == number || value.eq_ignore_ascii_case(name);
+    if is("simple", "1") { Some(true) } else { is("normal", "0").then_some(false) }
+}
+
+/// The light the settings file at `settings` chooses ([`light`]), read before [`load`] as that reads it.
+pub fn light_chosen(settings: &Path) -> Option<bool> {
+    let text = read_text(settings).ok()?;
+    light(file::File::parse(&text).entries().filter(|e| e.key == "lighting").last()?.value)
+}
+
+/// What the layer does with one of its own options left at default: as the table has it, but for the light, which hangs on
+/// the card's memory.
+fn layer_default(target: Target) -> Option<&'static str> {
+    if target == Target::Lighting && light_by_card() { Some("simple") } else { target.layer_default() }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For the tests: a card whose memory asks for the simple light.
+    static LIGHT_BY_CARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn light_by_card() -> bool {
+    #[cfg(test)]
+    return LIGHT_BY_CARD.get();
+    #[cfg(not(test))]
+    larp_gpu::twolights::simple_by_card()
+}
+
 /// The choice of `s` whose text is `value` (any case) or whose number it
 /// is, or the one that took the place of a withdrawn value; `Some(None)`
 /// for `default`, `None` if it is none of these.
 fn parse(s: &Setting, value: &str) -> Option<Pick> {
     if value.eq_ignore_ascii_case("default") {
         return Some(None);
+    }
+    // One of two, whatever an older file has.
+    if s.target == Target::Lighting {
+        return Some(light(value).map(usize::from));
     }
     let value = withdrawn(s, value).map_or(value, |w| w.now);
     let lookup = if matches!(s.target, Target::OutputSize { .. }) {
@@ -376,6 +414,18 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .position(|c| c.text.eq_ignore_ascii_case(lookup))
     {
         return Some(Some(i));
+    }
+    // (A mode's own percentage is the mode: 67% is quality, two thirds.)
+    if s.target == Target::UpscalerScale
+        && let Some(i) = value.strip_suffix('%').and_then(|n| n.trim().parse().ok()).and_then(larp_game::settings::render_choice)
+    {
+        return Some(Some(i));
+    }
+    // (A width of the view as older versions wrote it, `115%`: the step next to it.)
+    if s.target == Target::FieldOfView
+        && let Some(was) = crate::fov::of_part(value)
+    {
+        return (0..s.choices.len()).min_by(|&a, &b| (s.choices[a].value - was).abs().total_cmp(&(s.choices[b].value - was).abs())).map(Some);
     }
     let n = value.parse::<f64>().ok()?;
     s.choices
@@ -477,7 +527,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // `off`, `auto`, `share` or any number of MB.
         Target::TextureMemory => larp_gpu::pager::limit::value_of(&text),
         // The same, or its number.
-        Target::ShaderNotice | Target::Lighting => parse(s, text.trim()).flatten().map(|i| s.choices[i].value),
+        Target::Lighting => Some(f64::from(u8::from(light(&text) == Some(true)))),
+        Target::ShaderNotice => parse(s, text.trim()).flatten().map(|i| s.choices[i].value),
+        Target::RealFrameCap => match text.trim() {
+            "0" => Some(0.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
         // Also the switch's old numbers, which the documented variable
         // takes: 0 off, 1 on.
         Target::AntiLag2 => match text.trim() {
@@ -516,8 +571,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         },
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         // `off`: not even the hook (`crate::fov::install`).
-        Target::FieldOfView if crate::fov::is_off(&text) => Some(1.0),
-        Target::FieldOfView => parse_scale_env(&text, 0.90, 1.30),
+        Target::FieldOfView if crate::fov::is_off(&text) => Some(larp_game::settings::OWN_VIEW),
+        Target::FieldOfView => crate::fov::degrees(&text),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::Language => {
             let trimmed = text.trim();
@@ -550,6 +605,7 @@ fn ours(target: Target, value: Option<f64>) {
             _ => Mode::On,
         }),
         Target::AntiLag2 => larp_gpu::antilag::set(value == Some(1.0)),
+        Target::RealFrameCap => larp_gpu::frame::real::set(value.unwrap_or(0.0) as u32),
         Target::FrameGeneration => {
             larp_gpu::dlssfg::ask_rate(value.unwrap_or(0.0));
         }
@@ -579,7 +635,7 @@ fn ours(target: Target, value: Option<f64>) {
         }
         Target::Lighting => {
             use larp_gpu::lighting::{self, Light};
-            lighting::ask(if value == Some(1.0) { Light::Simple } else { Light::Normal });
+            lighting::ask(if value.map_or_else(light_by_card, |v| v == 1.0) { Light::Simple } else { Light::Normal });
         }
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
@@ -608,16 +664,52 @@ fn most_generated() -> u32 {
     MOST_GENERATED.get()
 }
 
-/// Whether the menus offer a choice: HelixSR's frame generation only where its DLL is, no more
+#[cfg(not(test))]
+fn dlss_generation_not_here() -> bool {
+    larp_gpu::dlssfg::dlss_not_here().is_some()
+}
+
+/// (As [`MOST_GENERATED`].)
+#[cfg(test)]
+thread_local!(static DLSS_GENERATION_NOT_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+#[cfg(test)]
+fn dlss_generation_not_here() -> bool {
+    DLSS_GENERATION_NOT_HERE.get()
+}
+
+/// Whether the card has little memory ([`larp_gpu::cardmem::under_7_gb`]).
+#[cfg(not(test))]
+fn small_card() -> bool {
+    larp_gpu::cardmem::under_7_gb()
+}
+
+/// (As [`MOST_GENERATED`].)
+#[cfg(test)]
+thread_local!(static SMALL_CARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+#[cfg(test)]
+fn small_card() -> bool {
+    SMALL_CARD.get()
+}
+
+/// Whether the menus offer a choice: HelixSR's frame generation only where its DLL is, DLSS's not on another
+/// maker's card once it is known not to run (on an NVIDIA card the row says why: a driver, a file), no more
 /// generated frames than the chosen generator makes on this card, and a rate that is no whole number of
 /// pictures only with the generator that makes it.
 fn offered(def: &Setting, i: usize) -> bool {
     match (def.target, &def.choices[i]) {
         (Target::FrameGenerator, c) if c.text == "helixsr" => larp_gpu::dlssfg::helix_found(),
-        (Target::FrameGeneration, c) if c.value.fract() != 0.0 || c.value >= 10.0 => larp_gpu::dlssfg::makes_any_rate(),
+        (Target::FrameGenerator, c) if c.text == "dlss" => extra::nvidia() || !dlss_generation_not_here(),
+        (Target::FrameGeneration, c) if c.value.fract() != 0.0 || c.value >= 10.0 => larp_gpu::dlssfg::makes_rate(c.value),
         (Target::FrameGeneration, c) => c.value <= f64::from(most_generated()),
         _ => true,
     }
+}
+
+/// Whether the lists show a choice of `opt`: what is [`offered`], and of the render sizes the modes; another one,
+/// set by its percentage, only while it is the one set.
+fn listed(opt: &Opt, i: usize) -> bool {
+    let own_size = opt.def.target == Target::UpscalerScale && !larp_game::settings::is_mode(&opt.def.choices[i]);
+    offered(opt.def, i) && (!own_size || opt.wanted == Some(i))
 }
 
 fn display_choice(target: Target, text: &str) -> String {
@@ -646,7 +738,7 @@ fn display_choice(target: Target, text: &str) -> String {
         "auto" => Some("menu.choice.auto"),
         "needed" => Some("menu.choice.needed"),
         "always" => Some("menu.choice.always"),
-        "normal" => Some("menu.choice.normal"),
+        "normal" => Some("menu.choice.ray_light"),
         "simple" => Some("menu.choice.simple"),
         "helixsr" => Some("menu.choice.helixsr_fg"),
         _ => None,
@@ -660,7 +752,7 @@ fn ours_status(target: Target) -> String {
     match target {
         Target::Reflex => larp_gpu::reflex::status(),
         // The menu's line for Anti-Lag 2 comes with its status text.
-        Target::AntiLag2 => String::new(),
+        Target::AntiLag2 | Target::RealFrameCap => String::new(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening => larp_gpu::sharpen::status(),
@@ -1202,7 +1294,7 @@ pub(crate) fn menu_mouse(hwnd: windows_sys::Win32::Foundation::HWND, message: u3
         }
         wm::WM_LBUTTONDOWN | wm::WM_LBUTTONDBLCLK => menu::pointer(x, y, Pointer::Pressed),
         // Of a press the menu took: the title sees neither.
-        wm::WM_LBUTTONUP => menu::pointer_taken(),
+        wm::WM_LBUTTONUP => menu::pointer(x, y, Pointer::Released),
         wm::WM_RBUTTONDOWN => menu::pointer_back(),
         _ => {
             let turned = WHEEL.fetch_add(i32::from((wparam >> 16) as u16 as i16), Ordering::Relaxed) + i32::from((wparam >> 16) as u16 as i16);
@@ -1453,6 +1545,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             Target::UpscalerScale
             | Target::Reflex
             | Target::AntiLag2
+            | Target::RealFrameCap
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
@@ -1503,6 +1596,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             Target::UpscalerScale
             | Target::Reflex
             | Target::AntiLag2
+            | Target::RealFrameCap
             | Target::Upscaler
             | Target::Sharpening
             | Target::Exposure
@@ -2135,30 +2229,89 @@ mod tests {
         assert_eq!(opt.when(false), When::Now);
     }
 
-    /// The light's choice, by its name or its number, is the same again from the file it is written to; no choice is the
-    /// normal light and holds no row. Only the variable does, by either name.
+    /// The real frame cap: off and every rate from 15 to 60, each the same again from the file; the variable takes
+    /// `0` for off too, and nothing but these.
     #[test]
-    fn the_lights_choice_comes_back_from_the_file_and_only_the_variable_holds_it() {
-        let s = SETTINGS.iter().find(|s| s.key == "lighting").expect("the light's option");
-        assert_eq!((s.when, s.env), (When::Now, Some("LARP_SCREEN_PROBES_LIGHT")));
-        for (i, name) in ["normal", "simple"].into_iter().enumerate() {
-            assert_eq!((parse(s, name), parse(s, &i.to_string())), (Some(Some(i)), Some(Some(i))), "{name}");
+    fn every_real_frame_cap_comes_back_from_the_file() {
+        let s = SETTINGS.iter().find(|s| s.key == "real_frame_cap").expect("the option");
+        assert_eq!((s.when, s.env, s.target.layer_default()), (When::Now, Some("LARP_REAL_FRAME_CAP"), Some("off")));
+        assert_eq!(s.choices.iter().map(|c| c.value as u32).collect::<Vec<_>>(), std::iter::once(0).chain(15..=60).collect::<Vec<_>>());
+        for (i, c) in s.choices.iter().enumerate() {
+            assert_eq!(c.text, if i == 0 { "off".to_owned() } else { (i + 14).to_string() });
             let mut file = file::File::parse(&file::default_text());
-            file.set(s.key, name, s.page);
+            file.set(s.key, c.text, s.page);
             let again = file::File::parse(&file.text());
             let kept = again.entries().filter(|e| e.key == s.key).last().expect("written");
-            assert_eq!(parse(s, kept.value), Some(Some(i)), "{name}");
+            assert_eq!(parse(s, kept.value), Some(Some(i)), "{}", c.text);
         }
-        assert_eq!((parse(s, "default"), parse(s, "trace")), (Some(None), None));
-        let mut opt = test_state().opts.into_iter().find(|o| o.def.key == s.key).expect("a row");
+        assert_eq!((parse(s, "default"), parse(s, "14"), parse(s, "61"), parse(s, "24.5")), (Some(None), None, None, None));
+    }
+
+    /// The upscaler's render size: every percentage is the same again from the file and by the variable, a mode's own is
+    /// the mode, and what no list has is refused.
+    #[test]
+    fn every_render_size_comes_back_from_the_file_and_the_variable() {
+        use larp_game::settings::{RENDER_PERCENTS, render_choice};
+        let s = SETTINGS.iter().find(|s| s.key == "upscaler_mode").expect("the option");
+        for n in RENDER_PERCENTS {
+            let i = render_choice(n).expect("a choice");
+            let mut file = file::File::parse(&file::default_text());
+            file.set(s.key, s.choices[i].text, s.page);
+            let again = file::File::parse(&file.text());
+            let kept = again.entries().filter(|e| e.key == s.key).last().expect("written");
+            assert_eq!((parse(s, kept.value), parse(s, &format!("{n}%"))), (Some(Some(i)), Some(Some(i))), "{n}");
+            // (The variable takes a text of the list as that choice.)
+            assert!(s.choices.iter().filter(|c| c.text.eq_ignore_ascii_case(kept.value)).count() == 1);
+        }
+        assert_eq!((parse(s, "32%"), parse(s, "101%"), parse(s, "62.5%"), parse(s, "custom")), (None, None, None, None));
+        assert_eq!(parse(s, "0.62"), parse(s, "62%"));
+    }
+
+    /// `lighting` has two lights, by name or number; what the layer and the launcher write untouched, and what is neither,
+    /// chooses none. It is read before the run as the menu reads it, and only the variable holds the row.
+    #[test]
+    fn the_lights_choice_is_told_from_none_and_only_the_variable_holds_it() {
+        let s = SETTINGS.iter().find(|s| s.key == "lighting").expect("the light's option");
+        assert_eq!(s.env, Some("LARP_SCREEN_PROBES_LIGHT"));
+        assert!(matches!(s.when, When::Start(_)));
+        let row = || test_state().opts.into_iter().find(|o| o.def.key == s.key).expect("a row");
+        let path = std::env::temp_dir().join(format!("larp-two-lights-{}.ini", std::process::id()));
+        assert_eq!(light_chosen(&path), None, "no file");
+        std::fs::write(&path, file::default_text()).unwrap();
+        assert_eq!(light_chosen(&path), None, "the file as the layer makes it");
+        for (value, simple) in [
+            ("simple", Some(true)), ("Simple", Some(true)), ("1", Some(true)), ("normal", Some(false)), ("0", Some(false)), ("default", None), ("trace", None),
+        ] {
+            let pick = simple.map(usize::from);
+            assert_eq!(parse(s, value), Some(pick), "{value}");
+            let mut file = file::File::parse(&file::default_text());
+            file.set(s.key, value, s.page);
+            std::fs::write(&path, file.text()).unwrap();
+            assert_eq!(light_chosen(&path), simple, "{value}");
+            let mut opt = row();
+            assert_eq!((take(&mut opt, value, 1), opt.wanted), (None, pick), "{value}: nothing to say of it");
+        }
+        let _ = std::fs::remove_file(&path);
+        let mut opt = row();
         assert!(opt.env.is_none() && opt.wanted.is_none() && opt.written().is_none());
-        assert_eq!(opt.when(false), When::Now);
         // From the file alone it is what runs, and nothing is fixed.
         opt.running = Some(1);
         assert_eq!((opt.written(), opt.env.is_none()), (Some(1.0), true));
         // Set by hand it goes before the file.
         opt.env = Some(("normal".to_owned(), 0.0));
         assert_eq!(opt.written(), Some(0.0));
+    }
+
+    /// Where the card asks for the simple light the row starts there, and the other one is written as a choice.
+    #[test]
+    fn on_a_card_with_little_memory_the_default_light_can_be_chosen() {
+        let opt = test_state().opts.into_iter().find(|o| o.def.key == "lighting").expect("a row");
+        for (small, at) in [(false, 0), (true, 1)] {
+            LIGHT_BY_CARD.set(small);
+            assert_eq!(look::default_choice(&opt), Some(at));
+            assert_eq!(opt.text(None), format!("default ({})", opt.def.choices[at].text));
+        }
+        LIGHT_BY_CARD.set(false);
     }
 
     #[test]
@@ -2169,6 +2322,17 @@ mod tests {
         assert_eq!(parse(s, "0"), Some(Some(0)));
         assert_eq!(parse(s, "1"), Some(Some(1)));
         assert_eq!(parse(s, "boost"), None);
+    }
+
+    /// A width of the view from a file of 1.0.14 to 1.0.16, in percent, is the step next to it.
+    #[test]
+    fn an_older_width_of_the_view_is_the_nearest_step() {
+        let setting = SETTINGS.iter().find(|s| s.target == Target::FieldOfView).unwrap();
+        for (was, now) in [("90%", "70"), ("95%", "75"), ("100%", "80"), ("105%", "85"), ("115%", "90"), ("125%", "100"), ("130%", "100"), ("85", "85")] {
+            let pick = parse(setting, was).flatten().map(|i| setting.choices[i].text);
+            assert_eq!(pick, Some(now), "{was}");
+        }
+        assert_eq!((parse(setting, "65"), parse(setting, "default")), (None, Some(None)));
     }
 
     #[test]

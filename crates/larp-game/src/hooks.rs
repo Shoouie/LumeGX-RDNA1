@@ -43,6 +43,8 @@ pub struct RtScene {
     pub paint: RtPaint,
     /// Where the address of the table of bones' matrices stands (48 bytes each; 0x144E333C0 gives it).
     pub bones: usize,
+    /// The record of the title's own cube (0x145C0C2B0 fills it, once, at the start).
+    pub own: usize,
 }
 
 /// What the title's materials are made of (`larp_gpu::swrt`, their colours): offsets in the image, read only.
@@ -74,6 +76,90 @@ impl RtScenePass {
             })
         })
     }
+}
+
+/// Where the title decides whether a character's hair gets a box of its own in the sun's shadow tiles
+/// (`apps/larp` `hairbox.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct HairBox {
+    /// Offset in the image of the block (0x1403B10A5, entered at its first byte alone), which makes bit 28 of the hair's
+    /// draw flags of three bytes that say whether the lamps' shadows are ray traced.
+    pub block: usize,
+    pub code: [u8; 35],
+    /// Offset in the image of the pointer to the shadow map that holds only hair (0x1484DCC00). The title makes the map with
+    /// its other shadow textures (0x140CC3A85), and only with ray-traced sun shadows above low; else the pointer is 0.
+    pub map: usize,
+}
+impl HairBox {
+    /// The block's first instructions asking for the map in place of the first two of the bytes: `cmp qword [map], 0;
+    /// setne cl; nop`. What stands behind them stays: `or cl, [the third]`, and bit 28 made of `cl`.
+    pub fn asks_for_the_map(&self) -> [u8; 15] {
+        let mut c = [0x48, 0x83, 0x3D, 0, 0, 0, 0, 0x00, 0x0F, 0x95, 0xC1, 0x0F, 0x1F, 0x40, 0x00];
+        c[3..7].copy_from_slice(&((self.map as i64 - (self.block as i64 + 8)) as i32).to_le_bytes());
+        c
+    }
+}
+
+/// The title's two loops over the materials of ray-traced hits that are left out where nothing shades
+/// the hits (`larp_gpu::hitloops`).
+#[derive(Debug, Clone, Copy)]
+pub struct HitLoops {
+    /// The screen probes' call (0x14356BD00) of `bins`, whose answer 1 leads past their loop.
+    pub probes: CallSite,
+    /// `() -> u32`: the kinds of material, and one more for the misses.
+    pub bins: Function,
+    /// Behind the call: `cmp eax, 1`, and the branch into the loop where it is not.
+    pub probes_way: &'static [u8],
+    /// The reflections' `cmp dword [count], 0` (0x143594A70), and the branch behind it past their loop where it is.
+    pub reflections: usize,
+    pub asks: [u8; 7],
+    pub reflections_way: &'static [u8],
+    /// Offset in the image of the number of kinds of material.
+    pub count: usize,
+}
+impl HitLoops {
+    /// Whether both places are as told, as `read(offset, len)` gives the image's bytes, and name the same number.
+    pub fn holds(&self, read: impl Fn(usize, usize) -> Option<Vec<u8>>) -> bool {
+        let is = |at: usize, bytes: &[u8]| read(at, bytes.len()).as_deref() == Some(bytes);
+        let to = |end: usize, d: &[u8]| end as i64 + i64::from(i32::from_le_bytes([d[0], d[1], d[2], d[3]]));
+        is(self.probes.rva, &self.probes.bytes)
+            && is(self.probes.rva + 5, self.probes_way)
+            && is(self.bins.rva, self.bins.entry)
+            && is(self.reflections, &self.asks)
+            && is(self.reflections + 7, self.reflections_way)
+            && to(self.probes.rva + 5, &self.probes.bytes[1..]) == self.bins.rva as i64
+            && to(self.bins.rva + 6, &self.bins.entry[2..]) == self.count as i64
+            && to(self.reflections + 7, &self.asks[2..]) == self.count as i64
+    }
+}
+
+/// The title's pools of vehicles and people and what is read of one (`larp_gpu::bodies`): offsets in the image, then in an
+/// entity, in what it is drawn by, and in its model. Nothing is placed or called.
+#[derive(Debug, Clone, Copy)]
+pub struct Bodies {
+    /// The pointers to the pools of vehicles and of people. A pool begins with the address of its slots, a slot's bytes and
+    /// how many there are (two dwords).
+    pub pools: [usize; 2],
+    /// What `kind` holds in one of each.
+    pub kinds: [u8; 2],
+    /// The dword that numbers the frame being drawn (0x144EE1290 returns it).
+    pub frame: usize,
+    /// In an entity: the byte that says what it is, its model, and what it is drawn by.
+    pub kind: usize,
+    pub model: usize,
+    pub drawn_by: usize,
+    /// In an entity and in what draws it: four rows of 16 bytes (right, ahead, up, place), the place's last word whole sectors.
+    pub matrix: usize,
+    /// In what draws it: the number of the last frame it was drawn in, a dword that is -1 while it is not, and where it stands
+    /// ([`RtObject::location`]).
+    pub drawn_in: usize,
+    pub index: usize,
+    pub location: usize,
+    /// In a model: its box, two places of 16 bytes (0x1420A1740 hands them out).
+    pub box_of_model: usize,
+    /// In a pool: the address of a dword for each slot, and the bits that are all set in it while the slot is in use (0x140008BD0 asks so).
+    pub states: usize,
+    pub live: usize,
 }
 
 /// The title's records of its ray-tracing scene (`larp_gpu::rtbooks`): the three calls that make
@@ -690,6 +776,21 @@ pub struct JobJoin {
     pub waits: [usize; 2],
 }
 
+/// The title's own lock, which one thread may take several times (`apps/larp` `title_lock.rs`), and
+/// all the code that takes or gives it. 32 bytes: +0 the word, its high half the thread that has it
+/// (-1: nobody) and its low half how many have or want it; +8 a semaphore; +0x10 how often it was
+/// taken; +0x1C how often to look again before sleeping. `title+0x1CD7940` sets one up. One more
+/// function takes it only when it is free, by one exchange of the whole word (`title+0x54F50F0`).
+#[derive(Debug, Clone, Copy)]
+pub struct TitleLock {
+    /// `take(lock)` and `give(lock)`, each with its first whole instructions.
+    pub take: (usize, &'static [u8]),
+    pub give: (usize, &'static [u8]),
+    /// The same for a lock that may not be set up yet: its word is 0, and nothing is done.
+    pub take_made: (usize, &'static [u8]),
+    pub give_made: (usize, &'static [u8]),
+}
+
 /// The title's pools of job workers, one after the other (0x40 bytes each; four, made by
 /// `job_pools_init`, title+0x221EDC0, and ended at title+0x221C480), and the function
 /// that wakes a pool's workers until so many are busy (`job_wake(pool, busy)`). Its workers mark
@@ -796,6 +897,40 @@ impl TintLookup {
     }
 }
 
+/// The end of a session (a save is loaded, the way back to the menu): the title collects its
+/// scripts' objects once, then takes their pools down, and stops for a debugger (`int3`) where a
+/// pool still has an object. A collection keeps what an object's last call can still reach, and it
+/// tells whether there were such calls: everywhere else the title collects until there are none.
+#[derive(Debug, Clone, Copy)]
+pub struct SessionEnd {
+    /// The one call of `collector() -> bool`, its answer not looked at.
+    pub collect: CallSite,
+    pub collector: usize,
+    /// A pool's marks cleared where any was left, the stop, and the pool taken down.
+    pub stop_at: usize,
+    pub stop: &'static [u8],
+    /// Where in `stop` the `int3` is.
+    pub int3: usize,
+    /// How many pools (32 bits), and the first; each `pool` bytes, with the address of its marks
+    /// (a bit an object) and how many words of 32 bits those are.
+    pub count: usize,
+    pub pools: usize,
+    pub pool: usize,
+    pub marks: usize,
+    pub words: usize,
+}
+impl SessionEnd {
+    /// Whether the code is what the table says, by `read` of `len` bytes at an offset.
+    pub fn holds(&self, read: impl Fn(usize, usize) -> Option<Vec<u8>>) -> bool {
+        let [call, a, b, c, d] = self.collect.bytes;
+        read(self.collect.rva, 5).as_deref() == Some(&self.collect.bytes[..])
+            && read(self.stop_at, self.stop.len()).as_deref() == Some(self.stop)
+            && call == 0xE8
+            && self.collect.rva as i64 + 5 + i64::from(i32::from_le_bytes([a, b, c, d])) == self.collector as i64
+            && self.stop.get(self.int3) == Some(&0xCC)
+    }
+}
+
 /// The title's pick of its upscaler (`LARP_UPSCALER`, `larp_gpu::dlss`).
 #[derive(Debug, Clone, Copy)]
 pub struct UpscalerMode {
@@ -823,6 +958,44 @@ pub struct UpscalerMode {
     /// (`SettingsManager::set_slot`), for a change of the restart list, on
     /// whichever thread made the change.
     pub reset_ask: Function,
+    pub own_mask: OwnUpscalerMask,
+}
+
+/// The mask of marked things (what Focus tints) on the way of the title's own upscaler.
+///
+/// Where the render and the output size differ, both upscalers have the mask written at the render
+/// size, into two textures between. The FidelityFX run then calls `spread`, which makes the mask
+/// there, draws it into the output's two mask textures and ends in `plain`, the mask's history. The
+/// title's own run calls `plain` alone: nothing writes the output's mask. (A Series X has both sizes
+/// the same there, so its mask is written straight to the output's.)
+#[derive(Debug, Clone, Copy)]
+pub struct OwnUpscalerMask {
+    /// The call of `plain(run)` in the title's own upscaler's run.
+    pub site: CallSite,
+    pub plain: usize,
+    /// `spread(run)`, whole: its two calls, the second a jump to `plain`.
+    pub spread: Function,
+    /// The render and the output size, two 32-bit numbers each: what the title compares to choose
+    /// the textures between.
+    pub render: usize,
+    pub output: usize,
+    /// In the run's record: whether there is a mask at all (a byte).
+    pub masked: usize,
+}
+impl OwnUpscalerMask {
+    /// Whether the code is what the table says, by `read` of `len` bytes at an offset: the call goes
+    /// to `plain`, and `spread` ends in it.
+    pub fn holds(&self, read: impl Fn(usize, usize) -> Option<Vec<u8>>) -> bool {
+        let names = |end: usize, d: &[u8]| end as i64 + i64::from(i32::from_le_bytes([d[0], d[1], d[2], d[3]]));
+        let (site, entry) = (&self.site.bytes, self.spread.entry);
+        let Some(tail) = entry.len().checked_sub(5) else { return false };
+        read(self.site.rva, 5).as_deref() == Some(&site[..])
+            && read(self.spread.rva, entry.len()).as_deref() == Some(entry)
+            && site[0] == 0xE8
+            && names(self.site.rva + 5, &site[1..]) == self.plain as i64
+            && entry[tail] == 0xE9
+            && names(self.spread.rva + entry.len(), &entry[tail + 1..]) == self.plain as i64
+    }
 }
 
 /// The textures the card writes and the title's CPU reads by address
@@ -1200,7 +1373,7 @@ pub struct StreamPager {
     /// (`larp_gpu::pager::needed::pass`).
     pub load_pass: Function,
     /// The table of the loads' numbers (a pointer to entries of 16 bytes: the
-    /// store, its first number at +8, its index at +12) and its count (two
+    /// store, the number its range ends before at +8, its index at +12) and its count (two
     /// bytes), and the bytes of texture detail in use, eight for each category
     /// (`larp_gpu::pager::needed::Stores`).
     pub store_ranges: usize,
@@ -1946,6 +2119,7 @@ pub struct Hooks {
     pub job_join: Option<JobJoin>,
     pub tint_lookup: Option<TintLookup>,
     pub wait_pools: Option<WaitPools>,
+    pub title_lock: Option<TitleLock>,
     pub record_sets: Option<RecordSets>,
     /// `frame_game_state_ingame_tick_q(state)`: one frame of the game in
     /// play, on the title's update thread, called by its state machine
@@ -1965,6 +2139,24 @@ pub struct Hooks {
     /// dither and noise on, for its own anti-aliasing to blend. Without that (the byte at the second address is not 1)
     /// the function gives 0 for every frame and the title counts none.
     pub frame_number: Option<(Function, usize)>,
+    /// `job_group_join_q(group)`: waits until the jobs of a group are done
+    /// (its count at +0x48, its event at +0x50), then calls the group's own
+    /// function at +0x40 of its table. It takes the group alone.
+    pub job_group_join: Option<Function>,
+    /// `sem_render_done_wait()`: the update thread, in each tick, until the
+    /// render thread is done with the frame before. Its one caller is the
+    /// hand-over of the frame.
+    pub render_done_wait: Option<Function>,
+    /// `job_run(job, _, _, _)`: runs a job of the title's on the thread that took it, then those it
+    /// leaves to that thread, one after another. A job: its function at +0x50, its group at +0x80.
+    pub job_run: Option<Function>,
+    /// `job_told(told, job)`: a job is done, its group not yet told (its count goes down after).
+    /// Called by [`Hooks::job_run`] for each job done in it, and by the function that ends a job
+    /// which waited for something else. It stores the job and returns.
+    pub job_told: Option<Function>,
+    /// `part_run(item)`: runs one part of a job that was split over the workers. The item has the job at
+    /// +0x18, and that the parts' function at +0x30. After the last part it goes on with [`Hooks::job_run`].
+    pub part_run: Option<Function>,
     pub fence_wait: Option<FenceWait>,
     pub global_tables: Option<GlobalTables>,
     pub descriptor_tables: Option<DescriptorTables>,
@@ -2003,6 +2195,10 @@ pub struct Hooks {
     pub bvh_alloc_fail: Option<usize>,
     pub rt_scene_pass: Option<RtScenePass>,
     pub rt_books: Option<RtBooks>,
+    pub bodies: Option<Bodies>,
+    pub hit_loops: Option<HitLoops>,
+    /// A character's hair in the sun's shadow tiles.
+    pub hair_box: Option<HairBox>,
     /// `desc_view_pool_free(slot)`: gives a slot of the view heap's pool of
     /// single views back by storing the free list's link into the first
     /// dword of the slot's 32-byte record; no device call. The only writer
@@ -2029,6 +2225,7 @@ pub struct Hooks {
     pub video_planes: Option<VideoPlanes>,
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
+    pub session_end: Option<SessionEnd>,
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
@@ -2037,6 +2234,7 @@ pub struct Hooks {
     /// The lamps' kept shadow maps.
     pub lamp_maps: Option<LampMaps>,
     pub frame_counters: Option<FrameCounters>,
+    pub light_cut: Option<LightCut>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2320,6 +2518,14 @@ const HOOKS: &[Hooks] = &[Hooks {
             mask: 0x9FE_5F08, first: 0x9FE_5D00, stride: 32, count: 16,
         },
     }),
+    // take: push r15, r14, rsi, rdi. give: mov rax, [rcx]; dec dword [rcx+10h]. take_made: push r14, rsi, rdi,
+    // rbx. give_made: mov rax, [rcx]; test rax, rax.
+    title_lock: Some(TitleLock {
+        take: (0x4B40, &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57]),
+        give: (0x4D9_DAB0, &[0x48, 0x8B, 0x01, 0xFF, 0x49, 0x10]),
+        take_made: (0x1_9BA0, &[0x41, 0x56, 0x56, 0x57, 0x53]),
+        give_made: (0x4DE_B500, &[0x48, 0x8B, 0x01, 0x48, 0x85, 0xC0]),
+    }),
     // `push rsi`, `sub rsp, 30h`; `mov rsi, rcx` and a call follow.
     ingame_tick: Some(Function { rva: 0x81_2620, entry: &[0x56, 0x48, 0x83, 0xEC, 0x30], rip_relative: &[] }),
     // `push rsi`, `sub rsp, 20h`; `cmp cs:g_taa, 1` follows.
@@ -2330,6 +2536,21 @@ const HOOKS: &[Hooks] = &[Hooks {
         entry: &[0x48, 0x83, 0xEC, 0x58, 0x48, 0x8B, 0x05, 0x2D, 0x9E, 0x86, 0x04],
         rip_relative: &[7],
     }),
+    // `push rsi`, `sub rsp, 20h`; `mov eax, [rcx+48h]` follows. The one
+    // branch back goes to offset 12.
+    job_group_join: Some(Function { rva: 0x509_8940, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] }),
+    // `mov rcx, cs:g_render_done`; `mov edx, 1` and a jump follow.
+    render_done_wait: Some(Function {
+        rva: 0x23C_EEB0,
+        entry: &[0x48, 0x8B, 0x0D, 0x41, 0x1E, 0xE4, 0x07],
+        rip_relative: &[3],
+    }),
+    // `push r15`, `push r14`, `push r13`; its loop goes back past the prologue.
+    job_run: Some(Function { rva: 0x6_3CD0, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] }),
+    // `mov [rcx+0A88h], rdx`; the return follows.
+    job_told: Some(Function { rva: 0x55A_D980, entry: &[0x48, 0x89, 0x91, 0x88, 0x0A, 0x00, 0x00], rip_relative: &[] }),
+    // `push r14`, `push rsi`, `push rdi`, `push rbx`.
+    part_run: Some(Function { rva: 0x257_0310, entry: &[0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] }),
     render_phases: Some(RenderPhases {
         // Two loads from the record (`mov edx, [rcx+18h]`, `mov rax,
         // [rcx+8]`); a third and a jump follow.
@@ -2579,6 +2800,23 @@ const HOOKS: &[Hooks] = &[Hooks {
         reset_request: 0x75D_E420,
         // The whole of it but the return: mov byte [rip+...], 1.
         reset_ask: Function { rva: 0x247_3670, entry: &[0xC6, 0x05, 0xA9, 0xAD, 0x16, 0x05, 0x01], rip_relative: &[2] },
+        own_mask: OwnUpscalerMask {
+            site: CallSite { rva: 0x28F_3B30, bytes: [0xE8, 0x2B, 0xD8, 0xFF, 0xFF] },
+            plain: 0x28F_1360,
+            spread: Function {
+                rva: 0x28F_0D50,
+                // The whole of it: push rsi; sub rsp, 20h; mov rsi, rcx; call; mov rcx, rsi;
+                // add rsp, 20h; pop rsi; jmp title+0x28F_1360.
+                entry: &[
+                    0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0xE8, 0x13, 0x00, 0x00, 0x00, 0x48, 0x89, 0xF1, 0x48, 0x83,
+                    0xC4, 0x20, 0x5E, 0xE9, 0xF6, 0x05, 0x00, 0x00,
+                ],
+                rip_relative: &[],
+            },
+            render: 0x99F_ECF8,
+            output: 0x8FD_C558,
+            masked: 96,
+        },
     }),
     // sub rsp, 28h; mov dl, 1.
     bvh_alloc: Some(Function { rva: 0x56A_BF90, entry: &[0x48, 0x83, 0xEC, 0x28, 0xB2, 0x01], rip_relative: &[] }),
@@ -2611,7 +2849,48 @@ const HOOKS: &[Hooks] = &[Hooks {
                 clock: 0xAB5_CDC0,
             },
             bones: 0x77A_E218,
+            own: 0x840_DB40,
         },
+    }),
+    hit_loops: Some(HitLoops {
+        probes: CallSite { rva: 0x356_C28E, bytes: [0xE8, 0xFD, 0x2B, 0x05, 0x02] },
+        bins: Function { rva: 0x55B_EE90, entry: &[0x8B, 0x05, 0xBE, 0x1B, 0xE6, 0x02, 0xFF, 0xC0, 0xC3], rip_relative: &[] },
+        probes_way: &[0x83, 0xF8, 0x01, 0x0F, 0x85, 0x65, 0x01, 0x00, 0x00],
+        reflections: 0x359_4F0C,
+        asks: [0x83, 0x3D, 0x41, 0xBB, 0xE8, 0x04, 0x00],
+        reflections_way: &[0x0F, 0x84, 0x5C, 0x02, 0x00, 0x00],
+        count: 0x842_0A54,
+    }),
+    hair_box: Some(HairBox {
+        block: 0x3B_10A5,
+        #[rustfmt::skip]
+        code: [
+            0x80, 0x3D, 0x34, 0x9A, 0x9C, 0x08, 0x00, // cmp byte [the first], 0
+            0x74, 0x1A,                               // je: bit 28 is 0
+            0x8A, 0x0D, 0x75, 0x8B, 0x9A, 0x08,       // mov cl, [the second]
+            0x0A, 0x0D, 0x6E, 0x8B, 0x9A, 0x08,       // or cl, [the third]
+            0x8B, 0x45, 0xF0,                         // mov eax, [rbp-10h]
+            0x0F, 0xB6, 0xC9,                         // movzx ecx, cl
+            0x83, 0xE1, 0x01,                         // and ecx, 1
+            0xC1, 0xE1, 0x1C,                         // shl ecx, 28
+            0xEB, 0x05,                               // jmp behind the other way
+        ],
+        map: 0x84D_CC00,
+    }),
+    bodies: Some(Bodies {
+        pools: [0xABB_E8C8, 0xABB_6918],
+        kinds: [2, 3],
+        frame: 0x77A_E494,
+        kind: 0x30,
+        model: 0x20,
+        drawn_by: 0x28,
+        matrix: 0x40,
+        drawn_in: 0x10,
+        index: 0xC0,
+        location: 0xA0,
+        box_of_model: 0x30,
+        states: 0x28,
+        live: 0x30,
     }),
     rt_books: Some(RtBooks {
         asks: CallSite { rva: 0x16E_FAA6, bytes: [0xE8, 0xE5, 0x8A, 0x8E, 0x03] },
@@ -2958,6 +3237,21 @@ const HOOKS: &[Hooks] = &[Hooks {
         draw_record_at: 0x60,
         draw_record: 92,
     }),
+    session_end: Some(SessionEnd {
+        collect: CallSite { rva: 0x29D_FB69, bytes: [0xE8, 0xB2, 0x70, 0x66, 0x01] },
+        collector: 0x404_6C20,
+        // cmp dword [rsi+2Ch], 0; je +0Bh; shl r8, 2; xor edx, edx; call memset; int3; mov edi, [rsi].
+        stop_at: 0x3DD_E89C,
+        stop: &[
+            0x83, 0x7E, 0x2C, 0x00, 0x74, 0x0B, 0x49, 0xC1, 0xE0, 0x02, 0x31, 0xD2, 0xE8, 0xD3, 0x1C, 0x16, 0x02, 0xCC, 0x8B, 0x3E,
+        ],
+        int3: 17,
+        count: 0x98C_16EC,
+        pools: 0x98C_16F0,
+        pool: 48,
+        marks: 32,
+        words: 40,
+    }),
     rain_height_range: Some(RainHeightRange {
         // push rsi, rdi; sub rsp, 38h.
         prepare: Function { rva: 0x200_E050, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38], rip_relative: &[] },
@@ -3081,7 +3375,23 @@ const HOOKS: &[Hooks] = &[Hooks {
         light_size: 976,
     }),
     frame_counters: Some(FrameCounters { frame: 0xABB_EF44, clock_ms: 0xABB_EF40 }),
+    light_cut: Some(LightCut { ran: 0x876_D283, cut: 0x876_D282, turn: 0x876_A1C0, sun: 0xAB4_BA10 }),
 }];
+
+/// The title's own word for a cut, as its light is told of it (`larp_gpu` `screenprobes::cutword`). Written once a frame, between two
+/// frames' recordings: by the light cache's update (title+0x22CBA0) the two bytes, by the probes' (title+0x22A3B0) the count.
+#[derive(Debug, Clone, Copy)]
+pub struct LightCut {
+    /// Offset in the image of the byte that says the light's part of the frame ran: without it the other two are of an older frame.
+    pub ran: usize,
+    /// Offset in the image of the byte that says the frame is a cut (the answer of title+0x202E660).
+    pub cut: usize,
+    /// Offset in the image of the count of those frames, a u32 that begins again after 32 or 65,536.
+    pub turn: usize,
+    /// Offset in the image of the sun's direction, four f32: in the render's copy of the time of day's figures, made in the same place
+    /// (title+0x229B00). The moon's and that of the light in use follow it.
+    pub sun: usize,
+}
 
 /// What the title counts of its frames, read at each present for the rows of `LARP_STUTTER`
 /// (`larp_gpu::stutter`). Its timers (title+0x2226040) add 1 to the number each time they advance
@@ -3190,9 +3500,75 @@ pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
     HOOKS.iter().find(|h| h.blake3.eq_ignore_ascii_case(blake3_hex))
 }
 
+/// Whether the places are known that `LARP_RT_LOWERED=1` needs in this build; a run with it ends at its start without them.
+pub fn structure_memory_known(blake3_hex: &str) -> bool {
+    hooks(blake3_hex).is_some_and(|h| h.bvh_alloc.is_some() && h.bvh_free.is_some() && h.bvh_arena.is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The title's own upscaler's mask call and the function put in its place are what the table
+    /// says, by their bytes always, and in the executable `LARP_TITLE_EXE` names (not compared when
+    /// it names none); one byte different at either, or another target, refuses it.
+    #[test]
+    fn the_own_upscalers_mask_call_holds() {
+        let m = HOOKS[0].upscaler_mode.expect("the build's upscaler").own_mask;
+        let table = |at: usize, len: usize| {
+            [(m.site.rva, &m.site.bytes[..]), (m.spread.rva, m.spread.entry)]
+                .iter()
+                .find(|(rva, b)| *rva == at && b.len() == len)
+                .map(|(_, b)| b.to_vec())
+        };
+        assert!(m.holds(table));
+        for at in [m.site.rva, m.spread.rva] {
+            assert!(!m.holds(|rva, len| {
+                let mut v = table(rva, len)?;
+                v[4] ^= u8::from(rva == at);
+                Some(v)
+            }));
+        }
+        assert!(!m.holds(|_, _| None));
+        assert!(!OwnUpscalerMask { plain: m.plain + 1, ..m }.holds(table));
+        let Some(image) = std::env::var("LARP_TITLE_EXE").ok().and_then(|p| std::fs::read(p).ok()) else {
+            eprintln!("LARP_TITLE_EXE names no executable: the call is not compared");
+            return;
+        };
+        assert!(m.holds(|at, len| image_bytes(&image, at, len)));
+    }
+
+    /// The session's end is what the table says, by its bytes always, and in the executable
+    /// `LARP_TITLE_EXE` names (not compared when it names none); one byte different refuses it.
+    #[test]
+    fn the_sessions_end_holds() {
+        let e = HOOKS[0].session_end.expect("the build's session end");
+        let table = |at: usize, len: usize| {
+            [(e.collect.rva, &e.collect.bytes[..]), (e.stop_at, e.stop)]
+                .iter()
+                .find(|(rva, b)| *rva == at && b.len() == len)
+                .map(|(_, b)| b.to_vec())
+        };
+        assert!(e.holds(table));
+        for at in [e.collect.rva, e.stop_at] {
+            assert!(!e.holds(|rva, len| {
+                let mut v = table(rva, len)?;
+                v[4] ^= u8::from(rva == at);
+                Some(v)
+            }));
+        }
+        assert!(!e.holds(|_, _| None));
+        assert!(!SessionEnd { collector: e.collector + 1, ..e }.holds(table) && !SessionEnd { int3: e.int3 + 1, ..e }.holds(table));
+        let Some(image) = std::env::var("LARP_TITLE_EXE").ok().and_then(|p| std::fs::read(p).ok()) else {
+            eprintln!("LARP_TITLE_EXE names no executable: the session's end is not compared");
+            return;
+        };
+        assert!(e.holds(|at, len| image_bytes(&image, at, len)));
+        // The draw record's read that is passed over (`crate::faults`): test byte [rax+2Bh], 2 behind
+        // the call whose answer it reads, and where it goes on: mov rcx, rdi before a call.
+        assert_eq!(image_bytes(&image, 0xFA_8ABA, 4).as_deref(), Some(&[0xF6, 0x40, 0x2B, 0x02][..]));
+        assert_eq!(image_bytes(&image, 0xFA_8B4D, 4).as_deref(), Some(&[0x48, 0x89, 0xF9, 0xE8][..]));
+    }
 
     /// The three calls for the ray-tracing scene's records go where the table says: by their bytes
     /// always, and in the executable `LARP_TITLE_EXE` names (not compared when it names none).
@@ -3243,6 +3619,79 @@ mod tests {
         assert!(b.hold.holds(|at, len| image_bytes(&image, at, len)));
     }
 
+    /// The frame's number that the vehicles and people are told by is the one the title's own function returns.
+    #[test]
+    fn the_bodies_are_told_by_the_titles_frame() {
+        let (b, n) = (HOOKS[0].bodies.expect("the build's bodies"), HOOKS[0].rt_books.expect("the build's scene records").near);
+        let [_, _, a, c, d, e, _] = n.frame.entry else { panic!("mov eax, [the number]; ret") };
+        assert_eq!(b.frame as i64, n.frame.rva as i64 + 6 + i64::from(i32::from_le_bytes([*a, *c, *d, *e])));
+        assert_eq!((b.drawn_in, b.index, b.location), (n.object.frame, n.object.index, n.object.location));
+    }
+
+    /// The hair's block and the place that makes its shadow map are in the executable `LARP_TITLE_EXE` names what the table
+    /// says (not compared when it names none), and the new code names the same map.
+    #[test]
+    fn the_hairs_box_holds() {
+        let h = HOOKS[0].hair_box.expect("the build's hair");
+        let names = |end: usize, d: &[u8]| (end as i64 + i64::from(i32::from_le_bytes([d[0], d[1], d[2], d[3]]))) as usize;
+        let new = h.asks_for_the_map();
+        assert_eq!(names(h.block + 8, &new[3..7]), h.map);
+        // (Whole instructions for whole ones: the compare, the branch and the load.)
+        assert_eq!((new.len(), h.code[7], h.code[9], h.code[15]), (15, 0x74, 0x8A, 0x0A));
+        let Some(image) = std::env::var("LARP_TITLE_EXE").ok().and_then(|p| std::fs::read(p).ok()) else {
+            eprintln!("LARP_TITLE_EXE names no executable: the block is not compared");
+            return;
+        };
+        assert_eq!(image_bytes(&image, h.block, h.code.len()).as_deref(), Some(&h.code[..]));
+        // `return [map]` (0x14525BFF0), which the pass that draws the map and the binding of the sun's programs both call.
+        let reads = image_bytes(&image, 0x525_BFF0, 8).unwrap();
+        assert_eq!((&reads[..3], reads[7], names(0x525_BFF7, &reads[3..7])), (&[0x48, 0x8B, 0x05][..], 0xC3, h.map));
+    }
+
+    /// The title's lock, and its run of a part of a split job, are where the table says, in the
+    /// executable `LARP_TITLE_EXE` names (not compared when it names none).
+    #[test]
+    fn the_titles_lock_is_there() {
+        let l = HOOKS[0].title_lock.expect("the build's lock");
+        let Some(image) = std::env::var("LARP_TITLE_EXE").ok().and_then(|p| std::fs::read(p).ok()) else {
+            eprintln!("LARP_TITLE_EXE names no executable: the lock is not compared");
+            return;
+        };
+        let part = HOOKS[0].part_run.expect("the build's parts");
+        for (rva, code) in [l.take, l.give, l.take_made, l.give_made, (part.rva, part.entry)] {
+            assert_eq!(image_bytes(&image, rva, code.len()).as_deref(), Some(code), "{rva:#x}");
+        }
+    }
+
+    /// The two loops over ray-traced hits' materials are where the table says, by their bytes always,
+    /// and in the executable `LARP_TITLE_EXE` names (not compared when it names none).
+    #[test]
+    fn the_loops_over_hits_hold() {
+        let h = HOOKS[0].hit_loops.expect("the build's loops");
+        let places: [(usize, &[u8]); 5] = [
+            (h.probes.rva, &h.probes.bytes),
+            (h.probes.rva + 5, h.probes_way),
+            (h.bins.rva, h.bins.entry),
+            (h.reflections, &h.asks),
+            (h.reflections + 7, h.reflections_way),
+        ];
+        let table = |at: usize, _: usize| places.iter().find(|p| p.0 == at).map(|p| p.1.to_vec());
+        assert!(h.holds(table) && !h.holds(|_, _| None));
+        for (place, _) in places {
+            assert!(!h.holds(|at, len| {
+                let mut v = table(at, len)?;
+                v[1] ^= u8::from(at == place);
+                Some(v)
+            }));
+        }
+        assert!(!HitLoops { count: h.count + 4, ..h }.holds(table));
+        let Some(image) = std::env::var("LARP_TITLE_EXE").ok().and_then(|p| std::fs::read(p).ok()) else {
+            eprintln!("LARP_TITLE_EXE names no executable: the places are not compared");
+            return;
+        };
+        assert!(h.holds(|at, len| image_bytes(&image, at, len)));
+    }
+
     /// The four calls for the lamps' kept maps go where the table says, by their bytes always, and
     /// in the executable `LARP_TITLE_EXE` names (not compared when it names none).
     #[test]
@@ -3279,6 +3728,18 @@ mod tests {
             let (size, at, raw, file) = (dword(s + 8), dword(s + 12), dword(s + 16), dword(s + 20));
             (at <= rva && rva + len <= at + size.max(raw)).then(|| image[file + rva - at..file + rva - at + len].to_vec())
         })
+    }
+
+    /// The update's two waits and the title's run of a job begin as the table says, in the executable `LARP_TITLE_EXE` names.
+    #[test]
+    fn the_updates_waits_hold() {
+        let Some(image) = std::env::var("LARP_TITLE_EXE").ok().and_then(|p| std::fs::read(p).ok()) else {
+            eprintln!("LARP_TITLE_EXE names no executable: the entries are not compared");
+            return;
+        };
+        for f in [HOOKS[0].job_group_join, HOOKS[0].render_done_wait, HOOKS[0].job_run, HOOKS[0].job_told].map(Option::unwrap) {
+            assert_eq!(image_bytes(&image, f.rva, f.entry.len()).as_deref(), Some(f.entry), "{:#x}", f.rva);
+        }
     }
 
     /// The ray-tracing scene pass's entry and both calls of it, against the executable `LARP_TITLE_EXE`

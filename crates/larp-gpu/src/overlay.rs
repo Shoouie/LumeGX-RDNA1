@@ -800,7 +800,7 @@ mod blend {
     const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=8, b0), SRV(t0)"
 cbuffer Set : register(b0) { uint left; uint top; uint pitch; uint linear_light; uint wide; uint high; uint pq; float paper_white; };
-ByteAddressBuffer picture : register(t0);
+ByteAddressBuffer picture : register(t0); // reach: pitch * high
 static const float PQ_M1 = 0.1593017578125, PQ_M2 = 78.84375;
 static const float PQ_C1 = 0.8359375, PQ_C2 = 18.8515625, PQ_C3 = 18.6875;
 static const float3x3 BT709_TO_BT2020 = {

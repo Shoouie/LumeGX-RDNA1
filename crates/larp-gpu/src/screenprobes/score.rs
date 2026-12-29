@@ -107,10 +107,12 @@ unsafe impl Send for Score {}
 // SAFETY: as above.
 unsafe impl Sync for Score {}
 
-const SOURCE: &str = "cbuffer C : register(b0) { uint at; uint count; uint from; uint across; uint down; uint width; uint height; uint unused; };\r
+pub(super) const SOURCE: &str = "cbuffer C : register(b0) { uint at; uint count; uint from; uint across; uint down; uint width; uint height; uint unused; };\r
+// reach out_words in grid: at + across * down * 4\r
+// reach out_words in texel: at + 16\r
 Texture2D<float4> image : register(t0);\r
-ByteAddressBuffer source : register(t1);\r
-RWByteAddressBuffer out_words : register(u0);\r
+ByteAddressBuffer source : register(t1); // reach: from + count * 4\r
+RWByteAddressBuffer out_words : register(u0); // reach: at + count * 4\r
 // A point of a grid of across x down over the image: its luminance.\r
 [numthreads(64, 1, 1)]\r
 void grid(uint3 id : SV_DispatchThreadID)\r

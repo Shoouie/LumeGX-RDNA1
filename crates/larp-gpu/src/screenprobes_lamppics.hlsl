@@ -9,11 +9,11 @@ cbuffer K : register(b0) {
     // ends the title's, the frame.
     uint live; uint null_slot; uint frame;
 };
-ByteAddressBuffer lamps : register(t0);
+ByteAddressBuffer lamps : register(t0); // reach: live * 512
 // What each slot shows, a byte for each up to the null slot (`descriptor/host/pictures.rs`): 1 a flat picture, 2 a cube.
-ByteAddressBuffer kinds : register(t1);
+ByteAddressBuffer kinds : register(t1); // reach: (null_slot + 4) & ~3u
 // 32 bytes a lamp: the projector's mean and the frame, the emitter's mean.
-RWByteAddressBuffer means : register(u0);
+RWByteAddressBuffer means : register(u0); // reach: live * 32
 Texture2D<float4> flat_pictures[] : register(t0, space1);
 TextureCube<float4> cube_pictures[] : register(t0, space2);
 SamplerState clamped : register(s0);

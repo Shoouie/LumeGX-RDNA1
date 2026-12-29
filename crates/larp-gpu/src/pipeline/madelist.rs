@@ -165,7 +165,8 @@ fn file() -> Option<PathBuf> {
 /// translator, its rules by program, the layer's own stages, the host descriptions), the host's
 /// translation settings, the graphics card and its driver, the replacements, the programs an earlier
 /// run learned to translate another way, the switches of the host descriptions, and those that change
-/// single programs alone ([`BY_PROGRAM`], and whether the title lights our rays' hits). `None` where
+/// single programs alone ([`BY_PROGRAM`], whether the title lights our rays' hits, and what the card's
+/// check of `LARP_HALF_ADDER` said). `None` where
 /// each pipeline is to be looked at.
 fn stamp() -> Option<[u8; 32]> {
     let settings = super::make::name_settings()?;
@@ -183,6 +184,7 @@ fn stamp() -> Option<[u8; 32]> {
         learned,
         format!("{settings} {}", super::host::name_settings()).into_bytes(),
         by_program(|name| std::env::var(name).ok()).into_bytes(),
+        vec![crate::half_check::adder_answer()],
         crate::swrttitle::stamp().into_bytes(),
     ];
     Some(stamp_of(&parts))
@@ -200,8 +202,10 @@ fn stamp_of(parts: &[Vec<u8>]) -> [u8; 32] {
 /// The switches that change the translations of single programs, which the shader cache keys by program (`KEYED_BY_PROGRAM` of
 /// `larp_shader`), so that the host's translation settings do not have them.
 const BY_PROGRAM: &[&str] = &[
-    "LARP_ALIKE_READS", "LARP_BOX_DWORDS", "LARP_CAR_EXITS", "LARP_KILL_SPLITS", "LARP_LIGHT_WALK", "LARP_LIGHT_WALKS", "LARP_LOOP_EXITS",
-    "LARP_QUAD_GONE",
+    "LARP_ALIKE_READS", "LARP_BOX_DWORDS", "LARP_CAR_EXITS", "LARP_FAR_TREES_MEET", "LARP_KILL_SPLITS", "LARP_LIGHT_WALK", "LARP_LIGHT_WALKS", "LARP_LOOP_EXITS",
+    "LARP_CLASS_SHORT", "LARP_LANE_SHORT", "LARP_FIELD_SHORT", "LARP_MAX_SHORT", "LARP_HALF_ADDER", "LARP_HALF_LANES", "LARP_QUAD_GONE", "LARP_WATER_SUMS_MEET",
+    "LARP_ROOM_CELLS", "LARP_FOG_STEPS", "LARP_GATHER_HALF", "LARP_LIGHT_HALF", "LARP_FOLD_COUNT_TEST", "LARP_NODE_WALKS", "LARP_LOADS_TOGETHER", "LARP_GRID_HALF",
+    "LARP_LAMP_HOLD", "LARP_RAY_STEPS", "LARP_REFLECTION_STEPS",
 ];
 
 /// Those of them that are set, with their values.

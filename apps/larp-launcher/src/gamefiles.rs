@@ -107,6 +107,11 @@ pub struct Bad {
     pub should: u64,
 }
 
+/// Whether `name` is one of the game's own archives, in any case.
+pub fn known(name: &str) -> bool {
+    FILES.iter().any(|(file, _)| file.eq_ignore_ascii_case(name))
+}
+
 /// The archives in the game folder `dir` that are missing or cut short.
 pub fn bad(dir: &str) -> Vec<Bad> {
     let dir = Path::new(dir.trim());
@@ -153,9 +158,28 @@ pub fn mark(bad: &[Bad]) -> String {
     format!("{h:016x}")
 }
 
-/// Whether the player is to be asked about `bad` with `seen` kept of an earlier answer.
-pub fn asks(bad: &[Bad], seen: &str) -> bool {
-    !bad.is_empty() && mark(bad) != seen
+/// Whether the player is to be asked about `bad` with `seen` kept of an earlier answer. `stopped`: when the game last
+/// stopped itself for want of a file, `asked` the one of those the player has answered since: a new one undoes the answer.
+pub fn asks(bad: &[Bad], seen: &str, stopped: i64, asked: &str) -> bool {
+    !bad.is_empty() && (mark(bad) != seen || stopped > asked.parse().unwrap_or(0))
+}
+
+/// What the sizes said, for the head of the play log: names alone, not where the game lies.
+pub fn note(dir: &str) -> String {
+    let at = Path::new(dir.trim());
+    let size = |name: &str| std::fs::metadata(at.join(name)).ok().map(|m| m.len());
+    if size(crate::paths::GAME_EXE) != Some(EXE_SIZE) {
+        return "game files: not looked at, as this is another build of the game than the one whose sizes are known".to_owned();
+    }
+    let names = |found: Vec<String>| if found.is_empty() { "none".to_owned() } else { found.join(", ") };
+    let bad = bad(dir);
+    let missing = names(bad.iter().filter(|b| b.is.is_none()).map(|b| b.name.to_owned()).collect());
+    let short = names(bad.iter().filter_map(|b| Some(format!("{} ({} of {} bytes)", b.name, b.is?, b.should))).collect());
+    let larger = names(FILES.iter().filter(|(name, should)| size(name).is_some_and(|n| n > *should)).map(|f| f.0.to_owned()).collect());
+    format!(
+        "game files: {} looked at by their sizes; missing: {missing}; too short: {short}; larger than the game's (a mod's, or an update's): {larger}",
+        DLLS.len() + FILES.len()
+    )
 }
 
 #[cfg(test)]
@@ -192,7 +216,7 @@ mod tests {
         let dir = whole("bad");
         let at = dir.to_str().unwrap();
         assert_eq!(bad(at), []);
-        assert!(!asks(&[], ""));
+        assert!(!asks(&[], "", 0, "0"));
         set(&dir.join("levels.rpf"), 90 << 30); // a mod's
         assert_eq!(bad(at), []);
         let cut = r"data\ttdb\terrain\ttdb_terrain_5_7.ttpf";
@@ -201,10 +225,16 @@ mod tests {
         let found = bad(at);
         assert_eq!(found.iter().map(|b| (b.name, b.is)).collect::<Vec<_>>(), [("anim.rpf", None), (cut, Some(300_000))]);
         assert_eq!(list(&found, "missing"), format!("anim.rpf (missing)\n{cut} (0 / 2,550 MB)"));
-        assert!(asks(&found, ""));
-        assert!(!asks(&found, &mark(&found)), "the player chose to start all the same");
+        assert!(asks(&found, "", 0, "0"));
+        assert!(!asks(&found, &mark(&found), 0, "0"), "the player chose to start all the same");
+        // The game stopped for want of a file since: once more, and not again until it does.
+        assert!(asks(&found, &mark(&found), 500, "0") && asks(&found, &mark(&found), 500, "400"));
+        assert!(!asks(&found, &mark(&found), 500, "500") && !asks(&[], "", 500, "0"));
+        let note = note(at);
+        assert!(note.contains(&format!("83 looked at by their sizes; missing: anim.rpf; too short: {cut} (300000 of ")), "{note}");
+        assert!(note.ends_with(": levels.rpf") && !note.contains(at), "{note}");
         set(&dir.join(cut), 400_000);
-        assert!(asks(&bad(at), &mark(&found)), "another finding");
+        assert!(asks(&bad(at), &mark(&found), 0, "0"), "another finding");
         set(&dir.join(cut), 2_674_379_008);
         std::fs::File::create(dir.join("anim.rpf")).unwrap();
         set(&dir.join("anim.rpf"), 4_407_626_384);

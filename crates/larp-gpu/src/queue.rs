@@ -881,6 +881,8 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         );
         if !this.is_null() {
             submit_cut(this, lists, call);
+            // (No queue's lock is held here, nor `RELEASING`.)
+            crate::host::help_land();
             return;
         }
         if call != 0 {

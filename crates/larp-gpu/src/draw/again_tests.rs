@@ -134,6 +134,7 @@ fn drawn(batches: &[&[u32]], again: bool, views: bool) -> Vec<u32> {
                     place_cs: views.then_some(2),
                     place_vs: views.then_some(2),
                     base: None,
+                    fullest: None,
                     src: (args.clone(), 12 * k as u64),
                     count: None,
                     stride: 12,

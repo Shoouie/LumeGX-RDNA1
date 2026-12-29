@@ -1048,7 +1048,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
 }
 
 /// Updates `key = value` inside an INI text in place while preserving comments,
-/// sections, and unrelated lines. Removes duplicate `aliases` so old alias keys
+/// sections, unrelated lines, and the comment behind the value. Removes duplicate `aliases` so old alias keys
 /// cannot shadow a newly edited value.
 fn upsert_ini_key(text: &str, key: &str, aliases: &[&str], value: &str) -> String {
     let matches_target = |k: &str| -> bool {
@@ -1066,7 +1066,10 @@ fn upsert_ini_key(text: &str, key: &str, aliases: &[&str], value: &str) -> Strin
             && matches_target(lhs.trim())
         {
             if !replaced {
-                out_lines.push(format!("{key} = {value}"));
+                out_lines.push(match crate::settings::inline_comment(raw_line) {
+                    Some(comment) => format!("{key} = {value} {comment}"),
+                    None => format!("{key} = {value}"),
+                });
                 replaced = true;
             }
             continue;
@@ -2867,7 +2870,7 @@ pub fn handle_window_message(
             if lparam & (1 << 30) == 0 && is_players_key(wparam) {
                 super::keys_used();
             }
-            // F5 toggles force on-foot mode,
+            // F5 toggles force on-foot mode (for a seat in which the title expects the keys of one on foot),
             // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,
             // and '[' / ']' adjust look sensitivity live.
             let is_repeat = (lparam & (1 << 30)) != 0;
@@ -2878,6 +2881,11 @@ pub fn handle_window_message(
                 if wparam == 0x74 /* VK_F5 */ {
                     let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, Ordering::SeqCst);
                     tracing::info!(active = next, "mouse: force on-foot mode toggled (F5)");
+                    larp_gpu::pipeline::notice::tell(if next {
+                        &["controls.on_foot.on", "controls.on_foot.on_hint"]
+                    } else {
+                        &["controls.on_foot.off"]
+                    });
                     return true;
                 } else if wparam == 0x75 /* VK_F6 */ {
                     let take = matches!(free, Some(Free::LetGo | Free::Pad));
@@ -3009,6 +3017,7 @@ fn is_mouse_vk(vk: u8) -> bool {
 
 /// `F5` temporarily overrides `keyboard_driving` back to on-foot bindings
 /// (useful in scripted vehicle seats where the game expects normal prompts).
+/// F5: in a vehicle the keys do what they do on foot. Off at every start; each press says so on the picture.
 static FORCE_ON_FOOT_MODE: AtomicBool = AtomicBool::new(false);
 
 fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
@@ -3126,8 +3135,10 @@ fn apply_driving_overrides(
         *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
         *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
     } else {
-        *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
-        *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
+        // (A trigger on another mouse button, `shoot_key = Mouse4`, is that button here too.)
+        let trigger = |vk: u8| if matches!(vk, 0x01 | 0x02) { 0.0 } else { on_any(&[vk]) };
+        *left_trigger = trigger(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
+        *right_trigger = trigger(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
         if !radial_wheel_active && (mb & MB_LEFT) != 0 {
             *buttons |= RIGHT_SHOULDER;
         }
@@ -4095,6 +4106,16 @@ mod tests {
         assert!(!parsed.contains_key("a"));
     }
 
+    /// As in settings.ini: a line changed from the menu keeps the player's note behind its value.
+    #[test]
+    fn upsert_ini_key_keeps_the_comment_of_the_line_it_changes() {
+        let raw = "sprint = Shift ; my run key\njump = Space # X\ncover = Q\n";
+        let updated = upsert_ini_key(&upsert_ini_key(raw, "sprint", &["a"], "Ctrl"), "jump", &["x"], "none");
+        assert_eq!(updated, "sprint = Ctrl ; my run key\njump = none # X\ncover = Q\n");
+        // Of an alias' line too, which takes the key's name.
+        assert_eq!(upsert_ini_key("a = Shift ; run\n", "sprint", &["a"], "Ctrl"), "sprint = Ctrl ; run\n");
+    }
+
     #[test]
     fn unbound_value_clears_control_binding() {
         let map = parse_ini_text("jump = none\nsprint = unbound\nshoot_key = none\n");
@@ -4190,6 +4211,23 @@ mod tests {
         let (mut cin_buttons, mut cin_lt, mut cin_rt, mut cin_ly) = (0u32, 1.0, 1.0, 0.0);
         apply_driving_overrides(&cfg, &[], MB_LEFT | MB_RIGHT, false, true, &mut cin_buttons, &mut cin_lt, &mut cin_rt, &mut cin_ly);
         assert_eq!((cin_buttons, cin_lt, cin_rt), (0, 1.0, 1.0));
+    }
+
+    /// `shoot_key = Mouse4`, the example of controls.example.ini: gas at the wheel as RT on foot.
+    /// LMB and RMB keep what they do there, also where a trigger names them.
+    #[test]
+    fn a_trigger_on_a_side_button_works_at_the_wheel() {
+        let drive = |ini: &str, mb: u32| {
+            let cfg = build_bindings(&parse_ini_text(ini));
+            let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, 0.0);
+            apply_driving_overrides(&cfg, &[], mb, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+            (buttons, lt, rt)
+        };
+        assert_eq!(drive("shoot_key = Mouse4\n", MB_X1), (0, 0.0, 1.0));
+        assert_eq!(drive("aim_key = Mouse5\n", MB_X2), (0, 1.0, 0.0));
+        assert_eq!(drive("aim_key = Mouse3\n", MB_MIDDLE), (0, 1.0, 0.0));
+        let both = "shoot_key = Mouse1\naim_key = Mouse2\n";
+        assert_eq!(drive(both, MB_LEFT | MB_RIGHT), (RIGHT_SHOULDER, 0.0, 0.0));
     }
 
     #[test]

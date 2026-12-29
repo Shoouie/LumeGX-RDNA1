@@ -2,12 +2,14 @@
 //!
 //! A word names a node: its place in units of 16 bytes above the low three bits, which are its kind (0 to 3: one to four
 //! triangles; 4: two triangles that share an edge; 5: four boxes; 6: an instance); 0 names none (the header lies there). A node
-//! of boxes is four words, then four boxes of a low and a high corner (six floats each), 128 bytes; triangles are nine floats
+//! of boxes is 64 bytes, a line of the card's memory ([`node_of`]): four words, the low corner of all four boxes, three steps, then each
+//! box's low and high sides in those steps, a byte each; triangles are nine floats
 //! each, one after the other; two with an edge in common are their four corners a, b, c, d, for (a, b, c) and (d, c, b);
 //! where it is asked for (`LARP_SWRT_NUMBERS`), one word stands behind a leaf's corners (so at 36 bytes a triangle, 48 for two that
 //! share an edge): a byte for each of its triangles, the lowest first, with its geometry's number in the title's build and one
 //! more, 0 for one past 254;
-//! an instance is the 3x4 way from the world into its structure, the structure's word and the instance's number.
+//! an instance is the 3x4 way from the world into its structure, the structure's word and the instance's number. Without a structure (0)
+//! it is a thing that is not built yet: the low corner of its box in the way's first row, the high one in its second.
 
 /// The unit a word counts in.
 pub(crate) const UNIT: u32 = 16;
@@ -15,13 +17,15 @@ const PAIR: u32 = 4;
 const BOXES: u32 = 5;
 const INSTANCE: u32 = 6;
 /// A node of boxes, in words.
-const NODE: usize = 32;
+const NODE: usize = 16;
 /// The most triangles of a leaf.
 const LEAF: usize = 4;
 /// Bins of a split along an axis, and the depth from which a split is by halves, whatever the areas (it bounds the walk's
 /// stack).
 const BINS: usize = 16;
 const DEEP: u32 = 24;
+/// Both sides of a split with so many items are built beside each other.
+const APART: usize = 6000;
 
 pub(crate) type V = [f32; 3];
 pub(crate) type Triangle = [V; 3];
@@ -39,14 +43,15 @@ impl Box3 {
 
     pub(crate) fn add(&mut self, p: V) {
         for k in 0..3 {
-            self.lo[k] = self.lo[k].min(p[k]);
-            self.hi[k] = self.hi[k].max(p[k]);
+            // (Written out, which is one instruction each; what is no number is passed by, as by `min` and `max`.)
+            self.lo[k] = if p[k] < self.lo[k] { p[k] } else { self.lo[k] };
+            self.hi[k] = if p[k] > self.hi[k] { p[k] } else { self.hi[k] };
         }
     }
     fn join(&mut self, b: &Box3) {
         for k in 0..3 {
-            self.lo[k] = self.lo[k].min(b.lo[k]);
-            self.hi[k] = self.hi[k].max(b.hi[k]);
+            self.lo[k] = if b.lo[k] < self.lo[k] { b.lo[k] } else { self.lo[k] };
+            self.hi[k] = if b.hi[k] > self.hi[k] { b.hi[k] } else { self.hi[k] };
         }
     }
     fn area(&self) -> f32 {
@@ -137,29 +142,44 @@ impl Split<'_> {
         // The cheapest of the bins' borders: the areas by what they hold.
         let mut best: Option<(f32, usize, usize)> = None;
         if depth < DEEP {
-            for axis in (0..3).filter(|&k| mids.hi[k] > mids.lo[k]) {
-                let mut held = [(Box3::NONE, 0u32); BINS];
-                for &i in order.iter() {
-                    let x = &self.boxes[i as usize];
-                    let h = &mut held[bin(x, axis)];
-                    h.0.join(x);
-                    h.1 += 1;
+            // (All three axes in one run over the items, which lie all over the memory. The bins that hold anything, a bit each: most nodes
+            // have few items, and a border after an empty bin is the one before it.)
+            let wide: [bool; 3] = std::array::from_fn(|k| mids.hi[k] > mids.lo[k]);
+            let mut all_held = [[(Box3::NONE, 0u32); BINS]; 3];
+            let mut all_used = [0u32; 3];
+            for &i in order.iter() {
+                let x = &self.boxes[i as usize];
+                for axis in 0..3 {
+                    if wide[axis] {
+                        let k = bin(x, axis);
+                        all_used[axis] |= 1 << k;
+                        let h = &mut all_held[axis][k];
+                        h.0.join(x);
+                        h.1 += 1;
+                    }
                 }
+            }
+            for axis in (0..3).filter(|&k| wide[k]) {
+                let (held, used) = (&all_held[axis], all_used[axis]);
                 let mut right = [(0.0f32, 0u32); BINS];
                 let (mut all, mut n) = (Box3::NONE, 0);
-                for k in (1..BINS).rev() {
+                let mut rest = used & (used - 1);
+                while rest != 0 {
+                    let k = rest.ilog2() as usize;
+                    rest ^= 1 << k;
                     all.join(&held[k].0);
                     n += held[k].1;
                     right[k] = (all.area(), n);
                 }
                 (all, n) = (Box3::NONE, 0);
-                for k in 0..BINS - 1 {
+                rest = used;
+                while rest & (rest - 1) != 0 {
+                    let k = rest.trailing_zeros() as usize;
+                    rest &= rest - 1;
                     all.join(&held[k].0);
                     n += held[k].1;
-                    if n == 0 || right[k + 1].1 == 0 {
-                        continue;
-                    }
-                    let cost = all.area() * n as f32 + right[k + 1].0 * right[k + 1].1 as f32;
+                    let next = right[rest.trailing_zeros() as usize];
+                    let cost = all.area() * n as f32 + next.0 * next.1 as f32;
                     if best.is_none_or(|x| cost < x.0) {
                         best = Some((cost, axis, k));
                     }
@@ -187,8 +207,28 @@ impl Split<'_> {
             order.select_nth_unstable_by(at, |&a, &c| boxes[a as usize].mid(axis).total_cmp(&boxes[c as usize].mid(axis)));
         }
         let (l, r) = order.split_at_mut(at);
-        let left = self.over(l, first, depth + 1);
-        let right = self.over(r, first + at as u32, depth + 1);
+        let (left, right) = if l.len().min(r.len()) >= APART && depth < 4 {
+            // A large part goes to a thread of its own; the nodes then lie as if one had come after the other.
+            let (boxes, most, second) = (self.boxes, self.most, first + at as u32);
+            let part = |order: &mut [u32], first: u32| {
+                let mut s = Split { boxes, nodes: Vec::with_capacity(order.len()), most };
+                s.over(order, first, depth + 1);
+                s.nodes
+            };
+            let (l, r) = std::thread::scope(|s| {
+                let other = s.spawn(|| part(l, first));
+                let r = part(r, second);
+                (other.join().unwrap_or_else(|e| std::panic::resume_unwind(e)), r)
+            });
+            let mut put = |part: Vec<Two>| {
+                let from = self.nodes.len() as u32;
+                self.nodes.extend(part.into_iter().map(|t| if t.leaf { t } else { Two { a: t.a + from, n: t.n + from, ..t } }));
+                from
+            };
+            (put(l), put(r))
+        } else {
+            (self.over(l, first, depth + 1), self.over(r, first + at as u32, depth + 1))
+        };
         let node = &mut self.nodes[me as usize];
         (node.a, node.n, node.leaf) = (left, right, false);
         me
@@ -214,6 +254,58 @@ impl Words {
         self.root += by;
         self.root
     }
+    /// The same behind a node of its own that holds this tree and `other`, whose places are where they lie: the words
+    /// from `at` on, and that node's.
+    pub(crate) fn beside(&mut self, other: Option<(u32, Box3)>, at: u64) -> (Vec<u32>, u32) {
+        let mine = self.placed(at + NODE as u64 * 4);
+        let mut out = node_of(&std::iter::once((mine, self.bounds)).chain(other).collect::<Vec<_>>()).to_vec();
+        out.append(&mut self.words);
+        (out, ((at / u64::from(UNIT)) as u32) << 3 | BOXES)
+    }
+}
+
+/// A node of up to four boxes and their words: the words, the low corner of them all, the exponents of its three steps (a byte each, as a
+/// float has them), then six words of a byte for each box: its low sides along x, y and z, its high ones. A box is never smaller than what it
+/// holds, and a hair wider, as the walk's sums round; one that is not there is turned about, which no ray enters.
+fn node_of(kids: &[(u32, Box3)]) -> [u32; NODE] {
+    let wide = |b: &Box3| -> Box3 {
+        let pad = |c: usize| 2e-6 * b.lo[c].abs().max(b.hi[c].abs()) + 1e-6;
+        Box3 { lo: std::array::from_fn(|c| b.lo[c] - pad(c)), hi: std::array::from_fn(|c| b.hi[c] + pad(c)) }
+    };
+    let boxes: Vec<Box3> = kids.iter().map(|k| wide(&k.1)).collect();
+    let mut all = Box3::NONE;
+    boxes.iter().for_each(|b| all.join(b));
+    let mut out = [0u32; NODE];
+    for c in 0..3 {
+        // (The least power of two of which 254 reach across: the last one is for the rounding.)
+        let mut power = ((((all.hi[c] - all.lo[c]) / 254.0).max(1e-30).to_bits() >> 23) + 1).min(254);
+        let mut step = f32::from_bits(power << 23);
+        if (all.hi[c] - all.lo[c]) / (step * 0.5) <= 254.0 {
+            power -= 1;
+            step *= 0.5;
+        }
+        out[4 + c] = all.lo[c].to_bits();
+        out[7] |= power << (8 * c);
+        for k in 0..4 {
+            let [lo, hi] = boxes.get(k).map_or([255, 0], |b| {
+                let mut lo = ((b.lo[c] - all.lo[c]) / step).floor().clamp(0.0, 255.0);
+                let mut hi = ((b.hi[c] - all.lo[c]) / step).ceil().clamp(0.0, 255.0);
+                while lo > 0.0 && all.lo[c] + lo * step > b.lo[c] {
+                    lo -= 1.0;
+                }
+                while hi < 255.0 && all.lo[c] + hi * step < b.hi[c] {
+                    hi += 1.0;
+                }
+                [lo as u32, hi as u32]
+            });
+            out[8 + c] |= lo << (8 * k);
+            out[11 + c] |= hi << (8 * k);
+        }
+    }
+    for (w, k) in out.iter_mut().zip(kids) {
+        *w = k.0;
+    }
+    out
 }
 
 /// Folds the two-way tree to four boxes a node; `leaf(out, first, n)` writes a run of the order and gives its word. The
@@ -234,18 +326,13 @@ fn folded(nodes: &[Two], leaf: &mut dyn FnMut(&mut Vec<u32>, u32, u32) -> u32) -
         }
         let at = out.len();
         out.resize(at + NODE, 0);
+        let mut all = [(0, Box3::NONE); 4];
         for (k, &kid) in kids.iter().enumerate() {
             let x = &nodes[kid as usize];
-            let word = if x.leaf { leaf(out, x.a, x.n) } else { node(nodes, kid, out, links, leaf) };
-            out[at + k] = word;
+            all[k] = (if x.leaf { leaf(out, x.a, x.n) } else { node(nodes, kid, out, links, leaf) }, x.b);
             links.push((at + k) as u32);
-            for c in 0..3 {
-                // (A hair wider than what it holds: the walk's sums round.)
-                let pad = 1e-6 * x.b.lo[c].abs().max(x.b.hi[c].abs()) + 1e-6;
-                out[at + 4 + 6 * k + c] = (x.b.lo[c] - pad).to_bits();
-                out[at + 7 + 6 * k + c] = (x.b.hi[c] + pad).to_bits();
-            }
         }
+        out[at..at + NODE].copy_from_slice(&node_of(&all[..kids.len()]));
         ((at / 4) as u32) << 3 | BOXES
     }
     let (mut out, mut links) = (Vec::new(), Vec::new());
@@ -323,28 +410,90 @@ pub(crate) struct Instance {
     pub(crate) room: u32,
     /// Where the colours of its geometries begin in the tree's buffer, in bytes; 0: not known (`colour`).
     pub(crate) run: u32,
+    /// Which rays meet it, as the title's instances say it: those whose own mask has a bit of it.
+    pub(crate) mask: u8,
     /// A person or an animal ([`PERSON`]).
     pub(crate) person: bool,
+    /// A vehicle ([`CAR`]).
+    pub(crate) car: bool,
+}
+impl Instance {
+    /// Its number with what a ray looks at before it goes in: which rays meet it, and whether it is somebody or a vehicle.
+    fn number(&self, nth: u32) -> u32 {
+        nth & ((1 << MASK_AT) - 1) | u32::from(self.mask) << MASK_AT | if self.person { PERSON } else { 0 } | if self.car { CAR } else { 0 }
+    }
 }
 /// The bit of an instance's number that says so: a ray that starts on somebody, or in the air about them, leaves out such an instance
 /// about its start, as the shape is not where their skin is.
 pub(crate) const PERSON: u32 = 1 << 31;
+/// The same of a vehicle: a ray that starts on something that moves does not meet its shape from behind right at its start (`tree_least` in
+/// `swrt.hlsl`), as that is coarser here than what is seen.
+pub(crate) const CAR: u32 = 1 << 30;
+
+/// The bits of an instance's number that are its mask (`tree_mask` in `swrt.hlsl`), and the mask that every ray meets.
+pub(crate) const MASK_AT: u32 = 22;
+pub(crate) const EVERY: u8 = 0xFF;
 
 /// The tree over `instances`; `None` without any.
 pub(crate) fn top(instances: &[Instance]) -> Option<Words> {
-    if instances.is_empty() {
+    over(instances, &[])
+}
+/// The same over `instances` and trees that lie somewhere already, `there`: each by its root's word and its box.
+pub(crate) fn over(instances: &[Instance], there: &[(u32, Box3)]) -> Option<Words> {
+    if instances.is_empty() && there.is_empty() {
         return None;
     }
-    let boxes: Vec<Box3> = instances.iter().map(|i| i.bounds).collect();
+    let boxes: Vec<Box3> = instances.iter().map(|i| i.bounds).chain(there.iter().map(|t| t.1)).collect();
     let (order, nodes) = sorted(&boxes, 1);
-    let (words, links, root) = folded(&nodes, &mut |out, first, _| {
+    // (A word of theirs is no place in this one: it is put in once all others are known.)
+    const THERE: u32 = 7;
+    let (mut words, mut links, root) = folded(&nodes, &mut |out, first, _| {
         let at = out.len();
-        let i = &instances[order[first as usize] as usize];
-        out.extend(i.into.iter().map(|v| v.to_bits()));
-        out.extend([i.root, order[first as usize] | if i.person { PERSON } else { 0 }, i.room, i.run]);
+        let nth = order[first as usize];
+        let Some(i) = instances.get(nth as usize) else { return (nth - instances.len() as u32) << 3 | THERE };
+        let b = &i.bounds;
+        let box_alone = [b.lo[0], b.lo[1], b.lo[2], 0.0, b.hi[0], b.hi[1], b.hi[2], 0.0, 0.0, 0.0, 0.0, 0.0];
+        out.extend(if i.root == 0 { &box_alone } else { &i.into }.iter().map(|v| v.to_bits()));
+        out.extend([i.root, i.number(nth), i.room, i.run]);
         ((at / 4) as u32) << 3 | INSTANCE
     });
+    links.retain(|&l| {
+        let w = &mut words[l as usize];
+        let theirs = *w & 7 == THERE;
+        if theirs {
+            *w = there[(*w >> 3) as usize].0;
+        }
+        !theirs
+    });
     Some(Words { words, links, root, bounds: nodes[0].b })
+}
+
+/// The tree over a few `instances` that lie as they came, each four beside each other in one node: for what is made anew in every frame (somebody's
+/// parts), where sorting costs more than it saves. Its words are placed at byte `at`, its instances' words first.
+pub(crate) fn as_they_lie(instances: &[Instance], at: u64) -> (Vec<u32>, u32, Box3) {
+    let mut words = Vec::with_capacity(instances.len() * 24);
+    let place = |words: &Vec<u32>, kind: u32| (((at + words.len() as u64 * 4) / u64::from(UNIT)) as u32) << 3 | kind;
+    let mut row: Vec<(u32, Box3)> = Vec::with_capacity(instances.len());
+    for (nth, i) in instances.iter().enumerate() {
+        row.push((place(&words, INSTANCE), i.bounds));
+        words.extend(i.into.iter().map(|v| v.to_bits()));
+        words.extend([i.root, i.number(nth as u32), i.room, i.run]);
+    }
+    loop {
+        row = row
+            .chunks(4)
+            .map(|four| {
+                let me = place(&words, BOXES);
+                words.extend(node_of(four));
+                (me, four.iter().fold(Box3::NONE, |mut b, k| (b.join(&k.1), b).1))
+            })
+            .collect();
+        if row.len() <= 1 {
+            break;
+        }
+    }
+    let (root, bounds) = row.first().copied().unwrap_or((0, Box3::NONE));
+    (words, root, bounds)
 }
 
 /// The tree's first bytes, which the shader reads for itself: root, triangles, instances, how far about the camera nothing is
@@ -356,6 +505,8 @@ pub(crate) fn header(root: u32, triangles: u32, instances: u32, about: V, reach:
     [root, triangles, instances, reach.to_bits(), about[0].to_bits(), about[1].to_bits(), about[2].to_bits(), reach.to_bits()]
 }
 
+#[cfg(test)]
+mod bins;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -382,8 +533,85 @@ pub(crate) mod tests {
         (u >= 0.0 && v >= 0.0 && u + v <= 1.0 && at >= 0.0).then_some(at as f32)
     }
 
+    /// The boxes of the node at the start of `n`.
+    pub(crate) fn boxes_of(n: &[u32]) -> [Box3; 4] {
+        let at = |c: usize, q: u32| f32::from_bits(n[4 + c]) + q as f32 * f32::from_bits((n[7] >> (8 * c) & 255) << 23);
+        std::array::from_fn(|k| Box3 { lo: std::array::from_fn(|c| at(c, n[8 + c] >> (8 * k) & 255)), hi: std::array::from_fn(|c| at(c, n[11 + c] >> (8 * k) & 255)) })
+    }
+    /// The node at `at` with box `k` as given.
+    pub(crate) fn rebox(all: &mut [u32], at: usize, k: usize, b: Box3) {
+        let boxes = boxes_of(&all[at..]);
+        let kids: Vec<(u32, Box3)> = (0..4).filter(|&i| all[at + i] != 0).map(|i| (all[at + i], if i == k { b } else { boxes[i] })).collect();
+        all[at..at + NODE].copy_from_slice(&node_of(&kids));
+    }
+    /// A tree as captures of before the 64-byte nodes have it, with its nodes as they are now, each in its old place.
+    pub(crate) fn renewed(bytes: &[u8]) -> Vec<u8> {
+        let mut words: Vec<u32> = bytes.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+        // (The steps' word has a high byte of nothing; there stood a box's side.)
+        if words[(words[0] >> 3) as usize * 4 + 7] >> 24 == 0 {
+            return bytes.to_vec();
+        }
+        let mut done = std::collections::HashSet::new();
+        let mut left = vec![words[0]];
+        while let Some(w) = left.pop() {
+            let at = (w >> 3) as usize * 4;
+            match w & 7 {
+                BOXES if done.insert(w) => {
+                    let kids: Vec<(u32, Box3)> = (0..4)
+                        .filter(|&k| words[at + k] != 0)
+                        .map(|k| {
+                            let v = |i: usize| f32::from_bits(words[at + 4 + 6 * k + i]);
+                            (words[at + k], Box3 { lo: [v(0), v(1), v(2)], hi: [v(3), v(4), v(5)] })
+                        })
+                        .collect();
+                    left.extend(kids.iter().map(|k| k.0));
+                    words[at..at + NODE].copy_from_slice(&node_of(&kids));
+                }
+                INSTANCE => {
+                    left.push(words[at + 12]);
+                    words[at + 13] |= u32::from(EVERY) << MASK_AT;
+                }
+                _ => {}
+            }
+        }
+        words.into_iter().flat_map(u32::to_le_bytes).collect()
+    }
+    /// A node's boxes hold what they are made of, and are little larger: at most a step of 254 on each side.
+    #[test]
+    fn a_nodes_boxes_hold_theirs() {
+        let mut c = Chance(41);
+        for n in 0..20_000 {
+            let (far, wide) = ([0.0, 3.0, 300.0, 9000.0][n % 4], [1e-3, 0.3, 20.0, 900.0][n / 4 % 4]);
+            let kids: Vec<(u32, Box3)> = (0..1 + n % 4)
+                .map(|k| {
+                    let lo: V = std::array::from_fn(|_| far + c.next(-wide, wide));
+                    (8 * (k as u32 + 1), Box3 { lo, hi: std::array::from_fn(|i| if n % 7 == 0 { lo[i] } else { lo[i] + c.next(0.0, wide) }) })
+                })
+                .collect();
+            let node = node_of(&kids);
+            let got = boxes_of(&node);
+            let mut all = Box3::NONE;
+            kids.iter().for_each(|k| all.join(&k.1));
+            for (k, (word, b)) in kids.iter().enumerate() {
+                assert_eq!(node[k], *word);
+                for i in 0..3 {
+                    let slack = (all.hi[i] - all.lo[i]) / 127.0 + 1e-5 * far.max(wide) + 1e-5;
+                    assert!(got[k].lo[i] < b.lo[i] + f32::MIN_POSITIVE && got[k].hi[i] >= b.hi[i], "{n}: {:?} holds {b:?}", got[k]);
+                    assert!(b.lo[i] - got[k].lo[i] <= slack && got[k].hi[i] - b.hi[i] <= slack, "{n}: {:?} for {b:?}", got[k]);
+                }
+            }
+            for (k, b) in got.iter().enumerate().skip(kids.len()) {
+                assert!(node[k] == 0 && (0..3).all(|i| b.lo[i] > b.hi[i]));
+            }
+        }
+    }
+
     /// The walk on the processor, over the tree's bytes: the nearest hit.
     pub(crate) fn walk(all: &[u32], root: u32, o: V, d: V, most: f32) -> Option<f32> {
+        walk_as(all, root, o, d, most, 0xFF)
+    }
+    /// The same of a ray that meets only what has a bit of `mask`.
+    pub(crate) fn walk_as(all: &[u32], root: u32, o: V, d: V, most: f32, mask: u32) -> Option<f32> {
         let f = |i: usize| f32::from_bits(all[i]);
         let mut best = most;
         let mut found = false;
@@ -392,10 +620,11 @@ pub(crate) mod tests {
             let at = (w >> 3) as usize * 4;
             match w & 7 {
                 BOXES => {
+                    let boxes = boxes_of(&all[at..]);
                     for k in (0..4).filter(|&k| all[at + k] != 0) {
                         let (mut enter, mut leave) = (0.0f32, best);
                         for c in 0..3 {
-                            let (a, b) = ((f(at + 4 + 6 * k + c) - o[c]) / d[c], (f(at + 7 + 6 * k + c) - o[c]) / d[c]);
+                            let (a, b) = ((boxes[k].lo[c] - o[c]) / d[c], (boxes[k].hi[c] - o[c]) / d[c]);
                             enter = enter.max(a.min(b));
                             leave = leave.min(a.max(b));
                         }
@@ -410,7 +639,9 @@ pub(crate) mod tests {
                     for k in [3, 7, 11] {
                         turn[k] = 0.0;
                     }
-                    left.push((all[at + 12], carried(&m, o), carried(&turn, d)));
+                    if all[at + 12] != 0 && all[at + 13] >> MASK_AT & mask != 0 {
+                        left.push((all[at + 12], carried(&m, o), carried(&turn, d)));
+                    }
                 }
                 n => {
                     for i in 0..=(if n == PAIR { 1 } else { n as usize }) {
@@ -505,7 +736,7 @@ pub(crate) mod tests {
             let to = if i == 0 { [0.0; 3] } else { [c.next(-3.0, 3.0), c.next(-4.0, 4.0), c.next(-1.2, 0.8)] };
             let way: Way = [cos * big, -sin * big, 0.0, to[0], sin * big, cos * big, 0.0, to[1], 0.0, 0.0, big, to[2]];
             world.extend(structures[s].iter().map(|t| t.map(|p| carried(&way, p))));
-            instances.push(Instance { bounds: made[s].1.carried(&way), into: inverse(&way).expect("a way back"), root: made[s].0, room: 100 + i as u32, run: 0, person: i % 2 == 1 });
+            instances.push(Instance { bounds: made[s].1.carried(&way), into: inverse(&way).expect("a way back"), root: made[s].0, room: 100 + i as u32, run: 0, mask: EVERY, person: i % 2 == 1, car: false });
         }
         let mut t = top(&instances).expect("a top level");
         let root = t.placed(super::super::TOP_AT);
@@ -601,8 +832,8 @@ pub(crate) mod tests {
         let mut r = Chance(3);
         for (t, u, bytes) in [([a, b, c], [d, c, b], 48), ([b, c, a], [c, b, d], 48), ([c, b, a], [b, c, d], 48), ([a, b, c], [a, c, b], 48), ([a, b, c], [c, d, b], 80)] {
             let (four, plain) = (structure(&[t, u], true).expect("a tree"), structure(&[t, u], false).expect("a tree"));
-            assert_eq!(four.words.len() * 4, 128 + bytes, "a node, and four corners or six");
-            assert_eq!(plain.words.len() * 4, 128 + 80);
+            assert_eq!(four.words.len() * 4, NODE * 4 + bytes, "a node, and four corners or six");
+            assert_eq!(plain.words.len() * 4, NODE * 4 + 80);
             for _ in 0..500 {
                 let o = [r.next(-0.5, 1.5), r.next(-0.5, 1.5), r.next(1.0, 2.0)];
                 let way = [r.next(-0.3, 0.3), r.next(-0.3, 0.3), -1.0];

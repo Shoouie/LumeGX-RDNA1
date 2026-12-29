@@ -26,6 +26,11 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Whether the title's word for a scope is read, and no pictures are made in one.
+pub(crate) fn told() -> bool {
+    BASE.load(Relaxed) != 0
+}
+
 /// The two bytes, and whether a scope is looked through.
 ///
 /// # Safety

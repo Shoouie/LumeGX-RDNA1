@@ -413,7 +413,7 @@ fn place_in(va: u64, start: u64, bytes: u64, step: u64) -> String {
     } else if va < start + bytes {
         return format!("inside, slot {}", (va - start) / step);
     } else {
-        format!("{:#x} past its end (slot {})", va - start - bytes, (va - start) / step)
+        format!("{:#x} past its end (slot {}), {:#x} from its start", va - start - bytes, (va - start) / step, va - start)
     };
     // (The heap may cross into the next 4 GB.)
     let at = (va % HALF + HALF - start % HALF) % HALF;
@@ -2392,7 +2392,10 @@ impl HostHeap {
                 p.begin(index, picture);
             }
             // With the bytes a raw buffer view begins early by.
-            let kept = if later {
+            // Where the title's programs walk its own structures, the slot tells them the
+            // address, and shows nothing.
+            let walked = if later || !larp_shader::emit::lowered_walks() { None } else { super::structure_address(&view) };
+            let kept = if later || walked.is_some() {
                 None
             } else if let Some(title) = super::structure_address(&view) {
                 // A structure view: the host top level at its address
@@ -2458,7 +2461,7 @@ impl HostHeap {
                     super::MAKINGS[super::PLACED_AT_WRITE_NULL].fetch_add(1, Relaxed);
                 }
             }
-            self.set_shift(index, kept.as_ref().map_or(0, |k| k.1));
+            self.set_shift(index, walked.map_or_else(|| kept.as_ref().map_or(0, |k| k.1), structure_word));
             self.set_reads_buffer(
                 index,
                 read_buffer && kept.as_ref().is_some_and(|k| k.0.is_some()) && super::structure_address(&view).is_none(),
@@ -2989,6 +2992,21 @@ impl Shifts {
     }
 }
 
+/// What the table of shifts says of a slot that shows the title's structure at `at`
+/// (`larp_shader::emit::STRUCTURE_UNIT`); 0, no structure, for an address it cannot say.
+fn structure_word(at: u64) -> u32 {
+    let unit = u64::from(larp_shader::emit::STRUCTURE_UNIT);
+    match u32::try_from(at / unit) {
+        Ok(word) if at % unit == 0 && u64::from(word) >= unit => word,
+        _ => {
+            if at != 0 {
+                tracing::warn!(at = format_args!("{at:#x}"), "a view of a ray structure at an address its slot cannot say; rays through it miss");
+            }
+            0
+        }
+    }
+}
+
 /// Host slot `index` of the heap whose table is `shifts` (none: no table)
 /// holds a view that begins `shift` bytes early ([`HostHeap::set_shift`]).
 /// By the slot's one maker at a time: the thread a staging slot is with, a
@@ -2998,14 +3016,15 @@ pub(super) fn write_shift(shifts: Option<&Shifts>, index: u32, shift: u32) {
     let Some((shifts, held)) = shifts.and_then(|s| Some((s, s.held.get(index as usize)?))) else {
         return;
     };
-    // (A shift past a byte never equals what is held, and is stored.)
+    // (What is past a byte, a structure's address, is held as 255, which no shift is: it never
+    // equals what is held, and is stored.)
     let same = u32::from(held.load(Relaxed)) == shift;
     #[cfg(feature = "diagnostics")]
     SHIFTS_SET[usize::from(same)].fetch_add(1, Relaxed);
     if same {
         return;
     }
-    held.store(shift as u8, Relaxed);
+    held.store(u8::try_from(shift).unwrap_or(u8::MAX), Relaxed);
     // SAFETY: inside the mapping; shaders read it while we write (a
     // dword, written with the slot's descriptor, which they read at the
     // same time likewise).
@@ -4616,6 +4635,25 @@ fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
 mod tests {
     use super::*;
 
+    /// A slot says the address of the structure it shows, and the next view's shift after it,
+    /// whatever the address's low byte.
+    #[test]
+    fn a_slot_says_its_structures_address() {
+        let mut card = vec![0u32; larp_shader::emit::SLOT_STRIDES_COUNT as usize];
+        let shifts = Shifts::new(card.as_mut_ptr());
+        // SAFETY: inside `card`, written through its address.
+        let says = || unsafe { shifts.card.add(5).read_volatile() };
+        for at in [0x12_a260_0000u64, 0x9_9b45_f600] {
+            write_shift(Some(&shifts), 5, structure_word(at));
+            assert_eq!(u64::from(says()) << 8, at);
+            for shift in [0, 12] {
+                write_shift(Some(&shifts), 5, shift);
+                assert_eq!(says(), shift);
+            }
+        }
+        assert_eq!([0, 0x8000, 0x12_a260_0080, 1 << 40].map(structure_word), [0; 4]);
+    }
+
     /// Two losses of one card, the heap at another place each time.
     #[test]
     fn an_address_with_only_its_high_half_wrong_names_its_slots() {
@@ -4623,14 +4661,14 @@ mod tests {
         for (va, start) in [(0x16_097f_4000, 0x1_0857_0000), (0x16_018c_4000, 0x1_0064_0000)] {
             assert_eq!(
                 place_in(va, start, views, 32),
-                "0x14ff3ff800 past its end (slot 2819179008), or maybe right low half, wrong high half: slots 606720 to 606847 \
+                "0x14ff3ff800 past its end (slot 2819179008), 0x1501284000 from its start, or maybe right low half, wrong high half: slots 606720 to 606847 \
                  with 0x16 for 0x1"
             );
             // The null slot that ends the title's slots and the heap view behind it are among them.
             assert!((606_720..=606_847).contains(&title_end(1_000_000)));
             // The sampler heap behind it is not named.
             let samplers = start + 0x1e8_5000;
-            assert_eq!(place_in(va, samplers, 0x8000, 16), "0x14ff3f7000 past its end (slot 5636357888)");
+            assert_eq!(place_in(va, samplers, 0x8000, 16), "0x14ff3f7000 past its end (slot 5636357888), 0x14ff3ff000 from its start");
         }
         // Below the heap, and a heap that crosses into the next 4 GB.
         assert_eq!(
@@ -4639,11 +4677,11 @@ mod tests {
         );
         assert_eq!(
             place_in(0x5_0000_0000, 0x1_ffff_0000, views, 32),
-            "0x2fe18b800 past its end (slot 402655232), or maybe right low half, wrong high half: slots 2048 to 2175 with 0x5 for 0x2"
+            "0x2fe18b800 past its end (slot 402655232), 0x300010000 from its start, or maybe right low half, wrong high half: slots 2048 to 2175 with 0x5 for 0x2"
         );
         // As before: inside, and outside by both halves.
         assert_eq!(place_in(0x1_0857_0040, 0x1_0857_0000, views, 32), "inside, slot 2");
-        assert_eq!(place_in(0x3_f000_0000, 0x1_0857_0000, views, 32), format!("{:#x} past its end (slot {})", 0x2_e7a9_0000u64 - views, 0x2_e7a9_0000u64 / 32));
+        assert_eq!(place_in(0x3_f000_0000, 0x1_0857_0000, views, 32), format!("{:#x} past its end (slot {}), 0x2e7a90000 from its start", 0x2_e7a9_0000u64 - views, 0x2_e7a9_0000u64 / 32));
     }
 
     /// The fog's list of 7,200 dwords takes the 80 entries written past it

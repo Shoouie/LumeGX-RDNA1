@@ -6,6 +6,11 @@
 //
 // `hits`, in the place of the probes' means, which nothing reads meanwhile: twelve words a ray, by the probe's place in the list;
 // then the list of the title's program, two words a probe; then the counts.
+// reach means in title_walk, title_take: TITLE_COUNTS + 32 * 4
+// reach tree in title_walk, title_take: tree_bytes
+// reach sky in title_walk, title_take: SKY_END
+// reach words in title_walk, title_take: probes * 512
+// reach flags in title_take: probes * 2
 #define hits means
 static const uint TITLE_PROBES = 2048;
 static const uint TITLE_RAY = 48;
@@ -16,9 +21,12 @@ Texture2D<float3> title_light : register(t14);
 // What stands in the title's record of a hit where no room is known.
 static const uint NO_ROOM = 0x1ffd;
 
-void title_count(uint k, bool one) {
+void title_count_always(uint k, bool one) {
     uint n = WaveActiveCountBits(one), was;
     if (WaveIsFirstLane() && n != 0) hits.InterlockedAdd(TITLE_COUNTS + k * 4, n, was);
+}
+void title_count(uint k, bool one) {
+    [branch] if (!uncounted) title_count_always(k, one);
 }
 // A unit vector as the record has it: the octahedron's y in bits 6 to 10, its x in 11 to 15.
 uint title_normal(float3 n) {
@@ -88,6 +96,7 @@ void title_walk(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     float most = tree_open(from + tree_shift(), dir), t = most;
     tree_of_person = active && cache_kind(w) == 1;
     bool met = tree_walk(gi, active && most > 0, root, from + tree_shift(), dir, false, t, face);
+    if (tree_unknown) most = t;
     // (An instance's own words: the third behind its matrix is the room.)
     uint room = met ? tree.Load(tree_own + 56) & 0x1fff : 0;
     // (A thing in no known room has the probe's: that of the nearest thing with one that its rays meet.)
@@ -107,7 +116,7 @@ void title_walk(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     }
     // (A ray that ends where the tree is not whole has no answer; one that goes all the way and meets nothing is dark too: in rooms the
     // title's sky for it, which a white record would ask for, came out worse than none, for what the tree lacks.)
-    bool left = active && !met && most >= asfloat(tree.Load(28));
+    bool left = active && tree_left(met, most);
     uint surface = met ? title_surface(face) : 0;
     uint at = (nth * 64 + gi) * TITLE_RAY;
     // (From the camera, as the title's lamps and its cache's grid are.)
@@ -139,7 +148,8 @@ void title_walk(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     title_count(TITLE_STREET, street);
     title_count(TITLE_STREET + 1, street && left);
 #endif
-    title_count(4, active && gi == 0);
+    // (More than the log asks for these: `crate::rthold`, `title::indoors`.)
+    title_count_always(4, active && gi == 0);
     title_count(5, none);
     title_count(7, none && title_numbered(room));
 }
@@ -167,10 +177,11 @@ void title_take(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     // (No broken value, and none past what the pieces have room for.)
     light = all(abs(light) < 1e20) ? max(light, 0) : 0;
 #ifdef STREET_RAYS
-    // Outdoors a ray that no surface and no world probe has an answer for keeps what the trace had for it.
+    // Outdoors a ray that no surface and no world probe has an answer for keeps what the trace had for it. In the pieces that counts only of
+    // one that went all the way, for what lies farther off; one that stopped where the tree is not whole yet leaves them nothing.
     [branch] if (street) {
         if (!met && !world) light = un_e5(words.Load((p * 64 + gi) * 8));
-        tree.Store(street_ray(nth, gi), ~e5(sun_held(light, 2000 * STREET_UNIT)));
+        tree.Store(street_ray(nth, gi), answer == 8 ? STREET_NO_ANSWER : ~e5(sun_held(light, 2000 * STREET_UNIT)));
     }
     float3 bounded = sun_held(light, street ? 2000 * STREET_UNIT : cache_most());
     if (!street)

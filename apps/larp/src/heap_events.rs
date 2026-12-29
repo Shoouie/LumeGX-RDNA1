@@ -190,12 +190,22 @@ impl Marks {
 /// In place of `xmem_cache_writeback_range(address, len)`: the range is
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
-/// mark. Then the function.
+/// mark.
+///
+/// The function itself is not run. All it does is `clwb` on each 64 bytes of the range: it stores
+/// nothing and holds no fence. On the console the graphics chip reads memory past the processor's
+/// caches, so a line has to be written back before it looks. Here nothing does:
+/// - the title's memory is ordinary, cached memory (`XMemVirtualAlloc` makes no other), and the card
+///   never reads it: the layer's threads read it, and those see each other's caches on every
+///   processor;
+/// - what the card reads is a copy of ours, in upload memory or in card memory that is mapped, at
+///   another address; the fence behind the stores there is the feed's own (`written_through`);
+/// - a processor without `clwb` never ran it: the loader puts a jump over it at its first fault
+///   (`larp_loader::console_insn`), and what was left was the empty loop.
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
-    // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
+    let answer = write_back_answer(address, len);
     if !heapfeed::on() {
-        return original(address, len);
+        return answer;
     }
     if let Some((t, image)) = TABLE.get() {
         if heapfeed::checking() {
@@ -215,7 +225,12 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
             }
         }
     }
-    original(address, len)
+    answer
+}
+
+/// What `xmem_cache_writeback_range` returns: the range's last byte.
+fn write_back_answer(address: usize, len: usize) -> u64 {
+    (len as u64).wrapping_add(address as u64).wrapping_sub(1)
 }
 
 /// What holds where `LARP_FED_POOL_NARROW` is not set.
@@ -2033,6 +2048,51 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     heapfeed::when_made(heap_made);
     heapfeed::hooked();
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
+}
+
+#[cfg(test)]
+mod write_back_tests {
+    use super::write_back_answer;
+
+    /// What such a function does, step by step, with nothing done to a line: the range's last byte,
+    /// then each line of 64 bytes up to it. The last byte is the answer.
+    fn walked(address: usize, len: usize) -> (u64, u64) {
+        let last = (address as u64).wrapping_add(len as u64).wrapping_sub(1);
+        let (mut line, mut lines) = (address as u64 / 64 * 64, 0);
+        loop {
+            lines += 1;
+            line = std::hint::black_box(line) + 64;
+            if line > last {
+                return (last, lines);
+            }
+        }
+    }
+
+    #[test]
+    fn the_answer_is_the_last_byte_of_the_range() {
+        assert_eq!(write_back_answer(0x10_0000, 64), 0x10_003F);
+        assert_eq!(write_back_answer(0x10_0001, 1), 0x10_0001);
+        assert_eq!(write_back_answer(0x10_0000, 0), 0xF_FFFF);
+        for address in [0x10_0000usize, 0x10_0001, 0x10_003F, 0x7FF6_1234_5678, 0x4A34_0000] {
+            for len in [0usize, 1, 63, 64, 65, 92, 4096, 131_072, 1_000_003] {
+                assert_eq!(write_back_answer(address, len), walked(address, len).0, "{address:#x} {len}");
+            }
+        }
+        assert_eq!(walked(0x10_003F, 2).1, 2);
+    }
+
+    /// What such a loop costs with nothing done to its lines.
+    #[test]
+    #[ignore = "a bench: prints times"]
+    fn what_the_empty_loop_costs() {
+        for _ in 0..4 {
+            let began = std::time::Instant::now();
+            for _ in 0..100 {
+                std::hint::black_box(walked(0x4000_0000, 16 << 20));
+            }
+            println!("16 MB, the empty loop: {:?}", began.elapsed() / 100);
+        }
+    }
 }
 
 #[cfg(test)]

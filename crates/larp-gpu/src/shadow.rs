@@ -379,8 +379,8 @@ fn mapped_read(caller: usize, bytes: usize) {
 ///    its shaders write and once as a range its card copies write (it is
 ///    released once);
 /// 2. a snapshot given back with parts still noted for
-///    [`take_snapshots`] (they would be copied into memory handed to
-///    another copy, and the range compared with nothing);
+///    [`take_snapshots`] (they are not taken: that memory may be handed to
+///    another copy. The range is compared with nothing);
 /// 3. unused;
 /// 4. a landing's compare or merge of a declared range of a copy in the
 ///    PC's memory that found no snapshot: what shaders wrote there is not
@@ -987,6 +987,22 @@ const WIDE_JOB: usize = 1 << 20;
 /// The snapshots noted while a submission is prepared
 /// (from, to, bytes), taken by [`take_snapshots`].
 static SNAPS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
+
+/// Takes the parts that go into `[lo, hi)` out of `snaps`: how many.
+fn forget_noted(snaps: &mut Vec<(usize, usize, usize)>, lo: usize, hi: usize) -> usize {
+    let before = snaps.len();
+    snaps.retain(|&(_, to, _)| to < lo || to >= hi);
+    before - snaps.len()
+}
+
+#[cfg(test)]
+#[test]
+fn parts_noted_for_a_snapshot_given_back_are_not_copied() {
+    let mut snaps = vec![(1, 99, 1), (2, 100, 8), (3, 200, 1), (4, 192, 8), (5, 150, 9)];
+    assert_eq!(forget_noted(&mut snaps, 100, 200), 3);
+    assert_eq!(snaps, [(1, 99, 1), (3, 200, 1)]);
+    assert_eq!(forget_noted(&mut snaps, 100, 200), 0);
+}
 
 /// When a submission's refreshes are done and before its lists go to the
 /// card: takes the snapshots [`Shadow::writing`] noted.
@@ -1924,7 +1940,6 @@ impl Shadow {
     }
 
     /// Whether the copy is a window of memory in no known buffer.
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn window(&self) -> bool {
         self.window
     }
@@ -2072,6 +2087,16 @@ impl Shadow {
         let mut shadow = Shadow::for_test(buffer, start, len, true, false);
         shadow.fed = true;
         shadow
+    }
+
+    /// The title's buffer of `len` bytes at `start` has this copy from now on, `base` bytes into `buffer`: owned by the card, and
+    /// nothing is ever copied to or from it.
+    #[cfg(test)]
+    pub(crate) fn known_for_test(buffer: &ID3D12Resource, base: u64, start: u64, len: u64) {
+        let mut shadow = Shadow::placed_for_test(buffer, start, len);
+        shadow.gpu += base;
+        (shadow.base, shadow.fed) = (base, true);
+        buffers_mut().insert((start, 0), Entry { end: start + len, shadow: Some(Arc::new(shadow)), taken: false, upload: false, object: None });
     }
 
     /// As [`Self::for_test`], a copy the card owns, with its place on the card.
@@ -2803,8 +2828,8 @@ impl Shadow {
             // `pending`, `before`, `SNAPS`, as in `writing`).
             {
                 let (lo, hi) = (bytes.as_ptr() as usize, bytes.as_ptr() as usize + bytes.capacity());
-                let snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
-                let noted = snaps.iter().filter(|&&(_, to, _)| to >= lo && to < hi).count();
+                // (Not copied then: the memory may be another's by that time.)
+                let noted = forget_noted(&mut SNAPS.lock().unwrap_or_else(|e| e.into_inner()), lo, hi);
                 if noted > 0 {
                     let (id, start) = (self.id, self.start);
                     race(2, || format!("copy {id} at {start:#x}: snapshot given back with {noted} parts noted, {} ranges released now", ranges.len()));
@@ -4481,6 +4506,10 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     if crate::pieces::holds(address, len) {
         return crate::pieces::answer(address).map(Found::Shared);
     }
+    // The title's own ray-tracing structures (`crate::trees`): the card's.
+    if let Some(copy) = crate::trees::copy_at(address) {
+        return Some(Found::Shared(copy));
+    }
     // An address of the streaming allocator's arena reaching the card with
     // no piece: answered as any title memory, and counted with its asker.
     #[cfg(feature = "diagnostics")]
@@ -5132,6 +5161,29 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
     filled
 }
 
+/// The largest mirrored copy that is a piece of a standing heap ([`zeroed`]).
+const PLACED_MOST: u64 = 1 << 20;
+
+/// A buffer in the PC's memory for a mirrored copy, all zeros: a small one a piece of a heap that stands
+/// (`crate::heaps`), cleared here, others committed.
+///
+/// Where the title makes its small buffers by the dozen in one frame (the structures of people a scene brings in), each
+/// copy was an allocation of the system's, 0.3 ms on an RX 5700 XT: 59 in the middle of such frames, 18 ms, most of what
+/// made them long. `LARP_PLACED_COPIES=0`: all committed, as before.
+fn zeroed(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| !std::env::var("LARP_PLACED_COPIES").is_ok_and(|v| v.trim() == "0"));
+    let host = host()?;
+    if !on || size > PLACED_MOST {
+        return host.shared_buffer(crate::hostmem::Pool::Copies, size);
+    }
+    let (buffer, data) = host.shared_scratch(crate::hostmem::Pool::Copies, size)?;
+    // (The piece holds what the buffer before it held, and a copy is read where nothing was written.)
+    // SAFETY: a new buffer of `size` bytes, mapped whole; nothing else has it yet.
+    unsafe { data.write_bytes(0, size as usize) };
+    Some((buffer, data))
+}
+
 /// A mirrored copy of the title buffer `[start, start + len)`: a buffer in
 /// the PC's memory of its size on 64 KiB (views ending in the buffer's last
 /// 256 bytes fit; shaders write some buffers, so not upload memory), and,
@@ -5143,7 +5195,7 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     if !crate::shortmem::may_ask(crate::shortmem::Of::Pc, size) {
         return None;
     }
-    let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
+    let (buffer, data) = zeroed(size)?;
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
     let (buffer, card) = match card_for(size) {
         Some(on_card) => {

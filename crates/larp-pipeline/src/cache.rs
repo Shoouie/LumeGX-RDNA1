@@ -31,6 +31,10 @@ impl CacheKey {
         CacheKey(h.finalize())
     }
 
+    pub(crate) fn bytes(&self) -> &[u8; 32] {
+        self.0.as_bytes()
+    }
+
     pub fn to_hex(&self) -> String {
         self.0.to_hex().to_string()
     }
@@ -211,6 +215,8 @@ struct Inner {
     /// Each set by the first of its kind, which is said: the rest are counted.
     said_dropped: AtomicBool,
     said_corrupt: AtomicBool,
+    /// The keys asked for, for the list of them.
+    asked: Arc<crate::asked::Asked>,
 }
 
 impl Drop for Inner {
@@ -232,10 +238,16 @@ impl Cache {
         let root = root.into();
         larp_core::ensure_outside_repo(&root)?;
         std::fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;
-        Ok(Self::at(root, WRITER_QUEUE_CAP, PENDING_BYTES))
+        let asked = crate::asked::Asked::opened(&root);
+        Ok(Self::with(root, WRITER_QUEUE_CAP, PENDING_BYTES, asked))
     }
 
+    #[cfg(test)]
     fn at(root: PathBuf, queue_cap: usize, pending_cap: usize) -> Self {
+        Self::with(root, queue_cap, pending_cap, crate::asked::Asked::at(None))
+    }
+
+    fn with(root: PathBuf, queue_cap: usize, pending_cap: usize, asked: Arc<crate::asked::Asked>) -> Self {
         Cache {
             inner: Arc::new(Inner {
                 root,
@@ -247,6 +259,7 @@ impl Cache {
                 corrupt: AtomicU64::new(0),
                 said_dropped: AtomicBool::new(false),
                 said_corrupt: AtomicBool::new(false),
+                asked,
             }),
         }
     }
@@ -348,6 +361,7 @@ impl Cache {
         decode: impl Fn(&[u8]) -> Option<T>,
         convert: impl FnOnce() -> Result<(T, Vec<u8>)>,
     ) -> Result<(T, bool)> {
+        self.inner.asked.note(key);
         let path = self.path_for(key);
         let pending = || -> Option<T> {
             let bytes = self.inner.shared.pending().entries.get(&path).cloned()?;

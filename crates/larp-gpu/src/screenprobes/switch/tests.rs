@@ -252,7 +252,7 @@ impl Scene {
     fn stay(&self, light: Light, frames: u32) -> [Vec<f32>; 2] {
         let _light = hold_to(light);
         let pass = pass(&self.host.device).expect("the pass");
-        let mut all = (0..frames).map(|_| self.run(|list| record(list, &mut crate::draw::State::default(), &self.host.device, pass, &self.plan))).collect::<Vec<_>>();
+        let mut all = (0..frames).map(|_| self.run(|list| _ = record(list, &mut crate::draw::State::default(), &self.host.device, pass, &self.plan, None))).collect::<Vec<_>>();
         [all.swap_remove(0), all.pop().expect("more than one frame")]
     }
 

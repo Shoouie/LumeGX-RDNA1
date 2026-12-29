@@ -30,7 +30,7 @@ fn openings() -> bool {
 
 /// Whether the room's openings are read: by the set's term, or by the simple light, for those no camera has seen.
 fn openings_read() -> bool {
-    openings() || simple::on()
+    openings() || (simple::on() && !simple::flat::asked())
 }
 
 /// Whether an opening the grid shows covered at its own plane gives no light (`LARP_PROBE_OPENING_PLANE`, on; `0` leaves it out; with the
@@ -75,7 +75,7 @@ const NIGHT_REFLECTIONS_DEFAULT: bool = true;
 /// Whether the reflections' fill is whole by night too, while our own rays light the rooms (`LARP_NIGHT_REFLECTIONS`, on; `0` turns it
 /// off). By night a miss inside kept a share of the night sky, darker than the room about it. The hold behind the fill stays
 /// (`crate::ambient`), and so does the sky where the mirror ray leaves the room.
-fn night_reflections() -> bool {
+pub(super) fn night_reflections() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| larp_core::switch::on_or("LARP_NIGHT_REFLECTIONS", NIGHT_REFLECTIONS_DEFAULT))
 }
@@ -90,9 +90,9 @@ pub(super) fn wants_cube() -> bool {
     sky_term() || openings() || refl_share() > 0.0
 }
 
-/// Whether the occupancy grid is kept (it needs the frame constants' camera).
+/// Whether the occupancy grid is kept (it needs the frame constants' camera). The flat fill has none.
 pub(super) fn occ_wanted() -> bool {
-    sky_term() || openings()
+    (sky_term() || openings()) && !simple::flat::on()
 }
 
 /// Whether the ways of a probe inside whose own place in the grid is solid start in the air before it
@@ -364,6 +364,13 @@ pub(super) fn frame(
     Frame { constants, occ, records: kept }
 }
 
+/// The constants of a pass that reads the sky cube, where there is one, and nothing else of this.
+pub(super) fn cube_alone(cube: bool) -> [u32; G4_CONSTANTS as usize] {
+    let mut constants = [0; G4_CONSTANTS as usize];
+    constants[0] = if cube { G4_CUBE } else { 0 };
+    constants
+}
+
 impl Frame {
     /// The occupancy grid neither read nor filled this trace.
     pub(super) fn no_grid(&mut self) {
@@ -376,8 +383,9 @@ impl Frame {
 /// camera sees through, then the surfaces. After the trace's bindings are set.
 /// `scroll`: the camera's cell may have moved since the grid's window was set (else its scroll is left out).
 /// `quick`: the carve's quarter of the pixels a frame (the shader's `HY_OCC_QUICK`, the set's occ quick).
-pub(super) fn fill(f: &Frame, list: &HostList, list7: &ID3D12GraphicsCommandList7, width: u32, height: u32, scroll: bool, quick: bool) {
-    let Some(p) = f.occ else { return };
+/// Whether there is a grid to fill.
+pub(super) fn fill(f: &Frame, list: &HostList, list7: &ID3D12GraphicsCommandList7, width: u32, height: u32, scroll: bool, quick: bool) -> bool {
+    let Some(p) = f.occ else { return false };
     let carve = if quick { 64 } else { 32 };
     let steps = [
         (&p.occ_scroll, [OCC_CELLS / 4, OCC_CELLS / 4, OCC_CELLS / 4]),
@@ -392,6 +400,7 @@ pub(super) fn fill(f: &Frame, list: &HostList, list7: &ID3D12GraphicsCommandList
         }
         barrier(list7, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
     }
+    true
 }
 
 /// The opening plane's log, after the trace (`frame`: the trace's constant 0, the frame the shader marks its words
@@ -590,7 +599,7 @@ pub(crate) fn reflections_filled(list: &HostList, state: &mut crate::draw::State
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use windows::core::s;
 
@@ -937,5 +946,35 @@ mod tests {
             back.Unmap(0, None);
             got
         }
+    }
+
+    /// The fill recorded over `target`, a room everywhere and by night, everything left bound; what it returns must live until the list
+    /// has run.
+    pub(in crate::screenprobes) fn fill_recorded(card: &super::super::worldcache::tests::Card, target: &ID3D12Resource, [w, h]: [u32; 2]) -> Vec<ID3D12Resource> {
+        let stencil = card.texture(w, h, DXGI_FORMAT_R32G32_UINT, 8, &bytes32(&[0, INTERIOR_BITS].repeat((w * h) as usize)), false);
+        let resolved = card.texture(w, h, DXGI_FORMAT_R32_UINT, 4, &bytes32(&vec![200 | 180 << 9 | 150 << 18 | 14 << 27; (w * h) as usize]), false);
+        let exits = card.buffer(&vec![0u8; (w * h * 4) as usize]);
+        use super::super::worldcache::tests::bytes32;
+        let pso = card.pso(source(), s!("reflection_fill"));
+        let (cpu, table) = card.pass.table(&card.device);
+        let at = |k: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu + (k * card.pass.step) as usize };
+        let mut c = [0u32; CONSTANTS as usize];
+        (c[2], c[3], c[12]) = (w, h, INTERIOR_BITS);
+        let mut g4 = [0u32; G4_CONSTANTS as usize];
+        (g4[0], g4[1], g4[2]) = (fill_bits(true, true, true), 0.5f32.to_bits(), w | h << 16);
+        // SAFETY: slots of our heap; live textures and buffers; an open list.
+        unsafe {
+            card.device.CreateShaderResourceView(&stencil, Some(&srv(DXGI_FORMAT_R32G32_UINT, 0)), at(1));
+            card.device.CreateUnorderedAccessView(target, None::<&ID3D12Resource>, None, at(4));
+            card.device.CreateShaderResourceView(&resolved, Some(&srv(DXGI_FORMAT_R32_UINT, 0)), at(6));
+            card.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&srv_faces(DXGI_FORMAT_R11G11B10_FLOAT)), at(7));
+            bind(&card.list, &card.pass, table, &[(P_WORDS, exits.GetGPUVirtualAddress())]);
+            card.list.SetComputeRoot32BitConstants(P_CONSTANTS, CONSTANTS, c.as_ptr().cast(), 0);
+            card.list.SetComputeRoot32BitConstants(P_G4, G4_CONSTANTS, g4.as_ptr().cast(), 0);
+            card.list.SetPipelineState(&pso);
+            card.list.Dispatch(w.div_ceil(8), h.div_ceil(8), 1);
+        }
+        std::mem::forget(pso);
+        vec![stencil, resolved, exits]
     }
 }

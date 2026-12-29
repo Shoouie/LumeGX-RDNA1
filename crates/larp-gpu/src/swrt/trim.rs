@@ -3,6 +3,24 @@
 
 use super::tree::{Triangle, V};
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// For keys of a few whole numbers that nobody chooses against us: the usual one took most of the time of a structure's trim.
+#[derive(Default)]
+struct Quick(u64);
+impl Hasher for Quick {
+    fn finish(&self) -> u64 {
+        self.0 ^ self.0 >> 32
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes.chunks(4) {
+            let v = b.iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b));
+            self.0 = (self.0.rotate_left(23) ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+    fn write_usize(&mut self, _: usize) {}
+}
+type Quickly = BuildHasherDefault<Quick>;
 
 /// The grid's cell (metres, in the world), and the length under which half of a thing's triangles must have their shortest edge.
 pub(super) const CELL: f32 = 0.04;
@@ -29,8 +47,12 @@ pub(super) fn trimmed_of(t: Vec<Triangle>, of: Vec<u8>, scale: f32) -> (Vec<Tria
     if t.len() < FEW || grain(&t) >= cell {
         return (t, of);
     }
+    drawn(t, of, cell)
+}
+/// The same whatever it is made of, for what is far off: to a grid of `cell`, in its own measure.
+pub(super) fn drawn(t: Vec<Triangle>, of: Vec<u8>, cell: f32) -> (Vec<Triangle>, Vec<u8>) {
     // A corner goes to the middle of those in its cell.
-    let mut cells: HashMap<[i32; 3], u32> = HashMap::with_capacity(t.len() / 2);
+    let mut cells: HashMap<[i32; 3], u32, Quickly> = HashMap::with_capacity_and_hasher(t.len() / 2, Quickly::default());
     let mut sums: Vec<([f64; 3], u32)> = Vec::new();
     let numbered: Vec<[u32; 3]> = t
         .iter()
@@ -47,7 +69,7 @@ pub(super) fn trimmed_of(t: Vec<Triangle>, of: Vec<u8>, scale: f32) -> (Vec<Tria
             })
         })
         .collect();
-    let mut seen = HashSet::with_capacity(sums.len() * 2);
+    let mut seen: HashSet<[u32; 3], Quickly> = HashSet::with_capacity_and_hasher(sums.len() * 2, Quickly::default());
     let mut kept = Vec::with_capacity(of.len());
     let out: Vec<Triangle> = numbered
         .into_iter()

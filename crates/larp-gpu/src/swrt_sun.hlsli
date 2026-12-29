@@ -10,18 +10,21 @@
 // title's counts is the list's, `probes`: the words the list has room for, `width`: 0 a list of plain numbers (cells rays have
 // asked for that have no light of their own yet), 1 that of all cells in use, two words each: the level in the upper bits, then its tile;
 // `value`: the frame.
-ByteAddressBuffer sun_list : register(t0, space3);
-ByteAddressBuffer sun_grid : register(t1, space3);      // the frame's constants, as `fill_grid`
-ByteAddressBuffer sun_many : register(t2, space3);      // the title's counts, a word each
-ByteAddressBuffer sun_way : register(t3, space3);       // the constants with the way of the sun's light, at 272
-RWByteAddressBuffer sun_own : register(u0, space3);     // ours: `SUN_*`
+ByteAddressBuffer sun_list : register(t0, space3); // reach: max(probes, 1) * (width != 0 ? 8 : 4)
+ByteAddressBuffer sun_grid : register(t1, space3);      // the frame's constants, as `fill_grid`; reach: 0x734
+ByteAddressBuffer sun_many : register(t2, space3);      // the title's counts, a word each; reach: count * 4 + 4
+ByteAddressBuffer sun_way : register(t3, space3);       // the constants with the way of the sun's light, at 272; reach: 284
+RWByteAddressBuffer sun_own : register(u0, space3);     // ours: `SUN_*`; reach: SUN_KEPT + SUN_LEVELS * SUN_LEVEL * 8
 RWBuffer<uint> sun_byte : register(u5, space3);         // a byte a cell: 0 stopped, 128 lit, 255 not known
 
+// reach tree in sun_begin, sun_pick, sun_walk, sun_write: tree_bytes
 static const uint SUN_ASKED = 1024;     // rays a frame, half of them at most for new cells, half for the others
 static const uint SUN_NEW = 0, SUN_AGAIN = 4;           // in the head: how many ask in this frame
 static const uint SUN_LACK = 8;         // and how many new ones had no answer, for the tree is not whole as far as they look
 static const uint SUN_COUNTS = 16;      // for the log: rays, those that met something; cells written as lit, stopped, not known; new cells that had to wait; frames with all there
 static const uint SUN_GOOD = 44;        // how many frames in a row all were there
+// Nothing but the frames with all there is counted for the log in this frame (`uncounted`).
+#define sun_uncounted ((unused3 & 16u) != 0)
 static const uint SUN_OLDEST = 48;      // of the answers written, how many frames ago the oldest was asked for
 static const uint SUN_AGE = 32;         // an answer that old asks again whatever its turn
 static const uint SUN_HOLD = 20;        // so many lists of them (two a frame) until the sun is ours again, or it would go to and fro at each step of a walk
@@ -86,7 +89,7 @@ void sun_pick(uint3 id : SV_DispatchThreadID)
     if (had.x != name || had.y == 0) {
         sun_own.InterlockedAdd(SUN_NEW, 1, nth);
         if (nth < SUN_ASKED / 2) sun_own.Store(SUN_ASKS + nth * 4, level << 29 | at);
-        else sun_own.InterlockedAdd(SUN_COUNTS + 20, 1, was);
+        else if (!sun_uncounted) sun_own.InterlockedAdd(SUN_COUNTS + 20, 1, was);
         return;
     }
     uint slot = (kept - SUN_KEPT) / 8;
@@ -113,12 +116,16 @@ void sun_walk(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
     on = on && root != 0 && l > 1e-6 && l < 1e6;
     way *= rsqrt(max(l, 1e-6));
     float most = on ? tree_open(from, way) : 0;
-    bool open = most >= asfloat(tree.Load(28));
+    float to = most;
+    tree_still = true;
     // (Anything stops it, a curtain too.)
     bool met = tree_walk(gi, most > 0, root, from, way, true, most, face);
+    bool open = tree_left(met, to);
     if (!on) return;
-    sun_own.InterlockedAdd(SUN_COUNTS, 1, was);
-    if (met) sun_own.InterlockedAdd(SUN_COUNTS + 4, 1, was);
+    [branch] if (!sun_uncounted) {
+        sun_own.InterlockedAdd(SUN_COUNTS, 1, was);
+        if (met) sun_own.InterlockedAdd(SUN_COUNTS + 4, 1, was);
+    }
     // (One that ends where the tree is not whole has no answer: what is known stays, and what is new asks again.)
     if (met || open) sun_own.Store2(kept, uint2(name, value << 2 | (met ? 1 : 2)));
     else if (nth < asked.x) sun_own.InterlockedAdd(SUN_LACK, 1, was);
@@ -135,6 +142,7 @@ void sun_write(uint3 id : SV_DispatchThreadID)
     uint2 had = sun_own.Load2(kept);
     uint is = on && sun_near(level, from) && had.x == name ? had.y & 3 : 0;
     if (on) sun_byte[level * SUN_LEVEL + at] = is == 2 ? 128 : is == 1 ? 0 : 255;
+    [branch] if (sun_uncounted) return;
     uint oldest = WaveActiveMax(is != 0 ? ((value << 2) - (had.y & ~3u)) >> 2 : 0);
     uint3 n = uint3(WaveActiveCountBits(on && is == 2), WaveActiveCountBits(on && is == 1), WaveActiveCountBits(on && is == 0));
     if (WaveIsFirstLane()) {

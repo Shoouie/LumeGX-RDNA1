@@ -26,6 +26,10 @@ pub(crate) enum End {
     Stuck,
 }
 
+thread_local! {
+    pub(crate) static CONSTANT_WORD: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+}
+
 fn mix(h: u64, x: u64) -> u64 {
     let mut z = (h ^ x).wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -374,6 +378,15 @@ impl Run<'_> {
                 let wave = name.starts_with("wave") || name.starts_with("quad");
                 if !wave && !matches!(f.attr, Some(Attr::ReadNone | Attr::ReadOnly)) {
                     out.push(h);
+                }
+                // Test input for a particular word of the compute constants. The normal
+                // input callback supplies only component zero of a structured result.
+                if name == "cbufferLoadLegacy.i32" && let Some((word, value)) = CONSTANT_WORD.get()
+                    && nums.get(1) == Some(&u64::from(word / 4))
+                {
+                    let mut parts = vec![Val::N(0); 4];
+                    parts[(word % 4) as usize] = Val::N(u64::from(value));
+                    return Val::Parts(parts);
                 }
                 if let Some(x) = input(name, &nums) {
                     return match m.types[inst.ty.0 as usize].clone() {

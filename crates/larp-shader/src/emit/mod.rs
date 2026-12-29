@@ -103,8 +103,11 @@ mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
+/// The ray-tracing node test on a card and on WARP against its reference.
+#[cfg(all(test, windows))]
+mod intersect_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{cascade_point, code_identity, code_key, rules_for, rules_for_code, set_title_light};
+pub use by_hash::{cascade_point, code_identity, code_key, fog_steps, rules_for, rules_for_code, set_title_light};
 pub mod sites;
 mod container;
 mod counted;
@@ -118,6 +121,14 @@ mod made;
 mod mesh_records;
 mod own_bits;
 pub mod parts;
+#[cfg(test)]
+mod class_tests;
+#[cfg(test)]
+mod field_tests;
+#[cfg(test)]
+mod max_tests;
+#[cfg(test)]
+mod meets_tests;
 #[cfg(test)]
 mod path_tests;
 mod rect;
@@ -136,8 +147,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::{StaticSampler, lod_bias};
 pub use lower::{
     bvh_fences_enabled, defer_pixel_discards, heap_first_lane, heap_nonuniform_programs, host_barycentrics, host_max_wave,
-    host_ray_queries, host_uses_wave32, set_host_amd, set_host_barycentrics, set_host_max_wave, set_host_ray_queries,
-    set_host_rdna1, set_host_rdna2,
+    host_ray_queries, host_uses_wave32, lowered_walks, node_reads, set_host_amd, set_host_barycentrics, set_host_max_wave, set_host_ray_queries,
+    set_host_rdna1, set_host_rdna2, set_host_vendor,
 };
 pub use bary::{barycentrics_gs, needs_barycentrics_gs};
 pub use mesh_records::records_corner_weights;
@@ -147,8 +158,8 @@ pub use mesh_records::{
 };
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_PARTS, MEMORY_PART_VIEWS, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, STRUCTURE_UNIT, SLOT_SHIFTS, SLOT_STRIDES,
+    SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_BOX_THREADS, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ROOT_VIEW,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_VIEW_END, VIEW_CONSTANT, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, ps_nonuniform_first_lane, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -243,6 +254,172 @@ pub fn host_half_convert(rtz: bool) -> half_check::CardHalf {
         return half_check::CardHalf::Off;
     }
     HOST_HALF_CONVERT.lock().unwrap()[usize::from(rtz)]
+}
+
+static HOST_HALF_ADDER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the card gave the console's bits by [`half_check::CardHalf::Adder`] too, set by the host
+/// behind [`set_host_half_convert`].
+pub fn set_host_half_adder(passes: bool) {
+    HOST_HALF_ADDER.store(passes, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the program of hash `h` rounds to halves by the adder where it would by the remainder
+/// (`half_check`): the listed ones on RDNA 1 whose card passed the check; `LARP_HALF_ADDER`: `0`
+/// none, `1` every program. The same bits either way. The key of a kept translation takes it for
+/// its own program ([`by_hash::rules_for`]).
+pub(crate) fn half_adder_of(h: u64) -> bool {
+    let asked = half_adder_asked();
+    lower::host_rdna1()
+        && HOST_HALF_ADDER.load(std::sync::atomic::Ordering::Relaxed)
+        && host_half_convert(false) == half_check::CardHalf::Remainder
+        && asked.unwrap_or_else(|| by_hash::half_adder_listed(h))
+}
+
+/// `LARP_HALF_ADDER`: no program, every one, or (none) the listed ones. With `Some(false)` the host
+/// need not check its card for it.
+pub fn half_adder_asked() -> Option<bool> {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| match std::env::var("LARP_HALF_ADDER").ok().as_deref().map(str::trim) {
+        Some("0") => Some(false),
+        Some("1") => Some(true),
+        _ => None,
+    })
+}
+
+/// [`half_adder_of`] the program being translated on this thread.
+pub(crate) fn half_adder() -> bool {
+    half_adder_of(by_hash::current_hash())
+}
+
+/// Whether a listed program takes a shorter form with its switch at `value`: `1` yes, `0` no, anything
+/// else as `usual`.
+fn short_at(value: Option<&str>, usual: bool) -> bool {
+    match value.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => usual,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`class_short_of`] any program on this thread.
+    pub(crate) static TEST_CLASS_SHORT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the shorter form of tests of a number's kind is on where `LARP_CLASS_SHORT` is not set.
+const CLASS_SHORT_USUAL: bool = true;
+
+/// Whether the program of hash `h` tests what kind of number a value is by one compare of its bits
+/// where the kinds asked for allow it (`lower::class`): the listed ones, by
+/// `LARP_CLASS_SHORT` ([`CLASS_SHORT_USUAL`]). The same answers either way. The key of a kept
+/// translation takes it for its own program ([`by_hash::rules_for`]).
+pub(crate) fn class_short_of(h: u64) -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_CLASS_SHORT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| short_at(std::env::var("LARP_CLASS_SHORT").ok().as_deref(), CLASS_SHORT_USUAL)) && by_hash::class_test_listed(h)
+}
+
+/// [`class_short_of`] the program being translated on this thread.
+pub(crate) fn class_short() -> bool {
+    class_short_of(by_hash::current_hash())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`lane_short_of`] any program on this thread.
+    pub(crate) static TEST_LANE_SHORT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the shorter form of lane numbers is on where `LARP_LANE_SHORT` is not set.
+const LANE_SHORT_USUAL: bool = true;
+
+/// Whether the program of hash `h` takes its lane's number from the wave as it is, in place of counting
+/// the bits below it in a mask that has them all: the listed ones, by `LARP_LANE_SHORT`
+/// ([`LANE_SHORT_USUAL`]). The same number either way. The key of a kept translation takes it for its own program
+/// ([`by_hash::rules_for`]).
+pub(crate) fn lane_short_of(h: u64) -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LANE_SHORT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| short_at(std::env::var("LARP_LANE_SHORT").ok().as_deref(), LANE_SHORT_USUAL)) && by_hash::lane_number_listed(h)
+}
+
+/// [`lane_short_of`] the program being translated on this thread.
+pub(crate) fn lane_short() -> bool {
+    lane_short_of(by_hash::current_hash())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`field_short_of`] any program on this thread.
+    pub(crate) static TEST_FIELD_SHORT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the shorter form of signed bit fields is on where `LARP_FIELD_SHORT` is not set.
+const FIELD_SHORT_USUAL: bool = true;
+
+/// Whether the program of hash `h` reads a signed bit field at a fixed place by two shifts
+/// (`lower::field`): the listed ones, by `LARP_FIELD_SHORT` ([`FIELD_SHORT_USUAL`]). The same bits either
+/// way. The key of a kept translation takes it for its own program ([`by_hash::rules_for`]).
+pub(crate) fn field_short_of(h: u64) -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FIELD_SHORT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| short_at(std::env::var("LARP_FIELD_SHORT").ok().as_deref(), FIELD_SHORT_USUAL)) && by_hash::signed_field_listed(h)
+}
+
+/// [`field_short_of`] the program being translated on this thread.
+pub(crate) fn field_short() -> bool {
+    field_short_of(by_hash::current_hash())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: [`max_short_of`] any program on this thread.
+    pub(crate) static TEST_MAX_SHORT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the shorter form of maxima and minima with a constant is on where `LARP_MAX_SHORT` is not set, on
+/// the cards of [`max_short_for`].
+const MAX_SHORT_USUAL: bool = true;
+
+/// Whether maxima and minima with a constant other than 0 are the host's own alone on this host
+/// (`LARP_MAX_SHORT`, [`MAX_SHORT_USUAL`]), on the cards of [`max_short_for`] alone.
+pub fn max_short_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| short_at(std::env::var("LARP_MAX_SHORT").ok().as_deref(), MAX_SHORT_USUAL)) && max_short_for(lower::host_vendor())
+}
+
+/// Whether [`max_short_on`] may be on for a card of `vendor`: NVIDIA's and Intel's. Not AMD's, where all
+/// maxima and minima are the host's own already ([`amd_native_float`]), nor one whose maker is another or
+/// could not be read, which may be an AMD card.
+pub fn max_short_for(vendor: Option<u32>) -> bool {
+    matches!(vendor, Some(0x10DE | 0x8086))
+}
+
+/// Whether the program of hash `h` leaves out the order of two zeros where one operand of a maximum or
+/// minimum is a constant other than 0 (`Lower::max_min`): the listed ones, where [`max_short_on`]. The same
+/// bits either way. The key of a kept translation takes it for its own program ([`by_hash::rules_for`]).
+pub(crate) fn max_short_of(h: u64) -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MAX_SHORT.get() {
+        return on;
+    }
+    max_short_on() && by_hash::max_constant_listed(h)
+}
+
+/// [`max_short_of`] the program being translated on this thread.
+pub(crate) fn max_short() -> bool {
+    max_short_of(by_hash::current_hash())
 }
 
 /// Sign test in place of the wrap test on raw read offsets. On unless `LARP_SHIFT_SIGN_TEST=0`.
@@ -389,8 +566,8 @@ thread_local! {
 }
 
 /// Whether the program being translated is a big pixel program that kills pixels itself and gets
-/// structured regions too (`bitcode::joins`, as [`structured_exits`]; `LARP_KILL_SPLITS=1`,
-/// [`parts`]). Their kills lie at different depths of their branches and share exits and tails,
+/// structured regions too (`bitcode::joins`, as [`structured_exits`]; on for RX 5000 unless
+/// `LARP_KILL_SPLITS=0`, [`parts`]). Their kills lie at different depths of their branches and share exits and tails,
 /// and AMD's compiler then keeps some 45 registers more all the way (gfx1010: 229 to 185, a
 /// fifth wave, in each of the eleven lit forward programs two scenes draw). Exact either way.
 /// Other pixel programs are left alone: those of people came out longer.
@@ -423,14 +600,16 @@ pub fn path_conditions(pixel: bool) -> bool {
 
 /// Whether a pixel stopped by the loop limit leaves the loop by the loop's own exit and goes on
 /// from there, as loops that end in a test do, in place of a discard (`lower`'s `loop_ends`), in
-/// the program being translated (`LARP_LOOP_EXITS=1`, [`parts`]). A program that kills nothing
-/// itself then has no discard, and AMD's compiler no killed lanes to keep.
+/// the program being translated (RX 5000 unless `LARP_LOOP_EXITS=0`, [`parts`]). A program that kills nothing
+/// itself then has no discard, and AMD's compiler no killed lanes to keep. Not in a program's form for
+/// draws with a sample mask ([`translate_quad_masked`]): that one kills pixels first of all, so it keeps
+/// its first-lane reads (`bitcode::lanes`) and nothing would be won.
 pub(crate) fn loop_exits() -> bool {
-    parts::here() == Some(parts::Part::LoopExits)
+    parts::here() == Some(parts::Part::LoopExits) && !lower::quad_masked()
 }
 
 /// Whether first-lane reads of values alike in every lane are left out of the program being
-/// translated (`bitcode::lanes`; `LARP_ALIKE_READS=1`, or the programs of [`loop_exits`]).
+/// translated (`bitcode::lanes`; RX 5000 unless `LARP_ALIKE_READS=0`, and the programs of [`loop_exits`]).
 pub(crate) fn alike_reads_left_out() -> bool {
     matches!(parts::here(), Some(parts::Part::AlikeReads | parts::Part::LoopExits))
 }
@@ -616,7 +795,9 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]), or misses where the
     // host has none ([`host_ray_queries`]); as before if that form does not translate.
-    if let Some(q) = sites::substituted(&c, &native, &p) {
+    // With [`lowered_walks`] every program keeps its walks.
+    let queries = if lowered_walks() { None } else { sites::substituted(&c, &native, &p) };
+    if let Some(q) = queries {
         match translate_built(&c, &native, &q) {
             Ok(shader) => return Ok(shader),
             Err(e) => sites::note(by_hash::hash(&c), &format!("translated with its walks: {e}")),
@@ -1071,8 +1252,29 @@ pub fn lane_reads(container: &[u8]) -> [usize; 3] {
     lower::lane_reads(&p, native.stage, native.wave64)
 }
 
-/// [`translate_built`] of one structurisation.
+/// [`translate_built`] of one program: where it stops at a lane mask read as data, once more with
+/// registers that hold a mask and then a number told apart ([`structure::with_reused_registers`]).
 fn translate_structured(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+    match structured_as_set(c, native, p) {
+        Err(e @ ShaderError::Unsupported { what, .. }) if what == lower::MASK_ELSEWHERE => {
+            structure::with_reused_registers(|| structured_as_set(c, native, p)).map_err(|_| e)
+        }
+        r => r,
+    }
+}
+
+/// [`translate_structured`] of one structurisation.
+fn structured_as_set(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
+    let first = structured_once(c, native, p);
+    // With its loops over table offsets kept ([`keep_resolve_offsets`]) it does not translate: folded, rather than not at all.
+    if matches!(first, Err(ShaderError::Unsupported { .. })) && resource::keeps_offsets(native.stage) {
+        return resource::with_folded_offsets(|| structured_once(c, native, p)).or(first);
+    }
+    first
+}
+
+/// [`structured_as_set`], once.
+fn structured_once(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<HostShader, ShaderError> {
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(p);
@@ -1102,6 +1304,38 @@ pub fn emit(
             r => r,
         }
     })
+}
+
+/// Whether a compute program keeps the console's loops over table offsets as they are: each pass takes the first waiting lane's
+/// offset, one for the wave, and serves the lanes with the same one under its own mask. On by default on an AMD RDNA 1 host
+/// ([`lower::set_host_rdna1`]), else off; `LARP_KEEP_RESOLVE_OFFSETS=0|1` overrides (part of the shader cache key, and the
+/// `resolve_offsets` revision).
+///
+/// Why: elsewhere such a loop is folded into one access at each lane's own offset, marked non-uniform
+/// ([`resource::Waterfall::loads`]), and AMD's compiler makes a loop of its own for the mark. On an RX 5700 XT that loop did not
+/// end: the programs that light the rays' hits hung the card 3 to 5 seconds into the world, and with their loops kept did not.
+/// Pixel programs have [`shader::ps_nonuniform_first_lane`] for the same; this form is exact.
+///
+/// It is asked where the loops are found ([`resource::track`]), so every form of a program tried has it. One that does not
+/// translate so is folded after all ([`structured_as_set`]).
+pub(crate) fn keep_resolve_offsets() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    #[cfg(test)]
+    if let Some(on) = KEEP_OFFSETS.get() {
+        return on;
+    }
+    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_KEEP_RESOLVE_OFFSETS").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    });
+    asked.unwrap_or_else(lower::host_rdna1)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`keep_resolve_offsets`] on this thread, for tests.
+    pub(crate) static KEEP_OFFSETS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// [`emit`]: the forms tried.

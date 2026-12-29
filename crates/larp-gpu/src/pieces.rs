@@ -127,6 +127,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::shadow::Shadow;
 
+pub(crate) mod fullest;
 pub(crate) mod unsent;
 
 /// A large buffer's bytes, and a slot of the address range.
@@ -275,6 +276,8 @@ struct Piece {
     kind: Kind,
     /// A program was declared to write it.
     written: bool,
+    /// The title wrote its bytes again ([`filled`]).
+    refilled: bool,
     /// The chunks of its buffer it lies on, where the buffer is a reserved
     /// one: they keep their memory while this is held.
     span: Option<crate::sparse::Span>,
@@ -409,6 +412,41 @@ impl State {
         found.sort_unstable();
         found.dedup();
         found
+    }
+
+    /// The title wrote `len` bytes at `system` again: of each piece they meet its address and
+    /// number, and where the bytes to go up lie, how many they are and their offset in the piece.
+    fn written_again(&mut self, system: usize, len: usize) -> Vec<(u64, u64, usize, usize, u64)> {
+        let (a, b) = (system, system + len);
+        let meeting = self.meeting(a, b);
+        meeting
+            .into_iter()
+            .filter_map(|address| {
+                let p = self.pieces.get_mut(&address)?;
+                // (For good: what is owed goes up when it can.)
+                p.refilled = true;
+                fullest::unknown(address);
+                #[cfg(feature = "diagnostics")]
+                if p.bound {
+                    add(FILLED_BOUND, 1);
+                    p.bound = false;
+                }
+                let from = a.max(p.system);
+                let to = b.min(p.system + p.used);
+                (to > from).then(|| (address, p.id, from, to - from, (from - p.system) as u64))
+            })
+            .collect()
+    }
+
+    /// All `len` bytes of the piece `id` at `address` are about to go up, a mesh's whose fullest
+    /// group has `count` triangles. Not where the title or a program wrote them since the making:
+    /// others may be on their way.
+    fn fullest_of(&self, address: u64, id: u64, len: usize, count: Option<u8>) {
+        if let Some(count) = count
+            && self.pieces.get(&address).is_some_and(|p| p.id == id && p.used == len && !p.written && !p.refilled)
+        {
+            fullest::known(address, count);
+        }
     }
 
     /// What waited for submissions that have now finished is free again.
@@ -595,6 +633,7 @@ impl State {
     /// (`crate::descriptor::stage::left`).
     fn release(&mut self, address: u64) {
         let Some(p) = self.pieces.remove(&address) else { return };
+        fullest::unknown(address);
         crate::descriptor::stage::left(address, address + p.len.max(1));
         for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
             if let Some(there) = self.by_system.get_mut(&part) {
@@ -837,6 +876,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
                 bind,
                 kind,
                 written: false,
+                refilled: false,
                 span,
                 #[cfg(feature = "diagnostics")]
                 bound: false,
@@ -939,6 +979,24 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     }
 }
 
+/// `len` bytes of title memory at `system` go up to `at` of `to`, a buffer of `crate::trees`,
+/// with the pieces' own copies: ahead of the next submission's lists and behind the mapping of its
+/// memory. False, and nothing goes, with no upload memory or where they cannot be read.
+pub(crate) fn raise(to: &ID3D12Resource, at: u64, system: usize, len: usize) -> bool {
+    let Some((from, offset, data)) = upload(len as u64) else { return false };
+    // SAFETY: the upload memory cut for these `len` bytes.
+    let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
+    if !crate::host::read_title(system as *const u8, into) {
+        return false;
+    }
+    let mut g = state();
+    let s = g.get_or_insert_with(State::default);
+    s.bytes += len as u64;
+    s.copies.push(crate::host::CopyUp { class: crate::host::CopyClass::Pieces, to: to.clone(), from, offset, at, len: len as u64 });
+    HAS_COPIES.store(true, Ordering::Release);
+    true
+}
+
 /// Fills `into` by `read`; zeros, all of it, if that does not take the whole:
 /// not what the upload memory held before. Whether it did.
 fn fill_upload(into: &mut [u8], read: impl FnOnce(&mut [u8]) -> bool) -> bool {
@@ -960,10 +1018,16 @@ fn send(bytes: &Owed) -> bool {
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
-    if !fill_upload(into, |into| crate::host::read_title(system as *const u8, into)) {
+    let whole = fill_upload(into, |into| crate::host::read_title(system as *const u8, into));
+    if !whole {
         add(UNREADABLE, 1);
         said_once(&SAID_UNREADABLE, "pieces: a system copy could not be read; zeros went up in its place (said once; counted)");
     }
+    let fullest = if whole && at == 0 {
+        fullest::fullest(into, |to, from| crate::host::read_title((system + from) as *const u8, to))
+    } else {
+        None
+    };
     let mut g = state();
     let s = g.get_or_insert_with(State::default);
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
@@ -972,6 +1036,9 @@ fn send(bytes: &Owed) -> bool {
         return true;
     };
     let (to, offset_in) = to;
+    // The number and the copy of the bytes it is of, under one lock: a list that finds the number
+    // is sent behind the copy.
+    s.fullest_of(address, id, len, fullest);
     s.copies.push(crate::host::CopyUp {
         class: crate::host::CopyClass::Pieces,
         to,
@@ -1093,25 +1160,10 @@ pub(crate) fn filled(system: usize, len: usize) {
     if RANGE[1].load(Relaxed) == 0 || len == 0 {
         return;
     }
-    let found: Vec<(u64, u64, usize, usize, u64)> = {
+    let found = {
         let mut g = state();
         let Some(s) = g.as_mut() else { return };
-        let (a, b) = (system, system + len);
-        let meeting = s.meeting(a, b);
-        meeting
-            .into_iter()
-            .filter_map(|address| {
-                let p = s.pieces.get_mut(&address)?;
-                #[cfg(feature = "diagnostics")]
-                if p.bound {
-                    add(FILLED_BOUND, 1);
-                    p.bound = false;
-                }
-                let from = a.max(p.system);
-                let to = b.min(p.system + p.used);
-                (to > from).then(|| (address, p.id, from, to - from, (from - p.system) as u64))
-            })
-            .collect()
+        s.written_again(system, len)
     };
     if found.is_empty() {
         add(FILLS_NO_PIECE, 1);
@@ -1277,6 +1329,17 @@ impl Source {
         self.id <= latest
     }
 
+    /// The bytes from where it was asked for to the piece's end.
+    pub(crate) fn room(&self) -> usize {
+        self.room
+    }
+
+    /// [`Source::read`] from `at` bytes on.
+    pub(crate) fn read_at(&self, at: usize, into: &mut [u8]) -> bool {
+        let at = at.min(self.room);
+        Source { from: self.from + at, room: self.room - at, ..*self }.read(into)
+    }
+
     /// Fills `into` from the system copy, with zeros past the piece's end.
     /// False, and all zeros, if a byte cannot be read or the piece is gone.
     ///
@@ -1337,6 +1400,7 @@ pub(crate) fn gpu_written(address: u64, len: u64) {
     };
     let Some(p) = s.pieces.get_mut(&a) else { return };
     p.written = true;
+    fullest::unknown(a);
     #[cfg(feature = "diagnostics")]
     {
         WRITERS.note(std::panic::Location::caller(), 1);
@@ -1902,13 +1966,14 @@ pub(crate) mod source_tests {
                 id,
                 slot: u32::MAX,
                 offset: 0,
-                len: UNIT,
+                len: UNIT.max(memory.len() as u64),
                 system,
                 used: memory.len(),
                 object: 0,
                 bind: 0,
                 kind: Kind::Other,
                 written: false,
+                refilled: false,
                 span: None,
                 #[cfg(feature = "diagnostics")]
                 bound: false,
@@ -1925,6 +1990,13 @@ pub(crate) mod source_tests {
         RANGE[0].store(BASE, Relaxed);
         RANGE[1].store(LARGE, Relaxed);
         BASE
+    }
+
+    /// The tests' range at `base` (0: none any more).
+    pub(crate) fn range_at(base: u64) -> u64 {
+        RANGE[0].store(base, Relaxed);
+        RANGE[1].store(if base == 0 { 0 } else { LARGE }, Relaxed);
+        base
     }
 
     #[test]
@@ -1976,6 +2048,55 @@ pub(crate) mod source_tests {
         assert!(source(BASE, Reader::Constants, true).is_none() && source(BASE, Reader::Rects, false).is_some());
         released(start, len);
 
+        // The number of a mesh's fullest group stands from the making, and ends with every way its
+        // bytes can change.
+        let known = || super::fullest::number(BASE).map(|n| n.corners(384));
+        memory.fill(0);
+        let made = |id: u64, count: Option<u8>| {
+            place(BASE, id, &memory);
+            assert_eq!(known(), None, "nothing is known of a piece just made");
+            state().as_ref().unwrap().fullest_of(BASE, id, memory.len(), count);
+        };
+        made(5 << 41, None);
+        assert_eq!(known(), None, "no mesh's header");
+        released(start, len);
+        made(6 << 41, Some(70));
+        assert_eq!(known(), Some(210));
+        // Released; what goes up late for it is nobody's.
+        released(start, len);
+        assert_eq!(known(), None);
+        state().as_ref().unwrap().fullest_of(BASE, 6 << 41, memory.len(), Some(70));
+        assert_eq!(known(), None);
+        // Another mesh in its place.
+        made(7 << 41, Some(9));
+        assert_eq!(known(), Some(27));
+        // Bytes of the piece before, or a part of this one's, say nothing of it.
+        state().as_ref().unwrap().fullest_of(BASE, 6 << 41, memory.len(), Some(70));
+        state().as_ref().unwrap().fullest_of(BASE, 7 << 41, memory.len() - 16, Some(70));
+        assert_eq!(known(), Some(27));
+        // Written on the card, anywhere in it, a copy's too: for good.
+        super::gpu_written(BASE + 40, 4);
+        assert_eq!(known(), None);
+        state().as_ref().unwrap().fullest_of(BASE, 7 << 41, memory.len(), Some(9));
+        assert_eq!(known(), None);
+        released(start, len);
+        // Written again by the title, before its new bytes are read: for good.
+        made(8 << 41, Some(9));
+        assert_eq!(known(), Some(27));
+        assert_eq!(state().as_mut().unwrap().written_again(start + 32, 8).len(), 1);
+        assert_eq!(known(), None);
+        state().as_ref().unwrap().fullest_of(BASE, 8 << 41, memory.len(), Some(9));
+        assert_eq!(known(), None);
+        released(start, len);
+        // A view that begins inside of it; one at its start says nothing; not an address within.
+        made(9 << 41, Some(128));
+        super::fullest::viewed(BASE, 0);
+        assert_eq!(known(), Some(384));
+        assert!(super::fullest::number(BASE + 128).is_none() && super::fullest::number(BASE + UNIT).is_none());
+        super::fullest::viewed(BASE, 4);
+        assert_eq!(known(), None);
+        released(start, len);
+
         // Other memory is no piece's: left to the caller.
         into.fill(0xaa);
         assert!(!fill(memory.as_ptr() as u64, &mut into));
@@ -2010,6 +2131,7 @@ mod owed_tests {
                     bind: 0,
                     kind: Kind::Other,
                     written: false,
+                    refilled: false,
                     span: None,
                     #[cfg(feature = "diagnostics")]
                     bound: false,

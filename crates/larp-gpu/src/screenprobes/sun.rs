@@ -1,6 +1,6 @@
 //! The sun in the title's cache (`crate::swrtsun`, `swrt_sun.hlsli`): behind the title's program that asks for each of its cells whether
 //! the sun reaches it, which without ray tracing says "yes" for all, ours asks our tree and writes its answers over the title's.
-use super::places::{Kind, Place};
+use super::places::{CELLS_A_LEVEL, Kind, LEVELS_LEAST, Place};
 use super::rays::{SHADED, readback, wait};
 use super::*;
 use crate::draw::State;
@@ -152,7 +152,7 @@ pub(super) const IN_USE: [Place; 5] = [
     Place(0, 20, Kind::Read, 0, 0x734, "frame's constants"),
     Place(1, 2, Kind::Read, 0, 17 * 4, "counts"),
     Place(1, 1, Kind::Read, 0, 284, "sun"),
-    Place(1, 6, Kind::Written, 0, CELLS, "cells' bytes"),
+    Place(1, 6, Kind::Written, 0, LEVELS_LEAST * CELLS_A_LEVEL, "cells' bytes"),
 ];
 /// The same with the list of the cells only asked for: a word each.
 pub(super) const ASKED_ONLY: [Place; 5] = [Place(1, 5, Kind::Read, 4, 4, "list of cells asked for"), IN_USE[1], IN_USE[2], IN_USE[3], IN_USE[4]];
@@ -182,12 +182,13 @@ fn over(list: &HostList, state: &mut State, views: &Views, args: (&ID3D12Resourc
     let (cpu, table) = pass.table_for(list, device);
     let now = crate::frame::current();
     let of = Of { count, room: (items.len / if in_use { 8 } else { 4 }).min(CELLS) as u32, frame: now as u32 };
+    let counts = crate::swrttitle::counts();
     // SAFETY: a slot of our heap; live resources, which the list keeps below; an open list.
     unsafe {
         device.CreateUnorderedAccessView(&cells.shadow.buffer, None::<&ID3D12Resource>, Some(&bounce::marks_view(&cells)), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu });
         wait(&list7, ALL, ALL);
         crate::cardzones::own(list, "layer: title light, cache's sun");
-        t.bind(l, (&pass.heap_of(table), table), (tree, crate::swrt::told_of(bytes) & !31), [items.gpu(), grid.gpu(), many.gpu(), sun.gpu()], &of);
+        t.bind(l, (&pass.heap_of(table), table), (tree, crate::swrt::told_of(bytes) & !31 | if counts { 0 } else { crate::swrttitle::UNCOUNTED }), [items.gpu(), grid.gpu(), many.gpu(), sun.gpu()], &of);
         l.SetPipelineState(&t.begin);
         l.Dispatch(1, 1, 1);
         wait(&list7, SHADED, SHADED);
@@ -202,7 +203,7 @@ fn over(list: &HostList, state: &mut State, views: &Views, args: (&ID3D12Resourc
         wait(&list7, ALL, ALL);
     }
     if in_use {
-        counted(list, device, &list7, &t.own);
+        counted(list, device, &list7, &t.own, counts);
         let mut kept = SINCE.lock().unwrap_or_else(|e| e.into_inner());
         *kept = since(*kept, now);
     }
@@ -245,7 +246,8 @@ impl Drop for Counted {
         static LAST: Mutex<Option<([u32; WORDS], u64)>> = Mutex::new(None);
         let Some((before, frame)) = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace((now, self.1)).filter(|l| l.1 < self.1) else { return };
         let of = self.1 - frame;
-        let each = |k: usize| f64::from(now[COUNTS + k].wrapping_sub(before[COUNTS + k])) / of as f64;
+        // (All but the last are of one frame of them, `crate::swrttitle::counts`.)
+        let each = |k: usize| f64::from(now[COUNTS + k].wrapping_sub(before[COUNTS + k])) / if k == 6 { of as f64 } else { 1.0 };
         tracing::info!(
             "daylight: a frame of the last {of}: {:.1} rays to the sun, {:.1} of them stopped, the oldest answer {} frames old; of the title's cells {:.0} written as lit, {:.0} as in shade, {:.0} as not known (too far, too coarse, or new); {:.0} new ones had to wait for their ray; in {:.0} % of the frames all had their answer, in the others the sun is the cascades'. \
              Card time (LARP_CARD_TIMES=1) is under layer: title light, cache's sun",
@@ -253,11 +255,10 @@ impl Drop for Counted {
         );
     }
 }
-fn counted(list: &HostList, device: &ID3D12Device, list7: &ID3D12GraphicsCommandList7, own: &ID3D12Resource) {
+fn counted(list: &HostList, device: &ID3D12Device, list7: &ID3D12GraphicsCommandList7, own: &ID3D12Resource, counts: bool) {
     static FRAMES: AtomicU64 = AtomicU64::new(0);
-    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
     let frame = FRAMES.fetch_add(1, Relaxed) + 1;
-    if !title::due(&LAST, 4) {
+    if !counts {
         return;
     }
     let Some(back) = readback(device, 4 * WORDS as u64) else { return };

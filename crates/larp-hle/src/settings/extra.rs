@@ -9,8 +9,10 @@
 use std::sync::Mutex;
 
 use super::State;
+use super::file::inline_comment;
 use super::menu;
 use crate::modules::gameinput::mouse;
+use crate::modules::lifecycle::NotRestarted;
 
 /// Where a start option is kept.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -87,7 +89,7 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
         first: Some("LARP_DS_TRIGGERS"),
     },
-    Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
+    Start { key: MFG_UNLOCKER, store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
     // The graphics card's own queue for the pictures of frame generation (`larp_gpu`'s
     // `presentqueue`): off, as the card was lost with it on some PCs.
     Start { key: FG_QUEUE, store: Store::Menu, values: OFF_ON, first: Some("LARP_FG_PRESENT_QUEUE") },
@@ -114,6 +116,23 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("--card-budget"),
     },
 ];
+
+/// NVIDIA's MFG Unlocker: nothing for another maker's card.
+pub(super) const MFG_UNLOCKER: &str = "mfg_unlocker";
+
+/// Whether the game runs on an NVIDIA card (asked of Windows once).
+#[cfg(not(test))]
+pub(super) fn nvidia() -> bool {
+    static IS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS.get_or_init(larp_gpu::nvidia_card)
+}
+
+#[cfg(test)]
+thread_local!(pub(super) static NVIDIA: std::cell::Cell<bool> = const { std::cell::Cell::new(true) });
+#[cfg(test)]
+pub(super) fn nvidia() -> bool {
+    NVIDIA.get()
+}
 
 pub(super) fn start(key: &str) -> Option<usize> {
     STARTS.iter().position(|s| s.key == key)
@@ -169,7 +188,10 @@ fn set_controls_value_at(path: &std::path::Path, key: &str, to: &str) -> std::io
             if k.is_some_and(|k| k.trim_start_matches('\u{FEFF}').eq_ignore_ascii_case(key)) {
                 found = true;
                 let bom = if l.starts_with('\u{FEFF}') { "\u{FEFF}" } else { "" };
-                format!("{bom}{key} = {to}")
+                match inline_comment(l) {
+                    Some(comment) => format!("{bom}{key} = {to} {comment}"),
+                    None => format!("{bom}{key} = {to}"),
+                }
             } else {
                 l.to_owned()
             }
@@ -277,25 +299,24 @@ pub(super) fn keep(s: &mut State, i: usize, to: usize) -> Result<(), String> {
 
 /// Starts larp again with the same command line and ends this run. The
 /// variables `larp run` set from the menu's file are left out, so the new
-/// run reads that file again. False if the new run could not be started.
-pub(super) fn restart() -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
+/// run reads that file again. The new run waits for this one to be gone, and this one goes only once
+/// no save is being written. Returns the note to show where the game goes on instead.
+pub(super) fn restart() -> &'static str {
+    let Ok(exe) = std::env::current_exe() else { return "look.restart.failed" };
     let mut cmd = std::process::Command::new(exe);
     cmd.args(std::env::args_os().skip(1));
     for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         cmd.env_remove(var);
     }
-    match cmd.spawn() {
-        Ok(_) => {
-            // At once: the new run marks its start in the same log.
-            larp_core::runlog::ended();
-            println!("settings       menu: restarting");
-            crate::modules::gameinput::shutdown();
-            std::process::exit(0);
+    println!("settings       menu: restarting");
+    match crate::modules::lifecycle::restart(cmd) {
+        NotRestarted::Saving => {
+            println!("settings       menu: not restarted, a save is still being written");
+            "look.restart.saving"
         }
-        Err(e) => {
+        NotRestarted::Failed(e) => {
             println!("settings       menu: restart not started ({e})");
-            false
+            "look.restart.failed"
         }
     }
 }
@@ -656,6 +677,19 @@ mod tests {
         let after = std::fs::read_to_string(&path).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(after, "\u{FEFF}sensitivity = 3\r\njump = E\r\n");
+    }
+
+    /// The player's note behind a value stays, as in settings.ini.
+    #[test]
+    fn a_toggle_keeps_the_comment_of_its_line() {
+        let dir = std::env::temp_dir().join(format!("larp-extra-note-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let path = dir.join("controls.ini");
+        std::fs::write(&path, "invert_y = 0 ; as in the old game\r\njump = E\r\n").expect("the file written");
+        set_controls_value_at(&path, "invert_y", "1").expect("written");
+        let after = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(after, "invert_y = 1 ; as in the old game\r\njump = E\r\n");
     }
 
     /// A missing controls.ini is made with the one line; one that is there

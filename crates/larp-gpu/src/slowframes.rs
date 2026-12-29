@@ -76,29 +76,90 @@ const MADE: usize = 3;
 const OBJECTS: usize = 4;
 const OBJECT_BYTES: usize = 5;
 
-/// A host object of `bytes` was made.
+type Place = &'static std::panic::Location<'static>;
+
+/// What the frame made and brought up to date, by who asked: for the line alone.
+#[derive(Clone, Default, Debug)]
+struct Who {
+    /// Host objects: how many, and their bytes.
+    objects: std::collections::BTreeMap<(&'static str, &'static str, u32), (u64, u64)>,
+    /// Making memory and objects: how often, and ns.
+    making: std::collections::BTreeMap<(&'static str, u32), (u64, u64)>,
+    /// Refreshes of copies of title memory: how many, the bytes copied, us, and the one that copied most
+    /// (its copy's start and length, the bytes asked about, those copied).
+    refreshes: (u64, u64, u64, [u64; 4]),
+}
+
+static WHO: Mutex<Who> =
+    Mutex::new(Who { objects: std::collections::BTreeMap::new(), making: std::collections::BTreeMap::new(), refreshes: (0, 0, 0, [0; 4]) });
+
+fn who() -> std::sync::MutexGuard<'static, Who> {
+    WHO.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Who {
+    fn say(&self) -> String {
+        let file = |f: &'static str| f.rsplit(['/', '\\']).next().unwrap_or("?");
+        let mut objects: Vec<_> = self.objects.iter().collect();
+        objects.sort_by_key(|o| std::cmp::Reverse(o.1.0));
+        let mut making: Vec<_> = self.making.iter().collect();
+        making.sort_by_key(|m| std::cmp::Reverse(m.1.1));
+        let objects: Vec<String> =
+            objects.iter().take(6).map(|((what, f, l), (n, b))| format!("{n} {what} at {}:{l} of {:.1} MB", file(f), *b as f64 / 1048576.0)).collect();
+        let making: Vec<String> =
+            making.iter().take(5).map(|((f, l), (n, ns))| format!("{}:{l} {:.1} ms in {n}", file(f), *ns as f64 / 1e6)).collect();
+        let (n, copied, us, [start, len, asked, most]) = self.refreshes;
+        format!(
+            "; made: {}; making: {}; {n} copies of title memory looked at, {:.1} MB copied in {:.1} ms, the most {:.2} MB of {start:#x}+{len:#x} ({asked:#x} asked)",
+            objects.join(", "), making.join(", "), copied as f64 / 1048576.0, us as f64 / 1e3, most as f64 / 1048576.0
+        )
+    }
+}
+
+/// A host object `what` of `bytes` was made for the caller at `place`.
 #[inline]
-pub(crate) fn made(bytes: u64) {
+pub(crate) fn made(what: &'static str, place: Place, bytes: u64) {
     if on() {
         COUNT.add(OBJECTS, 1);
         COUNT.add(OBJECT_BYTES, bytes);
+        let mut who = who();
+        let o = who.objects.entry((what, place.file(), place.line())).or_default();
+        (o.0, o.1) = (o.0 + 1, o.1 + bytes);
+    }
+}
+
+/// The copy of title memory `span` (start, length) was brought up to date: `copied` of the `asked` bytes, in `us`.
+#[inline]
+pub(crate) fn refreshed(span: (u64, u64), asked: usize, copied: u64, us: u64) {
+    if on() {
+        let r = &mut who().refreshes;
+        (r.0, r.1, r.2) = (r.0 + 1, r.1 + copied, r.2 + us);
+        if copied > r.3[3] {
+            r.3 = [span.0, span.1, asked as u64, copied];
+        }
     }
 }
 
 /// Counts the time to its drop as the making of host memory or a host object, on whichever thread; one inside
 /// another is part of it.
-pub(crate) struct Made(Option<u64>);
+pub(crate) struct Made(Option<(u64, Place)>);
 
 #[inline]
+#[track_caller]
 pub(crate) fn making() -> Made {
-    Made((on() && !IN_MAKING.replace(true)).then(crate::timeline::now))
+    let place = std::panic::Location::caller();
+    Made((on() && !IN_MAKING.replace(true)).then(|| (crate::timeline::now(), place)))
 }
 
 impl Drop for Made {
     fn drop(&mut self) {
-        if let Some(began) = self.0 {
+        if let Some((began, place)) = self.0 {
             IN_MAKING.set(false);
-            waited(MAKING, crate::timeline::now().saturating_sub(began), false);
+            let ns = crate::timeline::now().saturating_sub(began);
+            waited(MAKING, ns, false);
+            let mut who = who();
+            let m = who.making.entry((place.file(), place.line())).or_default();
+            (m.0, m.1) = (m.0 + 1, m.1 + ns);
         }
     }
 }
@@ -231,6 +292,7 @@ pub(crate) struct Taken {
     /// Host objects made, and their bytes.
     objects: [u64; 2],
     longest: Longest,
+    who: Who,
     /// Page faults of the process, and what its committed memory grew by.
     faults: u64,
     grew: i64,
@@ -267,6 +329,7 @@ impl Last {
             made: count[1] - self.count[1],
             objects: [count[2] - self.count[2], count[3] - self.count[3]],
             longest: std::mem::take(&mut *LONGEST.lock().unwrap_or_else(|e| e.into_inner())),
+            who: std::mem::take(&mut *who()),
             // (32 bits, and they come round.)
             faults: u64::from(memory.0.wrapping_sub(self.memory.0)),
             grew: memory.1 as i64 - self.memory.1 as i64,
@@ -380,6 +443,7 @@ pub(crate) fn line(at: f64, frame: &Seen<'_>, around: &[Seen<'_>], work_names: &
         usual(&|f| f.taken.faults),
         t.grew as f64 / f64::from(1 << 20),
     );
+    s += &t.who.say();
     s
 }
 
@@ -422,6 +486,10 @@ pub(crate) struct Lines {
 }
 
 impl Lines {
+    pub(crate) const fn new() -> Lines {
+        Lines { minute: 0, said: 0, left_out: 0 }
+    }
+
     /// Whether a line may still be said in the minute of `at`.
     pub(crate) fn may(&self, at: f64) -> bool {
         (at / 60.0) as u64 != self.minute || self.said < A_MINUTE
@@ -502,8 +570,8 @@ mod tests {
         assert_eq!((t.phases[250], t.phases[PHASES + 250]), (3_000, 1_000));
         assert!(t.parts.len() == PARTS && (0..PARTS).all(|i| !part_name(i).is_empty() || i == PLACES || i == PLACES + 1));
         // One making inside another is counted once.
-        let outer = Made((!IN_MAKING.replace(true)).then(crate::timeline::now));
-        let inner = Made((!IN_MAKING.replace(true)).then(crate::timeline::now));
+        let outer = Made((!IN_MAKING.replace(true)).then(|| (crate::timeline::now(), std::panic::Location::caller())));
+        let inner = Made((!IN_MAKING.replace(true)).then(|| (crate::timeline::now(), std::panic::Location::caller())));
         assert!(outer.0.is_some() && inner.0.is_none());
         std::thread::sleep(std::time::Duration::from_millis(5));
         drop(inner);

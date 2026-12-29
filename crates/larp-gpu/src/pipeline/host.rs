@@ -1089,6 +1089,9 @@ pub(crate) struct MeshRecords {
     /// (`larp_shader::emit::mesh_records_vs_indexed`); else `corners` vertices an instance, one
     /// instance a group.
     pub(crate) indexed: bool,
+    /// Where the mesh says how many triangles its groups have, for a program that is known to have
+    /// no more (`crate::pieces::fullest`).
+    pub(crate) header: Option<super::fullest::Header>,
 }
 
 #[cfg(test)]
@@ -1405,6 +1408,11 @@ impl HostPipeline {
         }
         let cs = Self::make(std::slice::from_ref(ms), None, false, true)?;
         let mut draw = draw?;
+        let translated = cs.stages[0].translated();
+        let constants = translated.host.user_data.iter().filter(|u| u.root == larp_shader::RootType::Constants && u.dword == 0);
+        let header = (!translated.replaced)
+            .then(|| super::fullest::header(&ms.hash, &translated.used, constants.map(|u| u.slot)))
+            .flatten();
         draw.mesh = true;
         draw.name = format!("{shaders:?} as records");
         draw.records = Some(Box::new(MeshRecords {
@@ -1414,6 +1422,7 @@ impl HostPipeline {
             draw: !super::make::skinned_draw_skipped(shaders),
             writes_indices,
             indexed,
+            header,
         }));
         tracing::debug!(?shaders, record_bytes = layout.record_bytes(), "mesh records: pipeline made");
         Some(draw)
@@ -1883,6 +1892,7 @@ impl HostPipeline {
                 &state,
             ),
         };
+        let sky = bound.iter().any(|s| s.shader.hash == crate::lastchanges::SKY_PROGRAM);
         let create = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
                 return graphics_depth_bounds_pipeline(&host.device, &root, desc, g.depth1(), name);
@@ -1890,10 +1900,14 @@ impl HostPipeline {
             super::blobs::pipeline(
                 name,
                 "graphics",
-                // SAFETY: the description points at live data; the cached
-                // blob outlives the call.
-                |cached| unsafe {
-                    host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c))
+                |cached| {
+                    let began = if sky { crate::host::now_us() } else { 0 };
+                    // SAFETY: the description points at live data; the cached blob outlives the call.
+                    let made = unsafe { host.device.CreateGraphicsPipelineState(&*with_cached(desc, cached, |d, c| d.CachedPSO = c)) };
+                    if sky && made.is_ok() {
+                        crate::lastchanges::SKY.note(began, cached.is_some());
+                    }
+                    made
                 },
             )
         };

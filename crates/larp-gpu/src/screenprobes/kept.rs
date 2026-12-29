@@ -10,6 +10,8 @@ use super::*;
 const SOURCE: &str = include_str!("../screenprobes_kept.hlsli");
 /// The trace's hygiene bit: the light is kept (the shader's `HY_KEPT`).
 pub(super) const HY_KEPT: u32 = 1 << 27;
+/// And the one that says that our own rays light the rooms in this frame (`HY_ROOMS_OURS`).
+pub(super) const HY_ROOMS_OURS: u32 = 1 << 18;
 /// The light kept, in the sky's buffer past the lamps' level: 8 bytes for each of the six sides of the occupancy grid's
 /// cells, then for each of 4,096 probes, then 32 for each place of the air (the shader's `KEPT_SLOTS`, `KEPT_PROBES`,
 /// `AIR_PLACES`).
@@ -38,7 +40,7 @@ fn traced() -> bool {
     })
 }
 pub(super) fn on() -> bool {
-    simple::on() || traced()
+    (simple::on() && !simple::flat::asked()) || traced()
 }
 
 /// The shader's name of [`glow_held`].
@@ -83,13 +85,36 @@ pub(super) fn trials() -> impl Iterator<Item = &'static str> {
     TRIALS.iter().zip(on).filter_map(|((_, define, _), on)| on.then_some(*define))
 }
 
+/// What the normal light's passes hold as the simple light's do (its `SIMPLE_FORGET` and `SIMPLE_SIGNS`): by night the street takes no
+/// light from a room seen before, nothing kept from before a skipped hour is read, and a sign counts for no more than a lit surface.
+const NIGHTS: &str = "#define SIMPLE_FORGET 1\r\n#define SIMPLE_SIGNS 1\r\n";
+/// Those lines, or none with `LARP_PROBE_KEPT_NIGHT=0`. For the passes that keep the light, not for the trace, whose text is as without.
+pub(super) fn nights() -> &'static str {
+    static ON: PerLight<bool> = PerLight::new();
+    let on = *ON.get_or_init(|| {
+        let on = traced() && asked(std::env::var("LARP_PROBE_KEPT_NIGHT").ok().as_deref());
+        if on {
+            tracing::info!("screen probes, the light kept: by night no room seen before lights the street, a skipped hour leaves none, and what glows outside counts as a lit surface (LARP_PROBE_KEPT_NIGHT=0 leaves it out)");
+        }
+        on
+    });
+    if on { NIGHTS } else { "" }
+}
+
 /// The pass's text with this part at its end.
 pub(super) fn with(text: &mut String) {
     text.push_str(SOURCE);
 }
 
 /// The picture's light into its places, the held means and the sky's levels, the air.
-pub(super) struct Kept([ID3D12PipelineState; 3]);
+pub(super) struct Kept {
+    by: [ID3D12PipelineState; 3],
+    /// How many of the air's places are looked at in this frame, which the card itself knows: none by full day outside, once those
+    /// there were are let go (`kept_groups`).
+    asks: ID3D12PipelineState,
+    args: ID3D12Resource,
+    dispatch: ID3D12CommandSignature,
+}
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Kept {}
 // SAFETY: as above.
@@ -101,11 +126,11 @@ impl Kept {
         [(w.div_ceil(FIND_GROUP), h.div_ceil(FIND_GROUP)), (1, 1), (if cut { AIR_PLACES } else { AIR_PLACES / AIR_EVERY }, 1)]
     }
 
-    /// The passes, after the placement and the occupancy grid and before the probes, with the trace's bindings set; a
-    /// barrier after each.
-    pub(super) fn record(&self, l: &ID3D12GraphicsCommandList, size: (u32, u32), cut: bool, air: bool, barrier: impl Fn()) {
+    /// The passes, after the placement and the occupancy grid and before the probes, with the trace's bindings set (`words` what
+    /// lies at u0); a barrier after each.
+    pub(super) fn record(&self, l: &ID3D12GraphicsCommandList, list7: &ID3D12GraphicsCommandList7, size: (u32, u32), cut: bool, air: bool, words: u64, barrier: impl Fn()) {
         // (The picture's light and the means go on without the air: they tell a light switched, and the clock of all that is kept.)
-        for (step, (x, y)) in self.0.iter().zip(Self::groups(size, cut)).take(if air { 3 } else { 2 }) {
+        for (step, (x, y)) in self.by.iter().zip(Self::groups(size, cut)).take(2) {
             // SAFETY: an open list with our root signature and views bound; our live pipelines.
             unsafe {
                 l.SetPipelineState(step);
@@ -113,23 +138,40 @@ impl Kept {
             }
             barrier();
         }
+        if !air {
+            return;
+        }
+        histfill::use_list(list7, &self.args, false);
+        // SAFETY: as above; our live buffer of one dispatch, written by the pass before and waited for.
+        unsafe {
+            l.SetComputeRootUnorderedAccessView(P_WORDS, self.args.GetGPUVirtualAddress());
+            l.SetPipelineState(&self.asks);
+            l.Dispatch(1, 1, 1);
+            histfill::use_list(list7, &self.args, true);
+            barrier();
+            l.SetComputeRootUnorderedAccessView(P_WORDS, words);
+            l.SetPipelineState(&self.by[2]);
+            l.ExecuteIndirect(&self.dispatch, 1, &self.args, 0, None, 0);
+        }
+        barrier();
     }
 }
 
 const ENTRIES: [windows::core::PCSTR; 3] = [windows::core::s!("kept_find"), windows::core::s!("kept_means"), windows::core::s!("kept_air")];
+const ASKS: windows::core::PCSTR = windows::core::s!("kept_groups");
 
 /// The programs, where [`on`].
 pub(super) fn made(device: &ID3D12Device, root: &ID3D12RootSignature, root_bytes: &[u8]) -> Option<Kept> {
     if !on() {
         return None;
     }
-    // (The simple light's own text, which holds what glows and may hold its mends.)
-    let own = simple::on().then(simple::source);
-    let codes = crate::ours::codes(own.as_deref().unwrap_or(source()), &ENTRIES, windows::core::s!("cs_5_1"));
+    // (The simple light's own text, which holds what glows and may hold its mends; the trace's with the same where asked.)
+    let own = if simple::on() { simple::source() } else { format!("{}{}", nights(), source()) };
+    let codes = crate::ours::codes(&own, &[ENTRIES[0], ENTRIES[1], ENTRIES[2], ASKS], windows::core::s!("cs_5_1"));
     codes
         .and_then(|c| {
             let make = |i: usize| crate::pipeline::ours_compute(device, root, root_bytes, &c[i]);
-            Ok(Kept([make(0)?, make(1)?, make(2)?]))
+            Ok(Kept { by: [make(0)?, make(1)?, make(2)?], asks: make(3)?, args: buffer_for(device, "the air's dispatch", 256)?, dispatch: histfill::dispatches(device)? })
         })
         .map_err(|e| tracing::error!("screen probes: the light kept by place could not be made ({e}); the level is the view's"))
         .ok()
@@ -143,6 +185,10 @@ pub(super) mod tests {
     pub(in crate::screenprobes) fn steps(card: &super::super::worldcache::tests::Card, text: &str, size: (u32, u32)) -> [(ID3D12PipelineState, [u32; 3]); 3] {
         let groups = Kept::groups(size, false);
         std::array::from_fn(|i| (card.pso(text, ENTRIES[i]), [groups[i].0, groups[i].1, 1]))
+    }
+    /// What asks for the last of them in play, its buffer and the dispatch it writes.
+    pub(in crate::screenprobes) fn asks(card: &super::super::worldcache::tests::Card, text: &str) -> (ID3D12PipelineState, ID3D12Resource, ID3D12CommandSignature) {
+        (card.pso(text, ASKS), card.buffer(&[0u8; 256]), histfill::dispatches(&card.device).expect("a dispatch"))
     }
 
     #[test]
@@ -210,9 +256,11 @@ pub(super) mod tests {
             }
             // What it changes of the light's finding, its means and the air; then with the probes.
             let on = |names: &[&str]| names.iter().map(|n| format!("#define {n} 1\r\n")).collect::<String>() + &text;
-            for (name, changes) in [("KEPT_REST", [false, false, true]), ("KEPT_OWN", [false, false, true])] {
-                let with = on(&[name]);
-                assert_eq!([0, 1, 2].map(|i| code(&with, ENTRIES[i]) != off[i]), changes, "{name}");
+            // (Of the light's finding and its means by the text: the compiler orders them by what else is named in it.)
+            let means = SOURCE.split("// The light in the air (behind").next().expect("the text before the air");
+            assert!(means.contains("void kept_means(") && !means.contains("void kept_air("));
+            for name in ["KEPT_REST", "KEPT_OWN"] {
+                assert!(!means.contains(&format!("#ifdef {name}")) && code(&on(&[name]), ENTRIES[2]) != off[2], "{name}");
             }
             let all = on(&TRIALS.map(|(_, define, _)| define));
             for entry in entries {
@@ -233,6 +281,16 @@ pub(super) mod tests {
         assert!(code(&on, ENTRIES[0]) != code(&format!("#define SIMPLE_SIGNS 1\r\n{on}"), ENTRIES[0]), "the simple light's hold is lost");
     }
 
+    /// The normal light's passes have both, each where it acts, and `0` alone leaves them out; the trace's text has neither.
+    #[test]
+    fn the_street_by_night_is_mended_for_the_normal_light_too() {
+        let code = |text: &str, entry| crate::host::compile(text, entry, windows::core::s!("cs_5_1")).unwrap_or_else(|e| panic!("{e}"));
+        let off = source_with(true, false, &["WORLD_CACHE", "KEPT_LIGHT", "STREET_LIGHT", GLOW_HELD]);
+        let on = format!("{NIGHTS}{off}");
+        assert_eq!(ENTRIES.map(|e| code(&off, e) != code(&on, e)), [true; 3]);
+        assert!(!source().contains("#define SIMPLE_"));
+    }
+
     /// What the sets of ways saw fits its word, whatever it was.
     #[test]
     fn the_sets_light_fits_its_word() {
@@ -241,6 +299,16 @@ pub(super) mod tests {
         assert_eq!((sets, levels), (4, 194));
         assert!(2 * levels.pow(4) + (levels - 1) * (1 + levels + levels.pow(2) + levels.pow(3)) <= u64::from(u32::MAX));
         assert!(SOURCE.contains("REST_POWERS[5] = { 1, 194, 194 * 194, 194 * 194 * 194, 194u * 194 * 194 * 194 };"));
+    }
+
+    /// What is too old is taken out of every slot before the slots' clock comes round to it, at the longest step a frame can have.
+    #[test]
+    fn the_slots_are_swept_before_their_clock_comes_round() {
+        assert!(SOURCE.contains("KEPT_ROUND = 2047;") && SOURCE.contains("KEPT_LIFE = 450;") && SOURCE.contains("turn % (KEPT_SLOTS / 1024)") && SOURCE.contains("i < 16; i++) {\r\n        uint at = KEPT_AT"));
+        let (slots, steps_most, ticks_a_step) = (64 * 64 * 64 * 6, 8, 8);
+        assert!(slots / 1024 * steps_most < (2047 - 450) * ticks_a_step);
+        // (The mark, the room's bit and the clock share the word.)
+        assert!(SOURCE.contains("KEPT_MARK = 0xfffff;") && SOURCE.contains("KEPT_INSIDE = 1u << 20;") && SOURCE.contains("(clock % KEPT_ROUND + 1) << 21"));
     }
 
     /// Its words lie past the light store's in `sky` and below the lamps' level, and the store past that.

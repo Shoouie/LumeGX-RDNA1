@@ -1,6 +1,7 @@
 //! Which of our two lights the screen probes have where the host has no ray queries (`crate::screenprobes`): the normal
 //! one, their trace with the lighting set, or the simple one (`LARP_SCREEN_PROBES_LIGHT=simple`, the `F10` menu's
-//! `lighting`). It can change while the title runs.
+//! `lighting`). Which switches go with a choice of the player's is in `crate::twolights`; that takes a restart. Between these
+//! two the light can also change while the title runs.
 //!
 //! Each light has its own text, programs and kept light ([`PerLight`]), as a run with that light alone would make them.
 //! Both are made at the start, the one asked for first ([`prepare`]), and a choice made before the other is ready waits for
@@ -30,7 +31,7 @@ impl Light {
     }
 
     /// For a value of the variable: only its name, or its number in the menu, asks for the simple one.
-    fn for_value(value: Option<&str>) -> Light {
+    pub(crate) fn for_value(value: Option<&str>) -> Light {
         if value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "simple" | "1")) { Light::Simple } else { Light::Normal }
     }
 }
@@ -199,7 +200,7 @@ pub fn ask(light: Light) {
 pub enum Standing {
     /// It is drawn.
     Drawn,
-    /// Neither is: the title's ray tracing runs.
+    /// The simple one is not: a variable set by hand keeps the title's own rays.
     RayTracing,
     /// Neither is: the title's own programs or none run in their place (`LARP_SCREEN_PROBES`, `LARP_SCREEN_PROBES_TRACE`).
     LeftOut,
@@ -211,9 +212,15 @@ pub enum Standing {
     NoRoom,
 }
 
+/// How `asked` stands where the game's own rays light the picture.
+fn with_its_rays(asked: Light) -> Standing {
+    if asked == Light::Normal { Standing::Drawn } else { Standing::RayTracing }
+}
+
 pub fn standing() -> Standing {
-    if larp_shader::emit::host_ray_queries() {
-        return Standing::RayTracing;
+    if larp_shader::emit::host_ray_queries() || larp_shader::emit::lowered_walks() {
+        // The game's own ray light, which is the default one.
+        return with_its_rays(CHOICE.asked());
     }
     if !crate::screenprobes::lights() {
         return Standing::LeftOut;
@@ -375,6 +382,11 @@ pub(crate) fn prepare() -> bool {
 fn make_both() {
     let first = CHOICE.drawn();
     for light in [first, first.other()] {
+        // (The flat fill is for small cards: the other light is made only when it is asked for.)
+        if light != first && CHOICE.asked() == first && crate::screenprobes::flat_fill() {
+            PREPARING.store(false, Relaxed);
+            return;
+        }
         if light != first {
             tracing::info!(?light, "lighting: the other light's programs made too, for the F10 menu's choice (its parts are named below; it is not drawn)");
         }
@@ -398,6 +410,11 @@ mod tests {
         for v in [None, Some("0"), Some("normal"), Some("trace")] {
             assert_eq!(Light::for_value(v), Light::Normal);
         }
+    }
+
+    #[test]
+    fn with_the_games_own_rays_the_default_light_is_drawn() {
+        assert_eq!((with_its_rays(Light::Normal), with_its_rays(Light::Simple)), (Standing::Drawn, Standing::RayTracing));
     }
 
     fn asked(c: &Choice, light: Light) -> Came {

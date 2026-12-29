@@ -249,15 +249,18 @@ thread_local! {
 }
 
 /// The title runs a render phase on this thread, until the drop.
-pub struct Began(Option<u8>);
+pub struct Began(Option<u8>, #[allow(dead_code)] Option<crate::timeline::Mark>);
 
 /// The title runs render phase `id` on this thread from here to the drop: the lists it writes
 /// down meanwhile (`crate::thin`) carry the number to the thread that records them. Only hooks
 /// placed for a switch that wants it call this; else no list has a number.
 pub fn begin(id: u32) -> Began {
-    let before = TITLE.replace(Some(id.min(255) as u8));
+    let id = id.min(255) as u8;
+    let before = TITLE.replace(Some(id));
     crate::thin::phase_changed();
-    Began(before)
+    // (Two hooks may name the same call: one row.)
+    let row = (before != Some(id)).then(|| crate::timeline::mark(crate::timeline::PHASE, u32::from(id)));
+    Began(before, row)
 }
 
 impl Drop for Began {

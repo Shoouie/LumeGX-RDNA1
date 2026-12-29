@@ -11,6 +11,9 @@
 // Everything past the tree's reach is open to it.
 // Behind the cells: 24 x 24 x 8 places in the air a metre apart about the camera, six sides of 16 bytes each: the light from there
 // (three sums) and the rays' weight; then the first place.
+// reach words in catch_first, catch_sun, catch_rays, catch_air: (width / 4) * (height / 4) * CATCH_CELL + 24 * 24 * 8 * 96 + 32
+// reach tree in catch_rays, catch_air: tree_bytes
+// reach sky in catch_rays, catch_air: SKY_END
 static const uint CATCH_CELL = 128;
 #define catch_cells (uint2(width, height) / 4)
 #define CATCH_AIR (catch_cells.x * catch_cells.y * CATCH_CELL)

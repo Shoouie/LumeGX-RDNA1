@@ -15,6 +15,10 @@
 //
 // In the tree's buffer behind the surfaces' picks: 64 bytes of head (probes picked, places in use, new ones among them, probes without a place; then the last frame's counts), the place
 // of each probe (`figure_home`), the picks, the places in use, the places.
+// reach tree in figure_home, figure_pick, figure_args, figure_add, figure_settle, figure_join, figure_read: tree_bytes
+// reach sky in figure_home, figure_pick, figure_args, figure_add, figure_settle, figure_join, figure_read: SKY_END
+// reach words in figure_args: 100
+// reach words in figure_add, figure_read: probes * 512
 static const uint FIGURE_USED = 256;
 static const uint FIGURE_SLOTS = 1024;
 static const uint FIGURE_SLOT = 236;
@@ -107,7 +111,7 @@ bool figure_sees(uint lane, bool on, float3 from, float3 to) {
     bool whole = far <= 0.02 || tree_open(start, along) >= most;
     tree_of_person = true;
     bool closed = tree_walk(lane, on && whole && root != 0 && far > 0.02, root, start, along, true, most, unused_face);
-    return on && whole && !closed;
+    return on && whole && !closed && !tree_unknown;
 }
 
 // 1. The place of each probe on what moves: a thread a probe, twice over. The second time is for those whose place another thread

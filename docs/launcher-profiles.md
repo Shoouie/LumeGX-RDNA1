@@ -32,13 +32,13 @@ others, back to `default`. An option changed in F10 since is the player's and is
 | Upscaler mode | Performance | Balanced | Native |
 | FSR version | newest | newest | newest |
 | Sharpening | 0.4 | 0.2 | 0.2 |
-| Frame-rate cap | 60 | 40 | 60 |
+| Frame-rate cap | 60 | 60 | 60 |
 | Textures | 1 level down | full | full |
 | Streaming budget | auto | auto | auto |
 | World detail (LOD) | default | default | default |
 | Draw distance | 60% | 80% | 125% |
 | Pedestrians and traffic | 50% | 65% | 100% |
-| Simple lighting | on | off | off |
+| Simple lighting | on | by the card | by the card |
 
 Two values follow the PC:
 
@@ -48,9 +48,10 @@ Two values follow the PC:
 - **Textures** are never fuller than the card allows: one level down under 9 GB or when the memory is not known, two
   under 7 GB.
 
-World detail stays at default because an explicit `lod_scale` wins over the draw distance. Simple lighting has an effect
-only on cards without ray queries; it is written to the game's `settings.ini` (`lighting`), where the `F10` menu's
-**Lighting** row changes it too.
+World detail stays at default because an explicit `lod_scale` wins over the draw distance. Simple lighting is a flat
+light in place of the game's ray-traced one, on every card; it is written to the game's `settings.ini` (`lighting`), where the
+`F10` menu's **Lighting** row changes it too, for the next start. The profiles without it leave the light to the card: with 6 GB or
+less it is the simple one until it is switched off here or in F10.
 
 Nothing else is touched: frame generation, resolution, window mode, language, folders and key bindings stay. An existing
 install keeps its values until a profile is chosen.

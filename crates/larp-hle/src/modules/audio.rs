@@ -680,7 +680,33 @@ struct Voice {
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
+    /// Its decoder failed: silence is written in place of its sound until the title is done with it
+    /// ([`Voice::fail`]).
+    silent: bool,
     trace: Trace,
+}
+
+impl Voice {
+    /// Decoding this voice failed (a panic; `said` is what it told). The title ends a sound once it
+    /// has taken as many samples as the sound has, so one that gives none would be waited for without
+    /// end: it goes on as silence. Its input is remembered, to start silent the next time.
+    fn fail(&mut self, input: Option<&[u8]>, index: u32, said: &str) {
+        super::sound::say_failure("an XMA voice", index, said);
+        if let Some(input) = input {
+            super::sound::failed_at(input);
+        }
+        (self.silent, self.decoder) = (true, None);
+        self.pcm.clear();
+    }
+}
+
+/// The first packet of a context's current input, by which [`Voice::fail`] knows it again.
+fn first_packet(words: ContextWords) -> Option<&'static [u8]> {
+    let (address, packets) = match words.field(4, 31, 1) {
+        0 => (words.get(5), words.field(0, 0, 12)),
+        _ => (words.get(6), words.field(1, 0, 12)),
+    };
+    (packets > 0).then(|| heap_bytes(address & !0x7ff, xma::PACKET_BYTES)).flatten().map(|bytes| &*bytes)
 }
 
 /// What a voice did, for the debug log when it is disabled.
@@ -928,6 +954,7 @@ impl Xma {
             pcm: VecDeque::new(),
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
+            silent: first_packet(words).is_some_and(super::sound::failed_before),
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -1012,6 +1039,9 @@ impl Xma {
             if last != 0 && now - last > 10_000 {
                 XMA_COUNTS[2].fetch_add(1, Ordering::Relaxed);
             }
+            if last != 0 {
+                XMA_COUNTS[4].fetch_max(now.saturating_sub(last), Ordering::Relaxed);
+            }
         }
         self.seed(busy);
         let mut active = 0;
@@ -1027,7 +1057,15 @@ impl Xma {
                     return false;
                 };
                 active += u32::from(first);
-                step(context, voice, &slot.ring, scratch)
+                // The voice's lock is held around what may fail, so it is not poisoned.
+                larp_core::caught::run(|| step(context, voice, &slot.ring, scratch)).unwrap_or_else(|said| {
+                    slot.ring.clear_poison();
+                    let words = context.snapshot(&lock(&slot.ring));
+                    // (Failing at the silence too, it is left alone.)
+                    let first = !voice.silent;
+                    voice.fail(first_packet(words), index, &said);
+                    first
+                })
             });
             first = false;
         }
@@ -1049,6 +1087,9 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>, scratch: &mut 
     }
     // Preserve complete-block publication and the bounded empty-step guard
     // for skipped frames, input boundaries and malformed looping streams.
+    if voice.silent {
+        voice.pcm.resize(SAMPLES_PER_BLOCK, 0);
+    }
     for _ in 0..8 {
         if voice.pcm.len() >= SAMPLES_PER_BLOCK || !decode(&mut decoding, voice, scratch) {
             break;
@@ -1060,7 +1101,8 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>, scratch: &mut 
     // Keep our out-of-range ring-offset fix. Only the decoder moves this
     // write position; samples are ready before the ring lock is taken.
     let write = decoding.field(0, 27, 5) % size;
-    // The title has taken every block there was, though the voice goes on: the decoder fell behind.
+    // The title has taken every block there was, though the voice goes on. It does so whenever its own
+    // buffer has room for them, so this is the usual state and no gap in the sound.
     if write == decoding.field(9, 0, 5) % size && voice.trace.produced > 0 && !voice.ended {
         XMA_COUNTS[3].fetch_add(1, Ordering::Relaxed);
     }
@@ -1098,6 +1140,9 @@ struct Scratch {
     keep: bool,
     data: Vec<u8>,
     pcm: Vec<i16>,
+    /// The input a test has decoding fail at.
+    #[cfg(test)]
+    fails: Option<u32>,
 }
 
 /// Decodes the next frame of the current input into `voice.pcm`; false
@@ -1156,6 +1201,8 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice, scratch: &mut Scr
     if !scratch.keep {
         (scratch.data, scratch.pcm) = (Vec::new(), Vec::new());
     }
+    #[cfg(test)]
+    let scratch_fails = scratch.fails;
     let Scratch { data: bytes, pcm, .. } = scratch;
     let Some(frame) = xma::read_frame_into(data, at, bytes) else {
         // This input is used up.
@@ -1166,6 +1213,8 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice, scratch: &mut Scr
     pcm.clear();
     pcm.reserve_exact(xma::FRAME_SAMPLES * channels);
     voice.trace.frames += 1;
+    #[cfg(test)]
+    assert!(scratch_fails != Some(address), "a decoder that fails, for a test");
     if let Err(e) = decoder.decode(bytes, frame.bits, pcm) {
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
@@ -1368,9 +1417,9 @@ impl Drop for Flushed {
 }
 
 /// The XMA decoder's starvation counts since the last [`health`]: passes, passes of 4 ms or more,
-/// passes begun more than 10 ms after the one before, and blocks the title had taken all of
-/// before the decoder made the next.
-static XMA_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// passes begun more than 10 ms after the one before, rings found with nothing left to take (the
+/// usual state, see [`step`]), and the longest time from one pass to the next in microseconds.
+static XMA_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
 /// The audio path's starvation counts of the frame-rate window just ended, for the line
 /// `larp_gpu::threadpol` says with it (`LARP_FRAME_THREADS`): the title's DSP commands
@@ -1380,10 +1429,12 @@ pub fn health() -> String {
     let (calls, ms, max, long) = super::dsp::take_counts();
     let echo = super::dsp::take_parts();
     let [echo_wait, opus_wait] = super::sound::take_waits();
-    let (packets, opus_ms, opus_max, early) = super::apu::take_counts();
-    let [passes, slow, late, dry] = std::array::from_fn(|i| XMA_COUNTS[i].swap(0, Ordering::Relaxed));
+    let (packets, opus_ms, opus_max) = super::apu::take_counts();
+    let waited_long = super::sound::take_late();
+    let [passes, slow, late, emptied, gap] = std::array::from_fn(|i| XMA_COUNTS[i].swap(0, Ordering::Relaxed));
     format!(
-        "dsp commands {calls} in {ms:.0} ms (longest {max:.1} ms, {long} over 5 ms){echo}; xma passes {passes}, slow(>=4 ms) {slow}, late(>10 ms gap) {late}, dry blocks {dry}; opus packets {packets} in {opus_ms:.0} ms (longest {opus_max:.1} ms), asked for before ready {early}; longest wait for a sound thread: echo {echo_wait:.1} ms, opus {opus_wait:.1} ms"
+        "dsp commands {calls} in {ms:.0} ms (longest {max:.1} ms, {long} over 5 ms){echo}; xma passes {passes}, slow(>=4 ms) {slow}, late(>10 ms gap) {late}, longest gap {:.1} ms, rings the game emptied (usual) {emptied}; opus packets {packets} in {opus_ms:.0} ms (longest {opus_max:.1} ms), waited over 100 ms {waited_long}; longest wait for a sound thread: echo {echo_wait:.1} ms, opus {opus_wait:.1} ms",
+        gap as f64 / 1e3
     )
 }
 
@@ -1667,6 +1718,15 @@ mod tests {
         assert!(heap_range_fits(16, 16, 0));
         assert!(!heap_range_fits(16, 8, 9));
         assert!(!heap_range_fits(16, usize::MAX - 7, 16));
+    }
+
+    /// The log's line of the sound, whose words tools read.
+    #[test]
+    fn the_health_line_has_its_counts() {
+        let line = health();
+        for words in ["dsp commands ", "xma passes ", "slow(>=4 ms) ", "late(>10 ms gap) ", "longest gap ", "rings the game emptied (usual) ", "opus packets ", "waited over 100 ms ", "longest wait for a sound thread: echo "] {
+            assert!(line.contains(words), "{words:?} in {line}");
+        }
     }
 
     #[test]
@@ -1954,6 +2014,7 @@ mod tests {
             pcm: std::iter::repeat_n(0, blocks * SAMPLES_PER_BLOCK).collect(),
             skip: 0,
             ended: true,
+            silent: false,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -2108,6 +2169,63 @@ mod tests {
         // All words but the output's address, a new allocation each time.
         assert_eq!((&scan.2[..7], &scan.2[8..]), (&mask.2[..7], &mask.2[8..]));
         ApuFree(input);
+    }
+
+    /// A decoder that fails: its voice goes on as silence, so that the title gets all the samples it
+    /// waits for; the other voices decode; no lock is poisoned; and the same input starts silent the
+    /// next time, unread.
+    #[test]
+    fn a_failing_xma_voice_goes_on_as_silence() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let stream = silent_stream();
+        let mut words = [0u32; 32];
+        let state = Xma::new(words.as_mut_ptr() as usize, vec![Slot::default(), Slot::default()], true);
+        let mut held = Vec::new();
+        let mut inputs = [0; 2];
+        for index in 0..2u32 {
+            let (mut input, mut input_apu) = (std::ptr::null_mut(), 0);
+            assert_eq!(ApuAlloc(&mut input, &mut input_apu, 0x1000, 0x800, 1), S_OK);
+            // SAFETY: the input allocation holds both packets.
+            unsafe { std::ptr::copy_nonoverlapping(stream.as_ptr(), input.cast(), stream.len()) };
+            // Past the frames: the two inputs are not the same sound.
+            // SAFETY: inside the first packet.
+            unsafe { input.cast::<u8>().add(xma::PACKET_BYTES - 1).write(0xe0 + index as u8) };
+            let (mut output, mut output_apu) = (std::ptr::null_mut(), 0);
+            assert_eq!(ApuAlloc(&mut output, &mut output_apu, 4 * BLOCK_BYTES as u32, 256, 2), S_OK);
+            let context = state.context(index).unwrap();
+            context.set(0, 2 | 1 << 20 | 4 << 22);
+            context.set(1, 1 << 31 | 3 << 27);
+            context.set(2, 32);
+            context.set(5, input_apu);
+            context.set(7, output_apu);
+            inputs[index as usize] = input_apu;
+            held.extend([input, output]);
+            state.enable(index);
+        }
+        let mut busy = Vec::new();
+        let mut scratch = Scratch { keep: true, fails: Some(inputs[0]), ..Scratch::default() };
+        let of = |index: usize| {
+            let voice = lock(&state.slots[index].voice);
+            let voice = voice.as_ref().unwrap();
+            (voice.silent, voice.trace.produced, voice.trace.frames)
+        };
+        for _ in 0..40 {
+            state.pump(&mut busy, &mut scratch);
+            state.advance_read(0, 4);
+            state.advance_read(1, 4);
+        }
+        let ((silent, produced, frames), other) = (of(0), of(1));
+        assert!(silent && frames == 1, "one try");
+        assert!(produced >= 6 * xma::FRAME_SAMPLES, "more than the sound has: {produced}");
+        assert!(!other.0 && other.2 == 6, "the other voice's six frames: {other:?}");
+        assert!(state.slots.iter().all(|s| !s.voice.is_poisoned() && !s.ring.is_poisoned()));
+        state.disable(0);
+        state.context(0).unwrap().set(2, 32);
+        state.enable(0);
+        state.pump(&mut busy, &mut scratch);
+        let again = of(0);
+        assert!(again.0 && again.1 > 0 && again.2 == 0, "silent from the start: {again:?}");
+        held.into_iter().for_each(|p| ApuFree(p));
     }
 
     /// What a pass with nothing to decode costs, by scan and by mask, the
@@ -2493,6 +2611,7 @@ mod tests {
             pcm: VecDeque::new(),
             skip: 0,
             ended: false,
+            silent: false,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -2650,6 +2769,7 @@ mod tests {
             pcm: VecDeque::new(),
             skip: 0,
             ended: false,
+            silent: false,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,

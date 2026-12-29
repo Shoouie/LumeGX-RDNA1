@@ -668,12 +668,21 @@ pub(super) fn day_now(at: &PaintAt) -> f32 {
 }
 
 /// The runs of a top level: the words, and where each structure's begins in the tree's buffer.
-#[derive(Default)]
 pub(super) struct Runs {
     pub(super) words: Vec<u32>,
+    /// Where they lie, and the most bytes of them.
+    place: (u64, u64),
     at: HashMap<usize, u32>,
 }
+impl Default for Runs {
+    fn default() -> Runs {
+        Runs::at(RUNS_AT, RUNS_BYTES)
+    }
+}
 impl Runs {
+    pub(super) fn at(at: u64, most: u64) -> Runs {
+        Runs { words: Vec::new(), place: (at, most), at: HashMap::new() }
+    }
     pub(super) fn has(&self, of: usize) -> bool {
         self.at.contains_key(&of)
     }
@@ -685,11 +694,11 @@ impl Runs {
     pub(super) fn put(&mut self, of: usize, words: &[u32]) -> u32 {
         let next = self.words.len();
         *self.at.entry(of).or_insert_with(|| {
-            if words.is_empty() || (next + words.len()) as u64 * 4 > RUNS_BYTES {
+            if words.is_empty() || (next + words.len()) as u64 * 4 > self.place.1 {
                 return 0;
             }
             self.words.extend(words);
-            RUNS_AT as u32 + 4 * next as u32
+            self.place.0 as u32 + 4 * next as u32
         })
     }
 }

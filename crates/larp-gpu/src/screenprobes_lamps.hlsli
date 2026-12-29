@@ -45,6 +45,10 @@ static const uint LAMP_AT = 256 + 64 * 64 * 16;
 static const uint OPEN_AT = LAMP_AT + 48;
 static const uint OPEN_SUMS = LAMP_AT + 64;
 static const float OPEN_UNIT = 1024;
+// Where what is kept from frame to frame ends (`SKY_BYTES` in `screenprobes.rs`); behind it, where they are asked for, lies what the
+// lamps' pictures let through.
+static const uint SKY_END = 14578320;
+// reach sky in lamp_level: SKY_END + (defined(LAMP_PICTURES) ? 384 * 32 : 0)
 static const uint LAMP_SAMPLES = 1024;
 // The title's diffuse lobe (1/pi)(1 - 0.3378 a) e2 (1 - F) at its mean: a = 0.25, e2 = 1, F = 0.05.
 static const float DIFFUSE = 0.2766;
@@ -286,6 +290,12 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
 #else
     const bool rest = false;
 #endif
+#ifdef KEPT_LIGHT
+    // Where the light kept by place serves the rooms no probe inside is counted, and nothing of theirs is added up.
+    bool of_rooms = (hygiene & (1u << 27)) == 0;
+#else
+    const bool of_rooms = true;
+#endif
     float2 size = render_size();
     float3x3 r = basis();
     int2 hi = int2(size) - 1;
@@ -297,7 +307,7 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
     for (uint k = 0; k < LAMP_SAMPLES / 256; k++) {
         seen[k] = float4(0, 0, 0, -1);
         if (k >= rounds || rest) continue;
-        uint p = (tid.x + 256 * k) * stride + ((hygiene & HY_STEADY) != 0 ? 0 : (value * 7919u + tid.x * 13u) % stride);
+        uint p = (tid.x + 256 * k) * max(probes, LAMP_SAMPLES) / LAMP_SAMPLES + ((hygiene & HY_STEADY) != 0 ? 0 : (value * 7919u + tid.x * 13u) % stride);
         if (p >= probes) continue;
         uint3 w = records.Load3(p * 12);
         float z = asfloat(w.y);
@@ -309,11 +319,12 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
         bool inside = (st & stencil_bits) != 0;
 #ifdef KEPT_LIGHT
         // (Inside the light kept by place serves.)
-        if (inside && (hygiene & (1u << 27)) != 0) continue;
+        if (inside && !of_rooms) continue;
 #endif
         float3 n = unpack_normal(w.z);
         float3 pos = position(r, pixel, z, size);
-        float3 e = lamp_term_on() ? lamps_at(pos, n, inside, pixel) : 0;
+        float3 e = 0;
+        [branch] if (lamp_term_on()) e = lamps_at(pos, n, inside, pixel);
         float a = (hygiene & HY_LAMP_ALBEDO) != 0 ? dot(saturate(albedo[pixel].rgb), LUMA) : 0;
         if (inside) { si += float4(e, 1); rho.x += a; }
         else { so += float4(e, 1); rho.y += a; }
@@ -322,14 +333,15 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
     if ((hygiene & HY_LAMP_OUTLIER) != 0) {
         // Twice: the mean of each side, then each probe's light capped at K times it, from the capped values again.
         [unroll] for (uint again = 0; again < 2; again++) {
-            lamp_in[tid.x] = si;
+            if (of_rooms) lamp_in[tid.x] = si;
             lamp_out[tid.x] = so;
             GroupMemoryBarrierWithGroupSync();
             for (uint h = 128; h > 0; h >>= 1) {
-                if (tid.x < h) { lamp_in[tid.x] += lamp_in[tid.x + h]; lamp_out[tid.x] += lamp_out[tid.x + h]; }
+                if (of_rooms && tid.x < h) lamp_in[tid.x] += lamp_in[tid.x + h];
+                if (tid.x < h) lamp_out[tid.x] += lamp_out[tid.x + h];
                 GroupMemoryBarrierWithGroupSync();
             }
-            float2 most = LAMP_OUTLIER_K * float2(dot(lamp_in[0].rgb, LUMA) / max(lamp_in[0].w, 1), dot(lamp_out[0].rgb, LUMA) / max(lamp_out[0].w, 1));
+            float2 most = LAMP_OUTLIER_K * float2(of_rooms ? dot(lamp_in[0].rgb, LUMA) / max(lamp_in[0].w, 1) : 0, dot(lamp_out[0].rgb, LUMA) / max(lamp_out[0].w, 1));
             GroupMemoryBarrierWithGroupSync();
             si.rgb = 0;
             so.rgb = 0;
@@ -343,12 +355,13 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
             }
         }
     }
-    lamp_in[tid.x] = si;
+    if (of_rooms) lamp_in[tid.x] = si;
     lamp_out[tid.x] = so;
     lamp_rho[tid.x] = rho;
     GroupMemoryBarrierWithGroupSync();
     for (uint s = 128; s > 0; s >>= 1) {
-        if (tid.x < s) { lamp_in[tid.x] += lamp_in[tid.x + s]; lamp_out[tid.x] += lamp_out[tid.x + s]; lamp_rho[tid.x] += lamp_rho[tid.x + s]; }
+        if (of_rooms && tid.x < s) lamp_in[tid.x] += lamp_in[tid.x + s];
+        if (tid.x < s) { lamp_out[tid.x] += lamp_out[tid.x + s]; lamp_rho[tid.x] += lamp_rho[tid.x + s]; }
         GroupMemoryBarrierWithGroupSync();
     }
     if (tid.x != 0 || rounds == 0) return;
@@ -357,7 +370,7 @@ void lamp_level(uint3 tid : SV_GroupThreadID)
     bool fresh = (hygiene & (HY_RESET | HY_ROBUST)) == (HY_RESET | HY_ROBUST);
     bool2 refreshed = false;
     [unroll] for (uint o = 0; o < 2; o++) {
-        float4 sum = o == 0 ? lamp_in[0] : lamp_out[0];
+        float4 sum = o == 0 ? (of_rooms ? lamp_in[0] : 0) : lamp_out[0];
         float rho_sum = o == 0 ? lamp_rho[0].x : lamp_rho[0].y;
         uint b = LAMP_AT + 16 * o;
         float4 old = asfloat(sky.Load4(b));

@@ -75,6 +75,9 @@ mod tests {
     fn a_way_has_its_name() {
         assert_eq!(live_of("places"), Some(Figure::Places));
         assert_eq!((live_of("own"), live_of("mean"), live_of("off")), (Some(Figure::Own), Some(Figure::Mean), None));
-        assert_eq!(figure(), Figure::Own, "unset: as before");
+        // With the host device made it is settled whether the title lights what our rays meet, on a card without ray tracing.
+        crate::host::host();
+        let as_built = if crate::swrttitle::on() { Figure::Places } else { Figure::Own };
+        assert_eq!(figure(), as_built, "unset: as built");
     }
 }

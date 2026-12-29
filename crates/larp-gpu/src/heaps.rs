@@ -44,6 +44,9 @@
 //! buffer, and a [`Tiles`] only once no tile is mapped to it and no
 //! submission may use it.
 //!
+//! **Streamed models' memory** can have heaps of its own on a small card, of 2 MiB
+//! (`LARP_MODEL_HEAPS=1`, [`models`]): a chunk of a model that stays holds that, not 32.
+//!
 //! **Made ahead** (`LARP_UPLOAD_HEAPS_AHEAD=1`, [`ahead`]): [`FLOOR`] empty upload heaps stand ready
 //! however long nothing asks for them, and a thread of ours makes the next as soon as a take leaves
 //! fewer, so that whoever wants a buffer at a cut finds room.
@@ -55,6 +58,10 @@
 //! ([`Table::take`]). A heap is released after the lock is let go ([`put_back`]).
 
 mod ahead;
+mod models;
+pub(crate) use models::of_models;
+#[cfg(test)]
+pub(crate) use models::let_all_go as let_model_heaps_go;
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -174,13 +181,23 @@ pub(crate) enum Kind {
     /// System memory the CPU maps (write-back) and shaders read and write
     /// (`Host::shared_buffer`'s).
     Shared = 3,
+    /// The card's memory, for the chunks of streamed models ([`of_models`]).
+    Models = 4,
 }
+
+/// How many [`Kind`]s there are.
+const KINDS: usize = 5;
 
 impl Kind {
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
-        if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
+        place_of(self as usize)
     }
+}
+
+/// [`Kind::place`] of the kind numbered `kind`.
+fn place_of(kind: usize) -> crate::hostmem::Place {
+    if kind == Kind::Card as usize || kind == Kind::Models as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
 }
 
 struct Heap<H = ID3D12Heap> {
@@ -236,7 +253,7 @@ struct Empty {
 fn goes(mut empty: Vec<Empty>, now: u64, most: u64, floor: usize) -> Vec<Empty> {
     // Latest first.
     empty.sort_by_key(|e| std::cmp::Reverse(e.since));
-    let mut spares = [1; 4];
+    let mut spares = [1; KINDS];
     spares[Kind::Upload as usize] = floor.max(1);
     let mut kept = 0;
     empty.retain(|e| {
@@ -256,11 +273,12 @@ fn goes(mut empty: Vec<Empty>, now: u64, most: u64, floor: usize) -> Vec<Empty> 
 }
 
 /// Takes the empty heaps that go now ([`goes`]) out of `pools`, for
-/// [`release`] once the lock is let go.
-fn take_going(pools: &mut [Pool; 4]) -> Vec<(usize, Heap)> {
+/// [`release`] once the lock is let go. (Not the models': [`models`] has its own rule and thread.)
+fn take_going(pools: &mut [Pool; KINDS]) -> Vec<(usize, Heap)> {
     let empty: Vec<Empty> = pools
         .iter()
         .enumerate()
+        .filter(|&(kind, _)| kind != Kind::Models as usize)
         .flat_map(|(kind, pool)| {
             pool.heaps.iter().enumerate().filter_map(move |(number, h)| {
                 let h = h.as_ref().filter(|h| h.empty())?;
@@ -280,6 +298,7 @@ fn take_going(pools: &mut [Pool; 4]) -> Vec<(usize, Heap)> {
 
 /// Once a second: the empty heaps that waited long enough are released.
 pub(crate) fn second() {
+    models::second();
     let gone = take_going(&mut pools());
     for (kind, h) in gone {
         release(kind, h);
@@ -321,18 +340,18 @@ impl<H> Pool<H> {
 /// The heaps by [`Kind`], and for each what a take waits on for a heap in the
 /// making or a piece given back.
 struct Table<H = ID3D12Heap> {
-    pools: Mutex<[Pool<H>; 4]>,
-    changed: [Condvar; 4],
+    pools: Mutex<[Pool<H>; KINDS]>,
+    changed: [Condvar; KINDS],
     /// [`MAKER_WAIT`] and [`WAITS_MOST`], but in a test that counts who waits.
     waits: [Duration; 2],
 }
 
 impl<H> Table<H> {
     const fn new() -> Self {
-        Table { pools: Mutex::new([const { Pool::new() }; 4]), changed: [const { Condvar::new() }; 4], waits: [MAKER_WAIT, WAITS_MOST] }
+        Table { pools: Mutex::new([const { Pool::new() }; KINDS]), changed: [const { Condvar::new() }; KINDS], waits: [MAKER_WAIT, WAITS_MOST] }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, [Pool<H>; 4]> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, [Pool<H>; KINDS]> {
         self.pools.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -343,7 +362,7 @@ static POOLS: Table = Table::new();
 /// private data), heaps released, heaps made.
 static COUNT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
-fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
+fn pools() -> std::sync::MutexGuard<'static, [Pool; KINDS]> {
     POOLS.lock()
 }
 
@@ -548,16 +567,23 @@ impl<H: Clone> Table<H> {
 /// only once installed, so nothing cuts from it or releases it before.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    let size = heap_for(kind, len, CARD_HEAP.load(Ordering::Relaxed), PC_HEAP.load(Ordering::Relaxed));
+    let size = match kind {
+        Kind::Models => models::heap_size(len),
+        _ => heap_for(kind, len, CARD_HEAP.load(Ordering::Relaxed), PC_HEAP.load(Ordering::Relaxed)),
+    };
     let at = std::panic::Location::caller();
     let piece = POOLS.take(kind as usize, len, size, || {
-        if kind == Kind::Upload {
-            ahead::missed();
+        match kind {
+            Kind::Upload => ahead::missed(),
+            Kind::Models => models::missed(),
+            _ => {}
         }
         make_heap(device, kind, size, at)
     });
-    if kind == Kind::Upload {
-        ahead::taken(device);
+    match kind {
+        Kind::Upload => ahead::taken(device),
+        Kind::Models => models::changed(),
+        _ => {}
     }
     piece
 }
@@ -571,7 +597,7 @@ fn make_heap(
     at: &'static std::panic::Location<'static>,
 ) -> Option<ID3D12Heap> {
     let _made = crate::slowframes::making();
-    let of = if kind == Kind::Card { crate::shortmem::Of::Card } else { crate::shortmem::Of::Pc };
+    let of = if kind.place() == crate::hostmem::Place::Card { crate::shortmem::Of::Card } else { crate::shortmem::Of::Pc };
     if !crate::shortmem::may_ask(of, size) {
         return None;
     }
@@ -616,7 +642,7 @@ fn create_heap(device: &ID3D12Device, kind: Kind, size: u64) -> windows::core::R
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: size,
         Properties: match kind {
-            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Card | Kind::Models => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
             Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
             Kind::Shared => D3D12_HEAP_PROPERTIES {
@@ -643,7 +669,7 @@ fn say_slow(kind: Kind, size: u64, took: std::time::Duration) {
             ms = took.as_millis() as u64,
             mb = size >> 20,
             kind = kind as usize,
-            "a heap of placed buffers was slow to make (kind 0 on the card, 1 upload, 2 read-back, 3 shared; said 20 times)"
+            "a heap of placed buffers was slow to make (kind 0 on the card, 1 upload, 2 read-back, 3 shared, 4 models' on the card; said 20 times)"
         );
     }
 }
@@ -657,11 +683,31 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released or waits for the next buffers (module comment,
 /// "Heaps go back").
-fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
-    let (released, waiting) = {
+fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
+    let (released, waiting, emptied) = {
         let mut pools = pools();
         let pool = &mut pools[kind];
-        let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
+        let Some(emptied) = pool.back(heap, at, len) else { return };
+        let waiting = pool.waiting != 0;
+        let gone = if emptied && kind != Kind::Models as usize { take_going(&mut pools) } else { Vec::new() };
+        (gone, waiting, emptied)
+    };
+    if waiting {
+        POOLS.changed[kind].notify_all();
+    }
+    if emptied && kind == Kind::Models as usize {
+        models::changed();
+    }
+    for (kind, h) in released {
+        release(kind, h);
+    }
+}
+
+impl<H> Pool<H> {
+    /// The piece of `len` bytes at `at` of heap number `heap` is free, joined with what is free
+    /// beside it: whether that leaves the heap empty. None where there is no such heap.
+    fn back(&mut self, heap: usize, mut at: u64, mut len: u64) -> Option<bool> {
+        let h = self.heaps.get_mut(heap)?.as_mut()?;
         h.free_bytes += len;
         if let Some((&before, &n)) = h.free.range(..at).next_back()
             && before + n == at
@@ -675,28 +721,17 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        let waiting = pool.waiting != 0;
-        let gone = if h.empty() {
+        if h.empty() {
             h.emptied = now_ms();
-            take_going(&mut pools)
-        } else {
-            Vec::new()
-        };
-        (gone, waiting)
-    };
-    if waiting {
-        POOLS.changed[kind].notify_all();
-    }
-    for (kind, h) in released {
-        release(kind, h);
+        }
+        Some(h.empty())
     }
 }
 
 /// A heap taken out of its pool, released by the host (counted): called with
 /// no lock held.
 fn release(kind: usize, h: Heap) {
-    let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-    crate::hostmem::heap_of_pieces_gone(place, h.size);
+    crate::hostmem::heap_of_pieces_gone(place_of(kind), h.size);
     COUNT[3].fetch_add(1, Ordering::Relaxed);
     crate::lastchanges::note(crate::lastchanges::Kind::HeapGone, h.size >> 10);
     drop(h);
@@ -914,7 +949,12 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     if len == 0 || !len.is_multiple_of(STEP) || !placed(len) {
         return None;
     }
-    let (heap, number, at) = take(device, kind, len)?;
+    let (kind, (heap, number, at)) = match take(device, kind, len) {
+        Some(piece) => (kind, piece),
+        // (No heap for the models: what the others have free, before the caller goes without.)
+        None if kind == Kind::Models => (Kind::Card, take(device, Kind::Card, len)?),
+        None => return None,
+    };
     crate::hostmem::piece(pool, kind.place(), len);
     Some(Tiles { heap, number, at, len, kind, pool })
 }
@@ -939,12 +979,12 @@ pub(crate) fn line() -> String {
     let (held, card) = {
         let pools = pools();
         let held = pools.iter().map(|p| p.heaps.iter().flatten().count()).sum::<usize>();
-        let card = pools[Kind::Card as usize].heaps.iter().flatten().map(|h| h.size).sum::<u64>();
+        let card = [Kind::Card, Kind::Models].iter().flat_map(|&k| pools[k as usize].heaps.iter().flatten()).map(|h| h.size).sum::<u64>();
         (held, card)
     };
     format!(
         "heaps of placed buffers {held} ({} MB on the card, card heaps of {} MB), {} made and {} released since the start; \
-         waits for one another thread made {}, {} ms together, {} ms at most",
+         waits for one another thread made {}, {} ms together, {} ms at most{}",
         card >> 20,
         CARD_HEAP.load(Ordering::Relaxed) >> 20,
         COUNT[4].load(Ordering::Relaxed),
@@ -952,6 +992,7 @@ pub(crate) fn line() -> String {
         WAITED[0].load(Ordering::Relaxed),
         WAITED[1].load(Ordering::Relaxed) / 1000,
         WAITED[2].load(Ordering::Relaxed) / 1000,
+        models::line(),
     )
 }
 

@@ -14,6 +14,13 @@
 //
 // The buffers here have no end the card knows of, and both sides of a `?:` or an `&&` are worked out whatever the first part says, a
 // load among them: so every place in one is held within it where it is made, not by a question about it.
+// reach words in cloth_pick, cloth_groups, cloth_walk, cloth_take, cloth_mix: CLOTH_HALVES + 2 * CLOTH_HALF
+// reach means in cloth_groups: 24
+// reach means in cloth_walk, cloth_take: CLOTH_GROUPS * (64 * TITLE_RAY + 8)
+// reach means in cloth_mix: probes * 4
+// reach tree in cloth_pick, cloth_walk: tree_bytes
+// reach sky in cloth_mix, cloth_pick, cloth_take, cloth_walk: SKY_END
+// reach globals in cloth_take: 0x72c
 #define cloth words
 static const uint CLOTH_MOST = 2048;
 static const uint CLOTH_RAYS = 8;
@@ -110,6 +117,7 @@ void cloth_walk(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     float3 back = -unpack_normal(w.z), from = cloth_at(w) + back * (0.02 + 0.004 * z), dir = cloth_way(p, gi % CLOTH_RAYS, back), face;
     float most = on ? tree_open(from + tree_shift(), dir) : 0, t = most, reach = asfloat(tree.Load(28));
     bool met = tree_walk(gi, on && most > 0, root, from + tree_shift(), dir, false, t, face);
+    if (tree_unknown) most = t;
     uint room = met ? tree.Load(tree_own + 56) & 0x1fff : 0;
     cloth_far[gi] = met && title_numbered(room) ? t : 1e9;
     cloth_rooms[gi] = room;
@@ -120,7 +128,7 @@ void cloth_walk(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
         for (uint i = first; i < first + CLOTH_RAYS; i++) if (cloth_far[i] < nearest) { nearest = cloth_far[i]; room = cloth_rooms[i]; }
     }
     // (2: it left the tree, its whole length and from well inside. 3: no answer.)
-    bool left = on && !met && most >= reach && length(from + tree_shift()) <= 0.5 * reach;
+    bool left = on && tree_left(met, most) && length(from + tree_shift()) <= 0.5 * reach;
     uint surface = 0, at = (gid.x * 64 + gi) * TITLE_RAY;
     [branch] if (met) surface = title_surface(face);
     float way = met ? t + max(dot(from + dir * t, normalize(mul(basis(), float3(0, 0, 1)))), 0) : 0;
@@ -159,12 +167,12 @@ void cloth_take(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
     cloth_got[gi] = all(abs(light) < 1e20) ? max(light, 0) : 0;
     GroupMemoryBarrierWithGroupSync();
     // (For the log: rays, those that met something, that left, that took the sky; probes.)
-    if (on) {
+    [branch] if (on && !uncounted) {
         cloth.InterlockedAdd(CLOTH_SUMS + (code == 1 ? 0 : code == 2 ? 4 : 8), 1, was);
         if (sees) cloth.InterlockedAdd(CLOTH_SUMS + 12, 1, was);
     }
     if (!on || gi % CLOTH_RAYS != 0) return;
-    cloth.InterlockedAdd(CLOTH_SUMS + 16, 1, was);
+    [branch] if (!uncounted) cloth.InterlockedAdd(CLOTH_SUMS + 16, 1, was);
     float3 sum = 0;
     [unroll] for (uint i = 0; i < CLOTH_RAYS; i++) sum += cloth_got[gi + i];
     uint p = cloth_probe(nth), to = cloth_entry(cloth_turn, nth);

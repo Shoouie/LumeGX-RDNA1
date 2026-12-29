@@ -16,7 +16,7 @@
 //! Not inside a room (the title's mark in the scene's stencil): what a turning camera brings into view there would
 //! take light from as far away for settled, and its own comes in by a sixteenth a frame.
 //!
-//! While our own rays light the rooms (`title::rooms_ours`: also over a gap of some frames) the pixels of rooms are left out (`LARP_PROBE_FILL_ROOMS=1`: they are not). A
+//! While our own rays light the rooms (`title::rooms_ours`: also over a gap of some frames), and with Simple lighting, the pixels of rooms are left out (`LARP_PROBE_FILL_ROOMS=1`: they are not). A
 //! camera that turns there uncovered a strip at the picture's edge in every frame, and it took the light of the wall beside it, round
 //! a corner too, for settled: the light went round with the camera and came right by a sixteenth a frame.
 //!
@@ -49,13 +49,17 @@ fn far() -> bool {
     })
 }
 
-/// Whether pixels of rooms are filled too while our own rays light the rooms (`LARP_PROBE_FILL_ROOMS=1`: yes, as before).
-fn fills_rooms() -> bool {
+/// Whether pixels of rooms start with their own light while our own rays light the rooms, and with Simple lighting, whose rooms
+/// have a settled level of their own (`LARP_PROBE_FILL_ROOMS=1`: nowhere).
+fn own_light_of(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("1")
+}
+fn own_light_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_PROBE_FILL_ROOMS").is_ok_and(|v| v.trim() == "1");
-        if !on {
-            tracing::info!("screen probes: while our rays light the rooms, what comes into view there starts with its own light, not its neighbours' (LARP_PROBE_FILL_ROOMS=1: theirs)");
+        let on = own_light_of(std::env::var("LARP_PROBE_FILL_ROOMS").ok().as_deref());
+        if on {
+            tracing::info!("screen probes: what comes into view in a room starts with its own light, not its neighbours', with our rays and with Simple lighting (LARP_PROBE_FILL_ROOMS=1: theirs)");
         }
         on
     })
@@ -76,9 +80,9 @@ fn reach(far: bool, marks: bool, own_light: bool) -> u32 {
 fn rooms_line(marks: bool, own_light: bool) -> &'static str {
     match (marks, own_light) {
         (true, true) => "left out: what comes into view in a room starts with its own light",
-        (false, true) => "NOT left out, though our rays light them: the picture's room marks cannot be read, so rooms are filled like the street and their light may go round with the camera",
-        (_, false) if fills_rooms() => "filled from the pixels about them (LARP_PROBE_FILL_ROOMS=1)",
-        (_, false) => "filled from the pixels about them: our rays do not light the rooms now",
+        (false, true) => "NOT left out, though they are to start with their own light: the picture's room marks cannot be read, so rooms are filled like the street and their light may go round with the camera",
+        (_, false) if !own_light_on() => "filled from the pixels about them (LARP_PROBE_FILL_ROOMS=1)",
+        (_, false) => "filled from the pixels about them: nothing lights the rooms by itself now",
     }
 }
 fn later(reach: u32) -> u32 {
@@ -87,7 +91,7 @@ fn later(reach: u32) -> u32 {
 
 /// Whether a dispatch of `hash` is followed by the fill ([`dispatched`]).
 pub(crate) fn after_wanted(hash: &str) -> bool {
-    crate::ambient::PROBES.contains(&hash) && on()
+    crate::ambient::PROBES.contains(&hash) && on() && !simple::flat::on()
 }
 
 /// How much shorter than a neighbour's a pixel's history is before it takes the neighbour's (in frames).
@@ -98,7 +102,7 @@ const GAP: u32 = 3;
 pub(super) const ROUNDS: u32 = 4;
 
 pub(super) const SOURCE: &str = "cbuffer C : register(b0) { uint width; uint height; uint gap; uint far; uint cars; };\r
-RWByteAddressBuffer words : register(u0);\r
+RWByteAddressBuffer words : register(u0); // reach: width * height * 8\r
 RWTexture2D<uint> light : register(u1);\r
 RWTexture2D<uint> counts : register(u2);\r
 RWTexture2D<float> depth : register(u8);\r
@@ -121,7 +125,7 @@ float far_scale(float z) { return clamp(60.0 / z, 1.0, 12.0) * width / 1920.0; }
 // The shade of vehicles (`cars` the bytes of one half of what the trace's `car_shade` writes; 0: none). The resolve's\r
 // light holds the shade a vehicle threw where it was in the frames before: `moved` takes it to where the vehicle is now,\r
 // and light taken from ground further off has its own shade taken out and the pixel's put in.\r
-RWByteAddressBuffer shade : register(u4);\r
+RWByteAddressBuffer shade : register(u4); // reach: cars != 0 ? cars * 2 : 76\r
 struct View { float3x3 r; float3 at; float2 size; uint frame; uint tile; uint across; };\r
 View view_at(uint b) {\r
     View v;\r
@@ -174,7 +178,8 @@ void moved(uint3 id : SV_DispatchThreadID) {\r
     if (id.x >= width || id.y >= height) return;\r
     uint now = now_half(), before = now == 0 ? cars : 0;\r
     uint tile = max(shade.Load(now + 64), 1), across = shade.Load(now + 68);\r
-    if (across == 0 || !by_vehicle(now, id.xy, tile, across)) return;\r
+    if (across == 0) return;\r
+    if (!by_vehicle(now, id.xy, tile, across)) return;\r
     uint meta = counts[id.xy];\r
     float z = abs(depth[id.xy]);\r
     uint c = meta & 15;\r
@@ -244,7 +249,7 @@ void fill_at(uint2 id) {\r
             half_at = now_half();\r
             tile = max(shade.Load(half_at + 64), 1);\r
             across = shade.Load(half_at + 68);\r
-            shaded = across != 0 && by_vehicle(half_at, id.xy, tile, across);\r
+            [branch] if (across != 0) shaded = by_vehicle(half_at, id.xy, tile, across);\r
             if (shaded) {\r
                 View v = view_at(half_at);\r
                 ground = v.at.z + place_of(v, id.xy, z).z;\r
@@ -280,7 +285,9 @@ void fill_at(uint2 id) {\r
                 sum += l;\r
                 n += 1;\r
             }\r
-            float3 mean = sum / max(n, 1) * (shaded ? open_at(half_at, id.xy, tile, across, ground, z) : 1);\r
+            float3 mean = sum / max(n, 1);\r
+            // (No `?:`: it works out both sides, and without vehicles nothing is bound for the other to read.)\r
+            [branch] if (shaded) mean *= open_at(half_at, id.xy, tile, across, ground, z);\r
             if (n > 0 && all(mean == mean) && all(mean < 1e30)) result = uint2(e5(mean), (meta & 0xF0u) | (uint)best);\r
         }\r
     }\r
@@ -299,8 +306,8 @@ void back(uint3 id : SV_DispatchThreadID) { back_at(id.xy); }\r
 // The tiles that hold a pixel open to the fill: the group counts of the dispatch over them (rows of 64 groups) and of\r
 // the one over the whole picture, how many tiles, then from byte 32 each tile's place. One of the dispatches is empty:\r
 // where more than half of the tiles are listed (a cut) the whole picture in its own order is the faster.\r
-RWByteAddressBuffer listed : register(u3);\r
-ByteAddressBuffer tiles : register(t6);\r
+RWByteAddressBuffer listed : register(u3); // reach: 32 + ((width + 7) / 8) * ((height + 7) / 8) * 4\r
+ByteAddressBuffer tiles : register(t6); // reach: 32 + ((width + 7) / 8) * ((height + 7) / 8) * 4\r
 [numthreads(1, 1, 1)]\r
 void list_start() {\r
     listed.Store4(0, uint4(64, 0, 1, 0));\r
@@ -332,7 +339,8 @@ void list(uint3 id : SV_DispatchThreadID, uint3 tile : SV_GroupID, uint k : SV_G
 bool tile_of(uint2 group, out uint2 tile) {\r
     uint n = group.y * 64 + group.x;\r
     bool there = n < tiles.Load(24);\r
-    uint t = there ? tiles.Load(32 + 4 * n) : 0;\r
+    uint t = 0;\r
+    [branch] if (there) t = tiles.Load(32 + 4 * n);\r
     tile = uint2(t & 0xffff, t >> 16);\r
     return there;\r
 }\r
@@ -566,7 +574,8 @@ pub(crate) fn dispatched(list: &HostList, views: &Views) -> bool {
     let Some(tiles) = grown(&host.device, "history fill, tiles", &TILES, list_bytes(width, height)) else { return false };
     // While our rays light the rooms their surfaces' light is held in the world and right at once: a neighbour's, with the
     // neighbour's long history, would be another wall's and take a second to go.
-    let own_light = !fills_rooms() && title::rooms_ours();
+    // Simple lighting's rooms have a settled level, which their own light shows at once and a neighbour's puts off as long.
+    let own_light = own_light_on() && (title::rooms_ours() || simple::settles_rooms());
     // The scene's depth the trace of this frame read, for its stencil plane: the rooms, which the far reach, or the whole fill, leaves out.
     let rooms = (far() || own_light)
         .then(|| {
@@ -635,6 +644,11 @@ mod tests {
         assert_eq!([reach(true, true, true), reach(false, true, true)], [3, 4]);
         assert_eq!([reach(true, true, false), reach(true, false, true), reach(false, false, true), reach(false, true, false)], [2, 1, 0, 0], "as before");
         assert_eq!([0, 1, 2, 3, 4].map(later), [0, 0, 0, 4, 4], "every round leaves them out, or none");
+    }
+
+    #[test]
+    fn rooms_start_with_their_own_light_unless_turned_off() {
+        assert_eq!([None, Some(""), Some("0"), Some(" 1 ")].map(own_light_of), [true, true, true, false]);
     }
 
     /// On the software adapter: no card needed.

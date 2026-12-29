@@ -60,6 +60,8 @@ mod commitmem;
 mod shortmem;
 #[cfg(test)]
 mod rootreads;
+#[cfg(any(test, feature = "diagnostics"))]
+mod rootbounds;
 #[cfg(test)]
 mod softdevice;
 #[cfg(test)]
@@ -110,15 +112,21 @@ mod asbuffer;
 #[cfg(feature = "diagnostics")]
 pub mod tableslots;
 pub mod bvh;
+mod trees;
+pub mod hitloops;
 pub mod scenepass;
 pub mod swrt;
 pub mod swrtfigure;
 mod swrtstreet;
 mod lightset;
 mod swrtsun;
+pub mod cachehalf;
+pub mod lowhistory;
+mod swrtevery;
 mod swrttitle;
 mod swrtfill;
 mod swrtworld;
+pub mod bodies;
 pub mod rtbooks;
 pub mod rthold;
 mod spared;
@@ -131,6 +139,7 @@ mod fsrfg;
 mod helixfg;
 mod fgcar;
 mod fgaside;
+mod fgbars;
 mod fgclock;
 mod fgcommit;
 mod fgdrain;
@@ -178,6 +187,7 @@ mod lostlook;
 pub use insist::Insisting;
 pub mod descriptor;
 pub mod device;
+mod demoted;
 mod draw;
 mod perf_flags;
 pub use perf_flags::opt_fence_wait;
@@ -196,6 +206,7 @@ mod bufferbook;
 mod smallkeep;
 mod smallmem;
 mod smallpool;
+mod twinheap;
 mod halves;
 pub mod hdr;
 pub(crate) mod hudless;
@@ -203,11 +214,14 @@ mod host;
 mod indirect;
 mod meshrecords;
 pub mod lighting;
+pub mod twolights;
 pub mod list;
 mod cardtrail;
 mod lastword;
 mod listguard;
 mod listpool;
+mod landpile;
+mod slotsout;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;
@@ -288,7 +302,7 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{
-    HostAdapter, host_adapter, nvidia_card,
+    HostAdapter, card_is_rx5000, host_adapter, nvidia_card,
     WindowMessageHandler, alt_enter, ask_borderless, borderless_status, dispatch_presenter_message, dred_after_crash, name_window,
     on_every_report, on_failure, on_failure_ahead, on_frame_thread, on_presenter_message, on_report, window_name,
 };
@@ -300,6 +314,15 @@ pub use nodevice::no_device;
 /// ([`no_device`]).
 pub fn probes_lit_here() -> bool {
     screenprobes::lights()
+}
+/// Where the title keeps its own word for a cut (`screenprobes::cutword`): whether its light's part of the frame ran, whether the frame
+/// is a cut, and the count of such frames; and the sun's direction as that light has it.
+///
+/// # Safety
+/// Two bytes, an aligned `u32` and three aligned `f32` that can be read for the whole run.
+pub unsafe fn light_cut_at(ran: usize, cut: usize, turn: usize, sun: usize) {
+    // SAFETY: the caller's.
+    unsafe { screenprobes::cutword::at(ran, cut, turn, sun) };
 }
 /// Whether the title's rays are traced: not on a card without ray tracing 1.1, nor with `LARP_RAY_QUERIES=0`. Known once
 /// the host device is ([`no_device`]); true before.

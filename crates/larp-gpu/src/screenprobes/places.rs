@@ -4,6 +4,27 @@
 //! no error to anybody else, and gives another cell's number for a cell.
 use super::*;
 
+/// The title's irradiance cache and world probes have five levels of 32,768 cells, 32,768 and 4,096 entries; at its global illumination
+/// quality "low" three levels, 24,576 and 3,072 entries. The tiles lie the same way in either, 128 beside each other, and the frame's
+/// constants say how many levels there are, which our programs go by. So the smaller is what a table has at least.
+pub(super) const CELLS_A_LEVEL: u64 = 32768;
+pub(super) const LEVELS_LEAST: u64 = 3;
+pub(super) const CACHE_LEAST: u64 = 24576;
+pub(super) const WORLD_LEAST: u64 = 3072;
+/// The slot of the constants (`unused5`) with how many entries the title's buffers have that a pass takes by number: a root view has no end
+/// of its own, and what the title's list or an older frame of ours names past it is left out.
+pub(super) const C_ENTRIES: u32 = 22;
+/// As many as fit each of `buffers` (their bytes, and an entry's), and no more than our programs know.
+pub(super) fn entries(buffers: &[(u64, u64)], most: u64) -> u32 {
+    buffers.iter().map(|b| b.0 / b.1).min().unwrap_or(0).min(most) as u32
+}
+/// Whether a picture of tiles `side` texels wide with their border lies as our programs take it: 128 tiles beside each other. (At global
+/// illumination quality "ultra" the world probes' are 34 wide: ours would write over others.)
+pub(super) fn laid_out(picture: &ID3D12Resource, side: u64) -> bool {
+    // SAFETY: a plain query of a live resource.
+    unsafe { picture.GetDesc() }.Width == 128 * side
+}
+
 /// As what the title's program names a place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
@@ -132,6 +153,28 @@ pub(super) mod tests {
         assert_eq!(of(Place(1, 1, Kind::Read, 0, 0, "")), Err(Wrong::NotBound));
     }
 
+    /// The tables of the title at its global illumination quality "low" and at the others, as it makes them (0x140CD3B40): each place of ours
+    /// is taken in both, and one shorter than the smaller is not.
+    #[test]
+    fn the_titles_smaller_cache_is_taken_too() {
+        for (levels, cells, probes) in [(3u32, 24_576u32, 3_072u32), (5, 32_768, 4_096)] {
+            let marks = placed(true, 1 << 22, levels * 32_768, 1);
+            let cache = [("compute", 1u8, 10u32, placed(true, 1 << 23, cells * 6, 64)), ("compute", 1, 8, marks.clone()), ("compute", 1, 9, placed(true, 1 << 24, cells, 4))];
+            for p in &bounce::PLACES[3..6] {
+                assert!(view_at(&cache, p).is_ok(), "{levels}: {p:?}");
+            }
+            let world = [("compute", 1u8, 10u32, placed(true, 1 << 23, probes * 24, 64)), ("compute", 0, 91, marks.clone()), ("compute", 1, 9, placed(true, 1 << 24, probes, 4))];
+            for p in &world::PLACES[3..6] {
+                assert!(view_at(&world, p).is_ok(), "{levels}: {p:?}");
+            }
+            for p in [&sun::IN_USE[4], &sun::ASKED_ONLY[4]] {
+                assert!(view_at(&[("compute", 1, 6, marks.clone())], p).is_ok(), "{levels}: {p:?}");
+            }
+        }
+        let short = [("compute", 1u8, 10u32, placed(true, 1 << 23, 24_575 * 6, 64)), ("compute", 1, 8, placed(true, 1 << 22, 2 * 32_768, 1))];
+        assert_eq!([3, 4].map(|k| view_at(&short, &bounce::PLACES[k]).err()), [Some(Wrong::Short(24_575 * 384)), Some(Wrong::Short(65_536))]);
+    }
+
     /// Every place of the passes over the title's cache, its world probes and its sun, as the resource lists in the title's programs name it.
     #[test]
     fn the_titles_programs_name_them_so() {
@@ -143,6 +186,10 @@ pub(super) mod tests {
         // CS_IrradianceCache_GatherVBuffer and the world probes', both of each.
         assert_eq!(of(&bounce::PLACES), [(1, 0, Read), (0, 20, Read), (1, 17, Constants), (1, 10, Written), (1, 8, Written), (1, 9, Written), (1, 15, Written)]);
         assert_eq!(of(&world::PLACES), [(1, 0, Read), (0, 20, Read), (1, 17, Constants), (1, 10, Written), (0, 91, Written), (1, 9, Written), (1, 15, Written)]);
+        // CS_ShadeAlpha: the constants, the world probes' table, the camera's rows.
+        // CS_RayMiss: the rays' words, their depths, the camera's rows, the exposure's record.
+        assert_eq!(of(&mirror::PLACES), [(1, 11, Read), (1, 12, Read), (1, 8, Constants), (0, 22, Constants)]);
+        assert_eq!(of(&smoke::PLACES), [(0, 20, Read), (0, 37, Read), (1, 7, Constants)]);
         // Their lists are pairs: what is asked for, and its tile.
         assert_eq!([sun::IN_USE[0].3, sun::ASKED_ONLY[0].3, bounce::PLACES[0].3, world::PLACES[0].3], [8, 4, 8, 8]);
     }

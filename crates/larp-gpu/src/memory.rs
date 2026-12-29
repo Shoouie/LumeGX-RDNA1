@@ -1154,6 +1154,17 @@ pub(crate) fn report(frames: f64) {
     );
 }
 
+/// Whether what a dispatch may name (its root views, its constants that look like addresses, and the 4 MiB after each) gets
+/// its copies before it runs. With the title's own structures (`lowered_walks`) no longer (`LARP_RT_NAMES=1`: as before):
+/// they have their buffers (`crate::trees`), and what their builder reads by address it is given stand-ins for
+/// ([`stand_in`]). The rest was windows of 4 MiB nothing read: up to 158 made and filled in one frame where a scene brings
+/// in its models, 629 MB and a quarter of a second. A page a shader does touch is still noted, and has its copy from the
+/// next frame on ([`Memory::take_faults`]).
+fn names_guessed() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !larp_shader::emit::lowered_walks() || std::env::var("LARP_RT_NAMES").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// Before a draw whose shader reads title memory by address: what its
 /// root arguments name gets its copies (`addresses`: its root views;
 /// `constants`: its root constants, see the module), every numbered copy
@@ -1191,13 +1202,16 @@ pub(crate) fn ready(
             let_go.0.extend(m.orphans());
         }
     }
+    let guessed = names_guessed();
     for &address in addresses {
-        m.name(address);
+        if guessed || crate::trees::copy_at(address).is_some() {
+            m.name(address);
+        }
     }
     // A title address in two constants (low dword, then bits 32 to 39), or
     // in one in 256-byte units. A constant that only looks like one names
     // memory nothing reads; one that is not the title's memory is refused.
-    for (i, &c) in constants.iter().enumerate() {
+    for (i, &c) in constants.iter().enumerate().filter(|_| guessed) {
         if let Some(&high) = constants.get(i + 1)
             && (1..=0xFF).contains(&high)
             && c >= 0x1_0000

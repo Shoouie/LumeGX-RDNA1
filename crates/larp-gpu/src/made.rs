@@ -41,7 +41,7 @@ pub(crate) fn at_place(what: &'static str, place: &'static Location<'static>, by
         "heap of placed buffers" => note(Kind::HeapMade, bytes >> 10),
         _ => note(Kind::BufferMade, bytes >> 10),
     }
-    crate::slowframes::made(bytes);
+    crate::slowframes::made(what, place, bytes);
     let site = (what, place);
     let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
     let entry = made.get_or_insert_with(HashMap::new).entry(site).or_default();

@@ -16094,6 +16094,7 @@ impl Batch {
             #[cfg(feature = "diagnostics")]
             crate::copystat::range(*from, to - from, us, 0);
             crate::stutter::add(crate::stutter::Work::Copies, us);
+            crate::slowframes::refreshed(shadow.span(), to - from, copied as u64, us);
             PREPARING[0].fetch_add(us, Ordering::Relaxed);
             PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
         }

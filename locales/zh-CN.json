@@ -310,6 +310,7 @@
     "overlay.pipelines_first_start": "仅在安装或更新后进行一次：此处以及首次载入时。",
     "overlay.pipelines_left": "大约还需 {0} 分钟",
     "overlay.pipelines_left_short": "剩余不到一分钟",
+    "overlay.pipelines_still": "仍在进行：单个着色器可能需要一分钟以上（{0} 秒）",
     "overlay.shaders_background": "正在后台编译着色器：{0}",
     "overlay.shaders_behind": "后台还有 {0} 个",
     "overlay.shaders_missing": "完成前可能缺少部分物体",

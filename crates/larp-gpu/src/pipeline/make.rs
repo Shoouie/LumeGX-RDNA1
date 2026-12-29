@@ -3176,6 +3176,8 @@ fn progress() {
         // The title's creations so far, and since when there were no more ([`hold_over`]).
         let mut creations = (0, Instant::now());
         let mut progress = Progress::new(Instant::now());
+        // The count as it last changed, and when.
+        let mut stood = (0, Instant::now());
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let playing = in_play() && !AT_PHASES.load(Ordering::Relaxed);
@@ -3283,6 +3285,7 @@ fn progress() {
                         filled: share(of_more.saturating_sub(more), of_more),
                         left: minutes(Duration::from_millis(more)),
                         compiles: true,
+                        still: None,
                     };
                     if shown.as_ref() != Some(&now) {
                         crate::overlay::show_at_top(progress_panel(&now));
@@ -3308,7 +3311,11 @@ fn progress() {
             if playing || !hold && of < SHOWN_FROM {
                 continue;
             }
-            let mut now = Shown { count: Some((made, of)), filled: share(made, of), left: None, compiles: false };
+            if stood.0 != made {
+                stood = (made, Instant::now());
+            }
+            let still = still(stood.1.elapsed(), waiting);
+            let mut now = Shown { count: Some((made, of)), filled: share(made, of), left: None, compiles: false, still };
             if drawn {
                 let [first, base, all, seldom] = [0, 1, 2, 3].map(|i| HELD_MS[i].load(Ordering::Relaxed));
                 let work = all.saturating_sub(work_from);
@@ -3351,6 +3358,15 @@ struct Shown {
     left: Option<u64>,
     /// This start compiles: it says that the next one does not.
     compiles: bool,
+    /// Seconds the count has stood still, in tens ([`still`]).
+    still: Option<u64>,
+}
+
+/// How long the count has stood still while `waiting` are not made, in tens of seconds from ten on. A single program of the
+/// ray traced light takes the graphics driver half a minute and more on some cards: a count that stands looks like a hang.
+fn still(stood: Duration, waiting: u64) -> Option<u64> {
+    let tens = stood.as_secs() / 10 * 10;
+    (waiting != 0 && tens != 0).then_some(tens)
 }
 
 fn share(part: u64, of: u64) -> u16 {
@@ -3393,6 +3409,9 @@ fn progress_panel(shown: &Shown) -> crate::overlay::Panel {
         None => rows.push(line(text("overlay.pipelines_continue").into())),
         Some(1) => rows.push(line(text("overlay.pipelines_left_short").into())),
         Some(n) => rows.push(line(format("overlay.pipelines_left", &[&n]))),
+    }
+    if let Some(s) = shown.still {
+        rows.push(line(format("overlay.pipelines_still", &[&s])));
     }
     if shown.compiles {
         rows.push(line(text("overlay.pipelines_first_start").into()));
@@ -5332,11 +5351,23 @@ mod tests {
     }
 
     #[test]
+    fn a_count_that_stands_still_says_so_after_ten_seconds() {
+        let s = Duration::from_secs;
+        assert_eq!([still(s(9), 3), still(s(10), 3), still(s(47), 3), still(s(47), 0)], [None, Some(10), Some(40), None]);
+        let mut shown = Shown { count: Some((12, 340)), filled: 9, left: Some(4), compiles: true, still: None };
+        let rows = progress_panel(&shown).rows.len();
+        shown.still = Some(40);
+        let panel = progress_panel(&shown);
+        assert_eq!(panel.rows.len(), rows + 1);
+        assert!(panel.rows.iter().flat_map(|r| &r.spans).any(|s| s.text.contains("40")));
+    }
+
+    #[test]
     fn the_panel_says_the_time_left() {
         let texts = |shown: &Shown| -> Vec<String> {
             progress_panel(shown).rows.iter().flat_map(|r| r.spans.iter().map(|s| s.text.to_string())).collect()
         };
-        let mut shown = Shown { count: Some((12, 340)), filled: 9, left: Some(4), compiles: true };
+        let mut shown = Shown { count: Some((12, 340)), filled: 9, left: Some(4), compiles: true, still: None };
         let of = texts(&shown);
         assert!(of.iter().any(|t| t == "12 / 340") && of.iter().any(|t| t.contains('4') && !t.contains('/')), "{of:?}");
         assert!(!of.iter().any(|t| t.contains("overlay.")), "{of:?}");

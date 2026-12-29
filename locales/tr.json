@@ -310,6 +310,7 @@
     "overlay.pipelines_first_start": "Kurulum veya güncellemeden sonra bir kez; burada ve ilk yüklemede.",
     "overlay.pipelines_left": "Yaklaşık {0} dakika kaldı",
     "overlay.pipelines_left_short": "Bir dakikadan az kaldı",
+    "overlay.pipelines_still": "Çalışıyor: tek gölgelendirici bir dakikayı aşabilir ({0} sn)",
     "overlay.shaders_background": "Arka planda shader: {0}",
     "overlay.shaders_behind": "Arka planda {0} tane daha",
     "overlay.shaders_missing": "O zamana dek bazı nesneler eksik olabilir",

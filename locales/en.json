@@ -310,6 +310,7 @@
     "overlay.pipelines_first_start": "Once after an install or an update, here and at the first load.",
     "overlay.pipelines_left": "About {0} minutes left",
     "overlay.pipelines_left_short": "Less than a minute left",
+    "overlay.pipelines_still": "Still working: one shader can take over a minute ({0} s)",
     "overlay.shaders_background": "Compiling shaders in the background: {0}",
     "overlay.shaders_behind": "{0} more in the background",
     "overlay.shaders_missing": "Some objects may be missing until then",

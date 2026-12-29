@@ -310,6 +310,7 @@
     "overlay.pipelines_first_start": "僅在安裝或更新後進行一次：此處以及首次載入時。",
     "overlay.pipelines_left": "大約還需 {0} 分鐘",
     "overlay.pipelines_left_short": "剩餘不到一分鐘",
+    "overlay.pipelines_still": "仍在進行：單一著色器可能需要一分鐘以上（{0} 秒）",
     "overlay.shaders_background": "正在背景編譯著色器：{0}",
     "overlay.shaders_behind": "背景還有 {0} 個",
     "overlay.shaders_missing": "完成前可能缺少部分物體",

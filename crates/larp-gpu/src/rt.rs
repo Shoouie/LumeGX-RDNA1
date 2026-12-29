@@ -4627,7 +4627,7 @@ fn quantised(header: &[u32; 8], d0: u32, d1: u32) -> [f64; 3] {
 /// triangles with no area, which no ray meets and which an update may give a shape. That point is in the structure's box:
 /// near the rest by the offset, else at the structure's origin.
 /// (That such vertices break updates: Coroq's coroq 02b35678, by way of
-/// ka1qux/clancy-larp 03d2b36c, which makes each a point at 0.)
+/// ka1qux/clancy-larp 03d2b36c, which makes each a point at 0; the limit of 1e10 is from larp c5f9a1d1a by egemego.)
 const POSITIONS: &str = r"
 cbuffer C : register(b0) { uint vertices; uint stride; uint bias; uint points; };
 ByteAddressBuffer vb : register(t0); // reach: vertices == 0 ? 0 : bias + 40 + stride * (vertices - 1)

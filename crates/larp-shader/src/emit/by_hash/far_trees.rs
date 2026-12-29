@@ -9,6 +9,9 @@
 // holds, and replaces the counts by the number of draws, one for sixteen entries. The first
 // `v_readfirstlane` behind the read of group memory takes the number of turns of that last step
 // and stands between the marks and the counts: the offset here.
+//
+// The list and this description are adapted from larp (https://github.com/gamingwithhomie/larp, 50e7f89c7 and ef8cd8579)
+// by gamingwithhomie and vanya890, and follow Mandy (7260e9967) by OreoFR, all GPL-3.0-or-later.
 &[
     (0x1c4b_3c05_47e3_e6fa, 0x5210), // CS_Slod_BatchCull
     (0x651c_3e09_4924_61e5, 0x29f4), // CS_Slod_BatchCull_ImposterOnly

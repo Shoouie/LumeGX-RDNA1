@@ -16,7 +16,8 @@
 //! the sun.
 //!
 //! That the box hangs on the lamps' setting, and where, was found by Pipodi and VGLALALA (larp, larp-more-better);
-//! PengVIn has it with ray-traced sun shadows alone.
+//! PengVIn has it with ray-traced sun shadows alone. The test follows larp (<https://github.com/gamingwithhomie/larp>,
+//! f3e2ea0cc) by gamingwithhomie, GPL-3.0-or-later.
 
 use larp_game::hooks::HairBox;
 

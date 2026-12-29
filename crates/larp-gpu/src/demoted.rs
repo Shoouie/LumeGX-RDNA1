@@ -7,7 +7,8 @@
 //! the process's segment group). It is asked with the card's memory line
 //! ([`crate::hostmem`]) and no more often. Where the system does not answer,
 //! the line says so once and it is not asked again. That the kernel has this
-//! figure is Mandy's find (0c2705b37).
+//! figure is the find of Mandy (<https://git.gtahub.st/Mandy/Mandy>, 0c2705b37, by OreoFR, GPL-3.0-or-later),
+//! and this description is adapted from there.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 

@@ -13,7 +13,8 @@
 //! second time comes from the drive again. A file whose handle or read is
 //! refused is read through the cache from then on ([`Direct::stop`]).
 //!
-//! The rule and the choice by RAM follow larp (05cbe27ca); see NOTICE.
+//! In part the code of larp (<https://github.com/larpcity/larp>, 05cbe27ca) by gamingwithhomie and vanya890,
+//! GPL-3.0-or-later, changed for this reader: the rule, the choice by RAM and the aligned reads.
 
 use std::cell::RefCell;
 use std::io;

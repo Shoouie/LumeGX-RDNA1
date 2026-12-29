@@ -23,6 +23,10 @@
 //! is for; every other fault is a crash as before. `LARP_TITLE_NULLS=0`
 //! turns it off. [`file_at`] is the other half: assertions and reads that
 //! say a file of the game is missing or cannot be read.
+//!
+//! The answer to a call on an object that is gone is adapted, with its checks and test cases, from Mandy
+//! (<https://git.gtahub.st/Mandy/Mandy>, e6d1e2257) by OreoFR, GPL-3.0-or-later; that it is given only where the
+//! answer is thrown away is ours.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};

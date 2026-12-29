@@ -77,6 +77,17 @@ impl Host {
     }
 }
 
+/// The game's ray-traced light on a card that traces no rays: of what
+/// `crate::twolights` sets for it, all the translator reads.
+const LIGHT_BY_SHADERS: &[(&str, &str)] = &[
+    ("LARP_RT_LOWERED", "1"),
+    ("LARP_EMPTY_WALKS", "0"),
+    ("LARP_ROOM_CELLS", "1"),
+    ("LARP_FOG_STEPS", "20"),
+    ("LARP_NODE_READS", "1"),
+    ("LARP_GATHER_HALF", "1"),
+];
+
 /// The hosts we ship for, as their logs give them: an RX 9000 card (RDNA 4)
 /// with the release's defaults and with the switches our bench launchers
 /// set (no ray queries, heap indices read as one value), and an RX 5000 card
@@ -87,6 +98,9 @@ impl Host {
 /// and RTX cards. NVIDIA's half math is not the console's (`half_check`), so
 /// none of it is used there. A log with `max_wave=0` is no card: no D3D12
 /// device could be made (`host::host`), and nothing told the translator.
+/// Last the other of the two lights on some of them: the game's ray-traced
+/// one on cards without ray tracing (`-traced`), the simple one on cards with
+/// it (`-simple`), where our passes trace no rays.
 const HOSTS: &[Host] = &[
     Host {
         name: "rdna4",
@@ -176,6 +190,58 @@ const HOSTS: &[Host] = &[
         half: [CardHalf::Off, CardHalf::Off],
         barycentrics: true,
         ray_queries: true,
+        records: false,
+        env: &[],
+    },
+    Host {
+        name: "rdna1-records-traced",
+        amd: true,
+        rdna2: true,
+        rdna1: true,
+        max_wave: 64,
+        native_half: true,
+        half: [CardHalf::Remainder, CardHalf::All],
+        barycentrics: false,
+        ray_queries: false,
+        records: true,
+        env: LIGHT_BY_SHADERS,
+    },
+    Host {
+        name: "gtx10-records-traced",
+        amd: false,
+        rdna2: false,
+        rdna1: false,
+        max_wave: 32,
+        native_half: false,
+        half: [CardHalf::Off, CardHalf::Off],
+        barycentrics: false,
+        ray_queries: false,
+        records: true,
+        env: LIGHT_BY_SHADERS,
+    },
+    Host {
+        name: "rdna4-simple",
+        amd: true,
+        rdna2: false,
+        rdna1: false,
+        max_wave: 64,
+        native_half: true,
+        half: [CardHalf::Remainder, CardHalf::All],
+        barycentrics: true,
+        ray_queries: false,
+        records: false,
+        env: &[],
+    },
+    Host {
+        name: "rtx-simple",
+        amd: false,
+        rdna2: false,
+        rdna1: false,
+        max_wave: 32,
+        native_half: false,
+        half: [CardHalf::Off, CardHalf::Off],
+        barycentrics: true,
+        ray_queries: false,
         records: false,
         env: &[],
     },
@@ -732,7 +798,7 @@ fn results_are_taken_over_only_from_the_same_sources_settings_and_programs() {
 #[test]
 fn the_makers_of_the_profiles_are_told() {
     let on: Vec<_> = HOSTS.iter().filter(|h| larp_shader::emit::max_short_for(Some(h.vendor()))).map(|h| h.name).collect();
-    assert_eq!(on, ["gtx10-records", "rtx"]);
+    assert_eq!(on, ["gtx10-records", "rtx", "gtx10-records-traced", "rtx-simple"]);
 }
 
 /// The launcher deletes the translations of older epochs by their date (`larp_core::shaderage`).

@@ -90,6 +90,26 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_ahead_fuse() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_AHEAD_FUSE",
+        "fuse ahead_list into graphics submission ExecuteCommandLists",
+    )
+}
+
+#[inline]
+pub(crate) fn opt_list_concat() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_LIST_CONCAT",
+        "concatenate consecutive eligible thin command lists",
+    )
+}
+
 /// [`env_bool`] for a switch that is off unless `<FLAG>=1`.
 #[inline]
 pub(crate) fn env_opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {

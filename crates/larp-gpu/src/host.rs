@@ -8883,6 +8883,47 @@ impl Host {
         });
     }
 
+    /// Whether this thread currently has an open `ahead_list` waiting to be sent.
+    fn has_ahead_list() -> bool {
+        AHEAD.with(|ahead| ahead.borrow().is_some())
+    }
+
+    /// Closes the thread's `ahead_list` without submitting it so `Host::submit`
+    /// can fuse it at index 0 of the graphics submission's `ExecuteCommandLists`.
+    fn ahead_take_closed(&self, number: u64) -> Option<(ID3D12CommandList, Vec<usize>)> {
+        let (lease, recorded, held) = AHEAD.with(|ahead| ahead.borrow_mut().take())?;
+        let texs = recorded.texture_resources();
+        let mut first = Some((lease, recorded.list().clone()));
+        let closed = crate::shortmem::repeated("the sends ahead of a submission", || {
+            let (lease, list) = match first.take() {
+                Some(small) => small,
+                None => {
+                    let small = self.small_list().ok_or_else(crate::shortmem::no_room)?;
+                    crate::cardzones::layer(&small.1, true, "layer: sends ahead of a submission");
+                    recorded.again(&small.1);
+                    small
+                }
+            };
+            crate::cardzones::layer_close_fused(&list);
+            // SAFETY: a list of ours, open, recorded on this thread.
+            let closed = unsafe { list.Close() }.and_then(|()| crate::shortmem::injected(crate::shortmem::Point::Ahead));
+            if let Err(e) = closed {
+                lease.spoiled();
+                return Err(e);
+            }
+            let cmd: ID3D12CommandList = list.cast()?;
+            Ok((lease, list, cmd))
+        });
+        crate::submitwork::add(crate::submitwork::AHEAD_LISTS, 1);
+        let (lease, list, cmd) = match closed {
+            Ok(small) => small,
+            Err(e) => fail(format_args!("the sends ahead of a submission could not be closed ({e})")),
+        };
+        mips_sent_ahead();
+        keep_small(number, (lease, list), held);
+        Some((cmd, texs))
+    }
+
     /// The list of [`Host::ahead_list`], if one was opened for submission
     /// `number`: closed and sent to the graphics queue, kept until the
     /// submission has finished.
@@ -9146,12 +9187,14 @@ impl Host {
     }
 
     /// `LARP_FEED_SCATTER`: the fed heap's `queued` copies into the card
-    /// buffer `buffer` as one pass on the card (`crate::feedscatter`), in
-    /// the list of the sends ahead of submission `number`. Ahead of it the
-    /// graphics queue goes behind the copy queue where the last send of the
-    /// fed heap went there ([`FEED_SENT`]), so that a later byte never lands
-    /// before an earlier one. False, with nothing sent, where the plan, the
-    /// list, the pipeline or the table's memory cannot be had.
+    /// buffer `buffer` on the graphics queue's `ahead_list` — directly via
+    /// coalesced `CopyBufferRegion` batches when `LARP_FEED_DIRECT` is on
+    /// (default), or as the compute scatter pass (`crate::feedscatter`) when
+    /// `LARP_FEED_DIRECT=0`. Ahead of it the graphics queue goes behind the
+    /// copy queue where the last send of the fed heap went there
+    /// ([`FEED_SENT`]), so that a later byte never lands before an earlier one.
+    /// False, with nothing sent, where the plan, the list, the pipeline or the
+    /// table's memory cannot be had.
     fn heap_scatter(&self, number: u64, queued: &[crate::heapfeed::Queued], buffer: &ID3D12Resource) -> bool {
         let mut sources: Vec<&ID3D12Resource> = Vec::new();
         let copies: Vec<crate::feedscatter::Copy> = queued
@@ -9167,6 +9210,25 @@ impl Host {
                 crate::feedscatter::Copy { source, offset: q.offset, at: q.at, len: q.len }
             })
             .collect();
+        if crate::feedscatter::direct_on() {
+            let plan = crate::feedscatter::plan_direct(&copies);
+            if plan.runs.is_empty() {
+                return true;
+            }
+            if FEED_SENT.load(Ordering::Relaxed) == FEED_BY_COPY_QUEUE {
+                self.behind_copies(crate::queues::GRAPHICS);
+            }
+            let Some(list) = self.ahead_list() else { return false };
+            if plan.batch_ends.len() > 1 && list.list().cast::<ID3D12GraphicsCommandList7>().is_err() {
+                return false;
+            }
+            let direct = crate::feedscatter::prepared_direct(buffer, &sources, plan);
+            list.scatter(direct);
+            // A compute submission goes behind it as behind the other sends.
+            self.sends_made.store(true, Ordering::Relaxed);
+            FEED_SENT.store(FEED_BY_SCATTER, Ordering::Relaxed);
+            return true;
+        }
         let Some(plan) = crate::feedscatter::plan(&copies) else { return false };
         if FEED_SENT.load(Ordering::Relaxed) == FEED_BY_COPY_QUEUE {
             self.behind_copies(crate::queues::GRAPHICS);
@@ -10325,7 +10387,7 @@ impl Host {
     /// `flown`: the submission is sent ahead with [`late`]. Its compare
     /// then stores the hashes it makes (see [`flagged_pieces`] and
     /// `crate::shadow`'s notes on the relay).
-    fn card_before(&self, runs: &[&HostList], flown: bool) -> Option<CardPlan> {
+    fn card_before(&self, runs: &[&HostList], flown: bool, number: u64) -> Option<CardPlan> {
         let _zone = larp_tracy::zone!("card_before: copies in the card's memory up");
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy.
@@ -10419,6 +10481,9 @@ impl Host {
         // The sends below behind the compute flights in the air, and
         // marked for the compute queue's lists ([`Host::sends_signal`]).
         if !dirty.is_empty() || !copies.is_empty() {
+            // If `card_before` executes its own graphics lists (`dirty`/`copies`),
+            // flush any deferred `ahead_list` first so its uploads land before them.
+            self.ahead_send(number);
             self.sends_made.store(true, Ordering::Relaxed);
         }
         if let Some((latest, named)) = &air
@@ -12606,23 +12671,59 @@ impl Host {
                 crate::heapfeed::send(self, this_submission);
             }
         }
-        // The sends ahead recorded into one list ([`Host::ahead_list`]): to
-        // the graphics queue now, ahead of the tile mappings and the lists.
-        self.ahead_send(this_submission);
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
-        crate::sparse::send(self);
+        let _ = crate::sparse::send(self);
         // (Behind the pieces' copies taken above: what those bring is another mesh's number by now.)
         for run in runs {
             run.fullest.settle();
         }
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
-        let card = self.card_before(runs, flown);
+        let card = self.card_before(runs, flown, this_submission);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
-        self.sends_signal(&mut submitted, late);
+        // Fuse `ahead_list` into the graphics submission's `ExecuteCommandLists`
+        // when `LARP_AHEAD_FUSE` is on (and `card_before` did not already flush it).
+        let mut deferred_sends_signal = false;
+        if crate::perf_flags::opt_ahead_fuse()
+            && queue == crate::queues::GRAPHICS
+            && late
+            && Self::has_ahead_list()
+            && let Some((ahead_cmd, ahead_tex)) = self.ahead_take_closed(this_submission)
+        {
+            let first_call_end = scope
+                .cuts()
+                .iter()
+                .copied()
+                .chain(ends.iter().copied())
+                .filter(|&c| c > 0)
+                .min()
+                .unwrap_or(lists.len());
+            let tex_conflict = !ahead_tex.is_empty()
+                && runs
+                    .iter()
+                    .enumerate()
+                    .any(|(idx, r)| firsts[idx] < first_call_end && r.has_begins_on_any(&ahead_tex));
+            lists.insert(0, Some(ahead_cmd));
+            for f in &mut firsts {
+                *f += 1;
+            }
+            for e in &mut ends {
+                *e += 1;
+            }
+            scope.shift(1);
+            if tex_conflict {
+                scope.cut_front(1);
+            }
+            deferred_sends_signal = self.sends_made.swap(false, Ordering::Relaxed);
+        } else {
+            // The sends ahead recorded into one list ([`Host::ahead_list`]): to
+            // the graphics queue now, ahead of the lists.
+            self.ahead_send(this_submission);
+            self.sends_signal(&mut submitted, late);
+        }
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
@@ -12661,6 +12762,9 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            if deferred_sends_signal {
+                self.sends_at.store(marks.first().copied().unwrap_or(fence), Ordering::Release);
+            }
             let back = declared_writes(runs);
             let closed = closed_ranges(runs);
             let backs: Vec<(usize, usize)> = runs
@@ -13858,6 +13962,15 @@ impl HostList {
             n.writes = n.writes.wrapping_add(u32::from(written));
         }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, to, none, from));
+    }
+
+    /// Whether any texture barrier entry in this list begins (`SyncBefore = NONE`)
+    /// a live subresource of any resource in `resources`.
+    fn has_begins_on_any(&self, resources: &[usize]) -> bool {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries
+            .iter()
+            .any(|(copy, sub, _, none, _)| none[0] && resources.contains(&(copy.texture.as_raw() as usize)) && copy.live(*sub))
     }
 
     /// The list is run `i` of `runs` in a submission, its lists from `place`

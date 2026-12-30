@@ -285,6 +285,32 @@ impl Ops {
     pub(super) fn has_room(&self) -> bool {
         self.ops.capacity() > 0
     }
+
+    pub(super) fn starts_with_reset(&self) -> bool {
+        matches!(self.ops.first(), Some(Op::Reset { .. }))
+    }
+
+    pub(super) fn ends_with_close(&self) -> bool {
+        matches!(self.ops.last(), Some(Op::One { slot: 9, .. }))
+    }
+
+    /// Whether this stream can be concatenated with adjacent thin command lists without
+    /// changing synchronization, query lifetime, cut points, or mid-stream reset semantics.
+    pub(super) fn concat_eligible(&self) -> bool {
+        if !self.ends_with_close() {
+            return false;
+        }
+        let body = &self.ops[..self.ops.len() - 1];
+        for (idx, op) in body.iter().enumerate() {
+            match *op {
+                Op::Reset { .. } if idx > 0 => return false,
+                Op::One { slot: 9, .. } | Op::DepthBounds(..) => return false,
+                Op::Call { slot: 28 | 29 | 30 | 71 | 72 | 73 | 74 | 132, .. } => return false,
+                _ => {}
+            }
+        }
+        true
+    }
 }
 
 #[cfg(test)]
@@ -361,5 +387,45 @@ mod tests {
         assert!(ops.is_empty());
         assert!(ops.capacity_bytes() < big);
         assert!(ops.capacity_bytes() <= 2 * 16 * 1024);
+    }
+
+    #[test]
+    fn concat_eligibility_rejects_sync_waits_writes_queries_depth_bounds_and_mid_resets() {
+        let base = |extra: Option<Op>| -> Ops {
+            let mut ops = Ops::default();
+            ops.push(Op::Reset { allocator: 1, pipeline: 2 });
+            ops.push_call(12, &[3, 1, 0, 0, 0, 0, 0]);
+            if let Some(op) = extra {
+                ops.push(op);
+            }
+            ops.push(Op::One { slot: 9, a: 0 });
+            ops
+        };
+        let clean = base(None);
+        assert!(clean.starts_with_reset() && clean.ends_with_close() && clean.concat_eligible());
+
+        // Without trailing close: not eligible.
+        let mut no_close = Ops::default();
+        no_close.push(Op::Reset { allocator: 1, pipeline: 2 });
+        assert!(!no_close.ends_with_close());
+        assert!(!no_close.concat_eligible());
+
+        // Disallowed operations.
+        assert!(!base(Some(Op::DepthBounds(0.0, 1.0))).concat_eligible());
+        assert!(!base(Some(Op::Reset { allocator: 1, pipeline: 3 })).concat_eligible());
+        assert!(!base(Some(Op::One { slot: 9, a: 0 })).concat_eligible());
+        for bad_slot in [28usize, 29, 30, 71, 72, 73, 74, 132] {
+            let mut ops = Ops::default();
+            ops.push(Op::Reset { allocator: 1, pipeline: 2 });
+            ops.push_call(bad_slot, &[0; 7]);
+            ops.push(Op::One { slot: 9, a: 0 });
+            assert!(!ops.concat_eligible(), "slot {bad_slot} must not concat");
+        }
+        // Mesh dispatch (slot 129) IS allowed.
+        let mut mesh = Ops::default();
+        mesh.push(Op::Reset { allocator: 1, pipeline: 2 });
+        mesh.push_call(129, &[1, 1, 1, 0, 0, 0, 0]);
+        mesh.push(Op::One { slot: 9, a: 0 });
+        assert!(mesh.concat_eligible());
     }
 }

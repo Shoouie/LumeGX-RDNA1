@@ -1292,6 +1292,65 @@ pub(crate) fn uploads_let_go(this: This) {
     uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
+/// Queue kind (`D3D12_COMMAND_LIST_TYPE`) of title list `this`.
+pub(crate) fn concat_kind(this: This) -> u32 {
+    if this.is_null() {
+        return u32::MAX;
+    }
+    // SAFETY: the title passes one of our lists.
+    unsafe { (*place(this)).kind }
+}
+
+/// Whether title list `this` is clean to participate in thin command-list concatenation:
+/// untouched host side, no prior cuts/gates/repeat marks/syncs.
+pub(crate) fn concat_eligible(this: This) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: the title passes one of our lists, not currently submitted while settling.
+    let list = place(this);
+    let (host, earlier, gate, taken, syncs) =
+        unsafe { (&(*list).host, &(*list).earlier, &(*list).gate, &(*list).taken, &(*list).syncs) };
+    earlier.is_empty()
+        && gate.is_empty()
+        && !taken.load(Relaxed)
+        && syncs.load(Relaxed) == 0
+        && host.as_ref().is_some_and(|h| h.untouched())
+}
+
+/// Whether recording into `this` produced cuts, gates, repeat marks, or syncs that forbid
+/// appending another list onto the same host list.
+pub(crate) fn concat_has_side_effects(this: This) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() {
+        return true;
+    }
+    // SAFETY: the title passes one of our lists.
+    let list = place(this);
+    let (earlier, gate, taken, syncs) = unsafe { (&(*list).earlier, &(*list).gate, &(*list).taken, &(*list).syncs) };
+    !earlier.is_empty() || !gate.is_empty() || taken.load(Relaxed) || syncs.load(Relaxed) > 0
+}
+
+/// Logically resets draw state for a concatenated thin list onto the already-open host list `this`.
+pub(crate) fn concat_reset(this: This, pipeline: This) {
+    crate::timeline::list_close();
+    crate::slowframes::list_close();
+    crate::timeline::list_begin();
+    crate::slowframes::list_begin();
+    with_state(this, |host, state| {
+        crate::meshsteps::reason(crate::meshsteps::Ctr::R_CLOSE);
+        state.flush_mesh(host);
+        crate::cardzones::own(host, crate::cardzones::START);
+        state.reset_for_concat(host, pipeline);
+    });
+}
+
+/// Closes `this` at the end of a concatenated group of thin lists.
+pub(crate) fn concat_close(this: This) {
+    let _ = close(this);
+}
+
 /// A reset of `this` but for its memory for the title ([`uploads_let_go`]): by the thread that
 /// records the list, which for a reset written down is not the one that called it
 /// (`crate::thin`).

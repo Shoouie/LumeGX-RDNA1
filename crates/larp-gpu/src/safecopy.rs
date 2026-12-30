@@ -48,26 +48,69 @@ std::arch::global_asm!(
     ".def larp_read_in_place; .scl 2; .type 32; .endef",
     ".seh_proc larp_read_in_place",
     "larp_read_in_place:",
-    "push rdi",
-    ".seh_pushreg rdi",
-    "push rsi",
-    ".seh_pushreg rsi",
     ".seh_endprologue",
-    "mov rdi, rcx",
-    "mov rsi, rdx",
-    "mov rcx, r8",
+    "test r8, r8",
+    "jz 5f",
     ".globl larp_read_in_place_at",
     "larp_read_in_place_at:",
-    "rep movsb",
+    "1:",
+    "cmp r8, 64",
+    "jb 2f",
+    "movdqu xmm0, [rdx]",
+    "movdqu xmm1, [rdx + 16]",
+    "movdqu xmm2, [rdx + 32]",
+    "movdqu xmm3, [rdx + 48]",
+    "movdqu [rcx], xmm0",
+    "movdqu [rcx + 16], xmm1",
+    "movdqu [rcx + 32], xmm2",
+    "movdqu [rcx + 48], xmm3",
+    "add rdx, 64",
+    "add rcx, 64",
+    "sub r8, 64",
+    "jmp 1b",
+    "2:",
+    "cmp r8, 16",
+    "jb 3f",
+    "movdqu xmm0, [rdx]",
+    "movdqu [rcx], xmm0",
+    "add rdx, 16",
+    "add rcx, 16",
+    "sub r8, 16",
+    "jmp 2b",
+    "3:",
+    "cmp r8, 8",
+    "jb 4f",
+    "mov rax, [rdx]",
+    "mov [rcx], rax",
+    "add rdx, 8",
+    "add rcx, 8",
+    "sub r8, 8",
+    "4:",
+    "cmp r8, 4",
+    "jb 6f",
+    "mov eax, [rdx]",
+    "mov [rcx], eax",
+    "add rdx, 4",
+    "add rcx, 4",
+    "sub r8, 4",
+    "6:",
+    "test r8, r8",
+    "jz 7f",
+    "mov al, [rdx]",
+    "mov [rcx], al",
+    "inc rdx",
+    "inc rcx",
+    "dec r8",
+    "jmp 6b",
+    "7:",
+    ".globl larp_read_in_place_end",
+    "larp_read_in_place_end:",
+    "5:",
     "xor eax, eax",
-    "pop rsi",
-    "pop rdi",
     "ret",
     ".globl larp_read_in_place_fault",
     "larp_read_in_place_fault:",
     "mov eax, 1",
-    "pop rsi",
-    "pop rdi",
     "ret",
     ".seh_endproc",
     ".p2align 4",
@@ -94,8 +137,9 @@ unsafe extern "C" {
     /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
     /// faulted (part of `dst` may be written).
     fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
-    /// The copy instruction, and where a fault in it goes on.
+    /// The copy loop's span `[at, end)`, and where a fault in it goes on.
     static larp_read_in_place_at: u8;
+    static larp_read_in_place_end: u8;
     static larp_read_in_place_fault: u8;
     /// Copies the 16 bytes at `src`, on 16, to `dst` by one streaming load (SSE4.1); 0 if done, 1 if the page faulted.
     fn larp_load_in_place(dst: *mut u32, src: *const u32) -> u32;
@@ -123,7 +167,10 @@ fn install() {
                 context.Rip = std::ptr::addr_of!(larp_load_in_place_fault) as u64;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
-            if context.Rip as usize != std::ptr::addr_of!(larp_read_in_place_at) as usize {
+            let rip = context.Rip as usize;
+            let start = std::ptr::addr_of!(larp_read_in_place_at) as usize;
+            let end = std::ptr::addr_of!(larp_read_in_place_end) as usize;
+            if rip < start || rip >= end {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             // Not expected (the source is known readable, the destination
@@ -539,5 +586,35 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     {
         let _ = (src, dst, len);
         false
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::copy_known;
+
+    #[test]
+    fn copy_known_matches_every_size_and_alignment() {
+        let src: Vec<u8> = (0..131_100usize).map(|i| (i.wrapping_mul(37).wrapping_add(13)) as u8).collect();
+        let mut dst = vec![0xA5u8; src.len() + 32];
+        for &len in &[0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 63, 64, 65, 127, 128, 256, 2573, 131_072] {
+            for off in [0usize, 1, 3, 7, 15] {
+                dst.fill(0xA5);
+                assert!(copy_known(unsafe { src.as_ptr().add(off) }, unsafe { dst.as_mut_ptr().add(off) }, len));
+                assert_eq!(&dst[off..off + len], &src[off..off + len], "len={len} off={off}");
+                assert!(dst[..off].iter().all(|&b| b == 0xA5), "underflow len={len} off={off}");
+                assert!(dst[off + len..].iter().all(|&b| b == 0xA5), "overflow len={len} off={off}");
+            }
+        }
+    }
+
+    #[test]
+    fn copy_known_catches_fault_inside_loop() {
+        let mut dst = vec![0u8; 128];
+        assert!(!copy_known(std::ptr::null(), dst.as_mut_ptr(), 64));
+        assert!(!copy_known(std::ptr::null(), dst.as_mut_ptr(), 16));
+        assert!(!copy_known(std::ptr::null(), dst.as_mut_ptr(), 8));
+        assert!(!copy_known(std::ptr::null(), dst.as_mut_ptr(), 4));
+        assert!(!copy_known(std::ptr::null(), dst.as_mut_ptr(), 1));
     }
 }

@@ -104,12 +104,25 @@ fn workers() -> usize {
     *WORKERS.get_or_init(workers_asked)
 }
 
-fn workers_asked() -> usize {
-    std::env::var("LARP_LIST_THIN_WORKERS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or_else(|| processors().saturating_sub(8) / 2)
+fn parse_workers(raw: Option<&str>, cpus: usize) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or_else(|| cpus.saturating_sub(4) / 2)
         .clamp(1, 8)
+}
+
+fn workers_asked() -> usize {
+    parse_workers(std::env::var("LARP_LIST_THIN_WORKERS").ok().as_deref(), processors())
+}
+
+fn parse_queue_limit(raw: Option<&str>, worker_count: usize) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or_else(|| worker_count.saturating_mul(2))
+        .clamp(1, 64)
+}
+
+fn queue_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| parse_queue_limit(std::env::var("LARP_LIST_THIN_QUEUE").ok().as_deref(), workers()))
 }
 
 /// Whether a host of `processors` shares the lists between the pool and the title's threads
@@ -141,9 +154,21 @@ fn share() -> bool {
     })
 }
 
-/// With [`share`], a list of fewer calls than this is recorded where it is closed: most of a
-/// frame's some 200 lists are short, and took the pool's threads from the few long ones.
-const SMALL: usize = 256;
+fn parse_small(raw: Option<&str>) -> usize {
+    match raw.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => 0,
+        Some(v) => v.parse::<usize>().unwrap_or(128).min(4096),
+        None => 128,
+    }
+}
+
+/// With [`share`], a list of fewer calls than this is recorded where it is closed (or kept
+/// queued for [`crate::perf_flags::opt_list_concat`]): most of a frame's lists are short, and
+/// took the pool's threads from the few long ones (`LARP_LIST_THIN_SMALL`, default `128`).
+fn small_threshold() -> usize {
+    static SMALL_N: OnceLock<usize> = OnceLock::new();
+    *SMALL_N.get_or_init(|| parse_small(std::env::var("LARP_LIST_THIN_SMALL").ok().as_deref()))
+}
 
 /// Whether a pool thread another sleeps on is raised (`LARP_LIST_THIN_BOOST`). The title's
 /// recording threads run at highest and its task workers too: on a full machine a pool thread
@@ -524,6 +549,92 @@ fn run_all(this: This, ops: &Ops) {
     RECORDS.set(before);
 }
 
+fn concat_kind(this: This) -> u32 {
+    #[cfg(test)]
+    if testing(this) {
+        return fake::concat_kind(this);
+    }
+    crate::list::concat_kind(this)
+}
+
+fn concat_eligible(this: This) -> bool {
+    #[cfg(test)]
+    if testing(this) {
+        return fake::concat_eligible(this);
+    }
+    crate::list::concat_eligible(this)
+}
+
+fn concat_has_side_effects(this: This) -> bool {
+    #[cfg(test)]
+    if testing(this) {
+        return fake::concat_has_side_effects(this);
+    }
+    crate::list::concat_has_side_effects(this)
+}
+
+fn concat_reset(this: This, pipeline: This) {
+    #[cfg(test)]
+    if testing(this) {
+        fake::concat_reset(this, pipeline);
+        return;
+    }
+    crate::list::concat_reset(this, pipeline);
+}
+
+fn concat_close(this: This) {
+    #[cfg(test)]
+    if testing(this) {
+        fake::concat_close(this);
+        return;
+    }
+    crate::list::concat_close(this);
+}
+
+#[cfg_attr(not(test), allow(unused_variables))]
+fn can_concat_close(this: This) -> bool {
+    #[cfg(test)]
+    if testing(this) {
+        return fake::concat_eligible(this);
+    }
+    true
+}
+
+/// Records `ops` (excluding trailing `CLOSE`) into `this`'s already-open host list for
+/// command-list concatenation. When `concat_next` is true, index 0 (`Op::Reset`) logically resets
+/// `this`'s draw state via `list::concat_reset` instead of resetting a separate host list.
+fn run_ops_slice(this: This, ops: &Ops, concat_next: bool) {
+    let before = RECORDS.replace(this as usize);
+    let mut views = false;
+    let mut phase = crate::phases::Recording::default();
+    let end = ops.ops.len().saturating_sub(1);
+    for (idx, op) in ops.ops[..end].iter().enumerate() {
+        if concat_next
+            && idx == 0
+            && let Op::Reset { pipeline, .. } = *op
+        {
+            concat_reset(this, pipeline as This);
+            continue;
+        }
+        if let Op::Phase(id) = *op {
+            phase.phase(id);
+            continue;
+        }
+        if let Op::Views { start, len } = *op {
+            crate::descriptor::keep_views(Some(ops.views(start, len)));
+            views = true;
+            continue;
+        }
+        run(this, op, ops);
+        if std::mem::take(&mut views) {
+            crate::descriptor::keep_views(None);
+        }
+    }
+    crate::descriptor::keep_views(None);
+    drop(phase);
+    RECORDS.set(before);
+}
+
 impl Job {
     fn new(list: usize, ops: Ops, trace: Option<Traced>) -> Job {
         Job {
@@ -590,6 +701,36 @@ impl Job {
                 *on.kept_pages.lock().unwrap_or_else(|e| e.into_inner()) = pages;
             }
         }
+    }
+
+    /// Marks a job finished and returns its vectors/pages after its stream was concatenated onto
+    /// another list (`host_src` supplies the trace host id, usually the merged leader).
+    fn finish_concat(&self, by: u8, host_src: This, started_ts: u64) {
+        if let Some(t) = &self.trace {
+            t.by.store(by, Relaxed);
+            t.started.store(started_ts, Relaxed);
+            if !host_src.is_null() {
+                t.host.store(crate::list::host_id_recorded(host_src), Relaxed);
+            }
+            t.finished.store(crate::timeline::now(), Relaxed);
+        }
+        // SAFETY: this thread claimed the job from `QUEUED` -> `RUNNING`.
+        let mut ops = std::mem::take(unsafe { &mut *self.ops.get() });
+        ops.clear();
+        // SAFETY: this thread claimed the job, as above.
+        let mut pages = std::mem::take(unsafe { &mut *self.pages.get() });
+        pages.reset();
+        if self.list != 0 {
+            let on = on_of(self.list as This);
+            *on.kept.lock().unwrap_or_else(|e| e.into_inner()) = ops;
+            if !pages.is_bare() {
+                *on.kept_pages.lock().unwrap_or_else(|e| e.into_inner()) = pages;
+            }
+            on.pending.store(false, Release);
+        }
+        self.state.store(DONE, Release);
+        *self.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.told.notify_all();
     }
 
     /// Returns once the stream is recorded: by this thread if none has begun it. `before_wait`
@@ -794,6 +935,77 @@ pub(crate) fn sending() {
     }
 }
 
+/// Checks whether `this` has an unclaimed `QUEUED`, concat-eligible thin job.
+fn queued_concat_candidate(lists: &[This], this: This, require_reset: bool) -> Option<Arc<Job>> {
+    if this.is_null() || !can_concat_close(this) {
+        return None;
+    }
+    let on = on_of(this);
+    if !on.pending() {
+        return None;
+    }
+    // Never merge a list submitted more than once in the same ExecuteCommandLists call.
+    if lists.iter().filter(|&&t| t == this).count() != 1 {
+        return None;
+    }
+    let job = on.job.lock().unwrap_or_else(|e| e.into_inner()).clone()?;
+    if job.state_now() != QUEUED {
+        return None;
+    }
+    // SAFETY: job is still `QUEUED` and we read ops immutably before attempting CAS.
+    let ops = unsafe { &*job.ops.get() };
+    if (require_reset && !ops.starts_with_reset()) || !ops.concat_eligible() {
+        return None;
+    }
+    if !concat_eligible(this) {
+        return None;
+    }
+    Some(job)
+}
+
+/// Concatenates a run of `group.len() >= 2` claimed jobs into `group[0].0`'s host list.
+fn run_concat_group(group: &[(This, Arc<Job>)]) {
+    let target = group[0].0;
+    let started_ts = crate::timeline::now();
+    // Hold `RECORDS == target` across the whole merged recording, including `concat_close`,
+    // so `list::close -> host_list(target)` never tries to `settle` its own running job.
+    let before = RECORDS.replace(target as usize);
+    // SAFETY: all jobs in `group` were exclusively claimed (`QUEUED` -> `RUNNING`) by this thread.
+    let ops0 = unsafe { &*group[0].1.ops.get() };
+    COUNTS[SHARED].fetch_add(1, Relaxed);
+    COUNTS[SHARED_OPS].fetch_add(ops0.len() as u64, Relaxed);
+    run_ops_slice(target, ops0, false);
+    let mut merged = 1usize;
+    while merged < group.len() {
+        if concat_has_side_effects(target) {
+            break;
+        }
+        let next_job = &group[merged].1;
+        // SAFETY: claimed exclusively by this thread.
+        let next_ops = unsafe { &*next_job.ops.get() };
+        COUNTS[SHARED].fetch_add(1, Relaxed);
+        COUNTS[SHARED_OPS].fetch_add(next_ops.len() as u64, Relaxed);
+        crate::tablefill::forget_note();
+        run_ops_slice(target, next_ops, true);
+        merged += 1;
+    }
+    concat_close(target);
+    RECORDS.set(before);
+    crate::tablefill::forget_note();
+    for (_, job) in &group[..merged] {
+        job.finish_concat(BY_SETTLE, target, started_ts);
+        job_row(job);
+    }
+    // Any tail jobs that could not merge after a runtime side effect still run independently.
+    for (_, job) in &group[merged..] {
+        let ops = unsafe { &*job.ops.get() };
+        COUNTS[SHARED].fetch_add(1, Relaxed);
+        COUNTS[SHARED_OPS].fetch_add(ops.len() as u64, Relaxed);
+        job.run(BY_SETTLE);
+        job_row(job);
+    }
+}
+
 /// [`settle_all`]'s work: each list is settled in order.
 fn settle_lists(lists: &[This], call: u64, entry: u64) {
     if call != 0 {
@@ -804,18 +1016,70 @@ fn settle_lists(lists: &[This], call: u64, entry: u64) {
         return;
     }
     let help = help_first();
-    for (i, &this) in lists.iter().enumerate() {
+    let concat = crate::perf_flags::opt_list_concat();
+    let max_concat_ops = small_threshold().max(128).saturating_mul(8);
+    let mut i = 0usize;
+    while i < lists.len() {
+        let this = lists[i];
         if this.is_null() {
+            i += 1;
             continue;
         }
         let on = on_of(this);
         if on.pending() {
+            if concat
+                && let Some(job0) = queued_concat_candidate(lists, this, false)
+            {
+                let kind0 = concat_kind(this);
+                if let Some(next_this) = lists.get(i + 1).copied()
+                    && !next_this.is_null()
+                    && concat_kind(next_this) == kind0
+                    && queued_concat_candidate(lists, next_this, true).is_some()
+                    && job0.state.compare_exchange(QUEUED, RUNNING, AcqRel, Acquire).is_ok()
+                {
+                    let mut total_ops = unsafe { &*job0.ops.get() }.len();
+                    let mut group = vec![(this, job0)];
+                    let mut j = i + 1;
+                    while j < lists.len() && group.len() < 16 {
+                        let cand = lists[j];
+                        if cand.is_null() || concat_kind(cand) != kind0 {
+                            break;
+                        }
+                        let Some(cand_job) = queued_concat_candidate(lists, cand, true) else {
+                            break;
+                        };
+                        let cand_len = unsafe { &*cand_job.ops.get() }.len();
+                        if total_ops + cand_len > max_concat_ops {
+                            break;
+                        }
+                        if cand_job.state.compare_exchange(QUEUED, RUNNING, AcqRel, Acquire).is_err() {
+                            break;
+                        }
+                        total_ops += cand_len;
+                        group.push((cand, cand_job));
+                        j += 1;
+                    }
+                    if group.len() >= 2 {
+                        run_concat_group(&group);
+                    } else {
+                        let (_, job) = group.pop().expect("non-empty group");
+                        let calls = unsafe { &*job.ops.get() }.len();
+                        COUNTS[SHARED].fetch_add(1, Relaxed);
+                        COUNTS[SHARED_OPS].fetch_add(calls as u64, Relaxed);
+                        job.run(BY_SETTLE);
+                        job_row(&job);
+                    }
+                    i += j - i;
+                    continue;
+                }
+            }
             if help {
                 settle_with(this, on, &mut || help_queued(lists[i + 1..].iter().copied()));
             } else {
                 settle(this, on);
             }
         }
+        i += 1;
     }
 }
 
@@ -1322,9 +1586,18 @@ fn close(this: This, share: bool) -> i32 {
     *on.job.lock().unwrap_or_else(|e| e.into_inner()) = Some(job.clone());
     on.recording.store(false, Relaxed);
     let pool = pool();
+    // SAFETY: `job` has not been made visible to workers yet.
+    let concat_ready = crate::perf_flags::opt_list_concat()
+        && can_concat_close(this)
+        && share
+        && calls < small_threshold()
+        && unsafe { &*job.ops.get() }.concat_eligible();
+    if concat_ready {
+        return 0;
+    }
     if !share {
         ROOM.add();
-    } else if calls < SMALL || !ROOM.take(workers()) {
+    } else if calls < small_threshold() || !ROOM.take(queue_limit()) {
         // (Nobody else has it: a list is submitted after its close returns.)
         if job.state.compare_exchange(QUEUED, RUNNING, AcqRel, Acquire).is_ok() {
             COUNTS[SHARED].fetch_add(1, Relaxed);
@@ -1690,5 +1963,21 @@ mod tests {
         assert_eq!(at_of(None, true, true), AT_UNDER_WAY);
         q.state.store(DONE, Release);
         assert_eq!(at_of(Some(q.state_now()), false, true), AT_DONE);
+    }
+
+    #[test]
+    fn worker_small_and_queue_limit_parsers_respect_defaults_and_bounds() {
+        assert_eq!(parse_workers(None, 16), 6);
+        assert_eq!(parse_workers(None, 8), 2);
+        assert_eq!(parse_workers(Some("12"), 16), 8);
+        assert_eq!(parse_workers(Some("0"), 16), 1);
+
+        assert_eq!(parse_small(None), 128);
+        assert_eq!(parse_small(Some("off")), 0);
+        assert_eq!(parse_small(Some("64")), 64);
+
+        assert_eq!(parse_queue_limit(None, 6), 12);
+        assert_eq!(parse_queue_limit(Some("0"), 6), 1);
+        assert_eq!(parse_queue_limit(Some("200"), 6), 64);
     }
 }

@@ -4419,6 +4419,12 @@ impl Sent {
         (had.kind, had.value) = (kind as u8, value);
         self.same = false;
         add(if table { N::RootTables } else { N::RootViews }, 1);
+        // When gathering a mesh batch, `flush_mesh_items` replays every argument
+        // onto the command list; emitting it now only wastes driver calls and
+        // command-buffer space.
+        if GATHERING.get() {
+            return;
+        }
         let l = &list.list();
         let call = match kind {
             Arg::Srv => crate::drawcalls::Call::RootSrv,
@@ -4462,6 +4468,9 @@ impl Sent {
         had.words.extend_from_slice(values);
         self.same = false;
         add(N::RootConstants, 1);
+        if GATHERING.get() {
+            return;
+        }
         // SAFETY: the caller's.
         crate::drawcalls::timed(crate::drawcalls::Call::RootConstants, || unsafe {
             set_constants(&list.list(), compute, param, values, span)
@@ -4488,6 +4497,72 @@ impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
         self.clear();
         self.pipeline = pipeline as usize;
+    }
+
+    /// Resets title-side bindings to D3D12's initial list state so a second thin
+    /// command list can continue recording onto this still-open host list without
+    /// releasing live descriptor slots or cached host state. Upload-block pointer
+    /// ranges are cleared so stale CPU allocations cannot leak across `Op::Reset`,
+    /// while bytes already copied to scratch remain alive on the `HostList`.
+    pub(crate) fn reset_for_concat(&mut self, list: &HostList, pipeline: This) {
+        let l = list.list();
+        // SAFETY: `list` is an open graphics command list whose host bindings persist across the
+        // logical reset; restore D3D12 defaults where the title did not explicitly re-set them.
+        unsafe {
+            if self.blend.is_some() {
+                l.OMSetBlendFactor(Some(&[0.0; 4]));
+            }
+            if self.stencil.is_some() || self.stencil_batched.is_some() {
+                l.OMSetStencilRef(0);
+            }
+        }
+        self.reset_concat_state(pipeline);
+    }
+
+    fn reset_concat_state(&mut self, pipeline: This) {
+        use crate::host::Reuse;
+        self.direct.clear();
+        self.shade.clear();
+        self.deferred.clear();
+        self.deferred_heaps = [0; 2];
+        self.table_slots.iter_mut().flatten().for_each(SlotTable::reuse_lists);
+        self.heap_tables = Default::default();
+        self.upload_blocks.reuse();
+        self.input_copies.clear();
+        self.pipeline = pipeline as usize;
+        self.heaps = [0; 2];
+        self.graphics.reuse();
+        self.compute.reuse();
+        self.vertex = [VertexView::default(); 32];
+        self.index = IndexView::default();
+        self.targets.reuse();
+        self.depth = 0;
+        self.targets_key = 0;
+        self.depth_state = 0;
+        self.targets_noted = None;
+        self.topology = 0;
+        self.topology_set = false;
+        self.target_handles.reuse();
+        self.depth_handle = 0;
+        self.targets_set = false;
+        self.target_views.reuse();
+        self.depth_view = None;
+        self.viewports.reuse();
+        self.scissors.reuse();
+        self.blend = None;
+        self.stencil = None;
+        self.stencil_batched = None;
+        self.depth_bounds = None;
+        self.quad_mask = None;
+        self.quad_classed = None;
+        self.quad_bits = 0;
+        #[cfg(feature = "diagnostics")]
+        {
+            self.quad_unused = false;
+            self.views.reuse();
+        }
+        self.input_vertex = None;
+        self.input_index = None;
     }
 
     /// What dropping it and taking `State::default()` did, keeping the
@@ -5681,14 +5756,16 @@ impl State {
         }
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
-            // SAFETY: an open list and a live root signature.
-            crate::drawcalls::timed(crate::drawcalls::Call::SetRootSignature, || unsafe {
-                if compute {
-                    l.SetComputeRootSignature(&p.root);
-                } else {
-                    l.SetGraphicsRootSignature(&p.root);
-                }
-            });
+            if !GATHERING.get() {
+                // SAFETY: an open list and a live root signature.
+                crate::drawcalls::timed(crate::drawcalls::Call::SetRootSignature, || unsafe {
+                    if compute {
+                        l.SetComputeRootSignature(&p.root);
+                    } else {
+                        l.SetGraphicsRootSignature(&p.root);
+                    }
+                });
+            }
             head_same = false;
             self.host_roots[usize::from(compute)] = root;
             self.sent.begin(compute);
@@ -8170,8 +8247,16 @@ impl State {
         } else {
             self.bind_mesh_records(list, p, r, &mut laps)
         };
-        GATHERING.set(false);
+        let gathered = GATHERING.replace(false);
         if !bound {
+            if gathered {
+                // Skipped root emissions during gather: invalidate host shadow
+                // so the non-batched fallback re-emits everything.
+                self.host_pipeline = Bound::default();
+                self.host_roots = [0, 0];
+                self.sent.begin(false);
+                self.sent.begin(true);
+            }
             return false;
         }
         crate::meshsteps::lap(crate::meshsteps::Step::D_BIND);
@@ -8223,10 +8308,7 @@ impl State {
             crate::meshsteps::skip();
         }
         crate::meshsteps::phase(1);
-        list.keep(&r.cs.pso);
-        list.keep(&r.cs.root);
-        list.keep(&p.pso);
-        list.keep(&p.root);
+        // `bind()` already called `keep_pair` for both `r.cs` and `p` pipelines/roots.
         list.keep(src.0);
         if let Some((b, _)) = count {
             list.keep(b);
@@ -8313,7 +8395,9 @@ impl State {
         // has the room it asks for.)
         let again = (items.len() > 1 || !wait) && crate::meshrecords::again_now();
         if wait {
-            self.records_pair = crate::indirect::Pair::next(halves && crate::meshrecords::early_now());
+            self.records_pair = crate::indirect::Pair::next(
+                halves && crate::meshrecords::early_now() && crate::meshrecords::batch_size() <= crate::indirect::MOST_OWN,
+            );
             // Wait for earlier users of the records (or after the clamps, `early_now`).
             if !self.records_pair.early {
                 crate::meshrecords::before_batch(list, buffer);
@@ -8345,9 +8429,8 @@ impl State {
             crate::meshrecords::clamped_early(list, buffer, wait);
             lap(Step::F_WAIT);
         } else {
-            crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
+            crate::meshrecords::clamp_after_merged(list);
             lap(Step::F_WAIT);
-            crate::meshrecords::clamp_to_records(list);
         }
         let plain = (crate::meshrecords::plain_signature(false), crate::meshrecords::plain_signature(true));
         let skip_binds = skip_binds();
@@ -8360,6 +8443,7 @@ impl State {
             let mut root = 0usize;
             let mut prev: Option<&DeferredMesh> = None;
             let mut prev_sig = 0usize;
+            let mut last_records_cs: Option<u32> = None;
             // The signature of the item before is the item's own when the key is the same
             // (`crate::recordshortcuts`); kept for this loop of this flush only.
             let mut sigs = crate::recordshortcuts::Reuse::new(shortcuts);
@@ -8374,10 +8458,14 @@ impl State {
                     if !same_root {
                         l.SetComputeRootSignature(&it.cs.1);
                         root = it.cs.1.as_raw() as usize;
+                        last_records_cs = None;
                     }
                     let prior = prev.filter(|_| skip_binds);
                     replay_args(l, true, &it.compute_args, Some(it.records_cs), prior.filter(|_| same_root).map(|p| before(p, true)));
-                    l.SetComputeRootUnorderedAccessView(it.records_cs, buffer.gpu);
+                    if !skip_binds || last_records_cs != Some(it.records_cs) {
+                        l.SetComputeRootUnorderedAccessView(it.records_cs, buffer.gpu);
+                        last_records_cs = Some(it.records_cs);
+                    }
                     l.SetComputeRootUnorderedAccessView(place, gpu);
                     if let Some((param, dword)) = it.base {
                         l.SetComputeRoot32BitConstant(param, 0, dword);
@@ -8391,6 +8479,7 @@ impl State {
                     prev = Some(it);
                     continue;
                 }
+                last_records_cs = None;
                 let key = (it.cs.1.as_raw() as usize, it.records_cs, false);
                 let Some(signature) = sigs.get(key, || crate::meshrecords::batch_signature(&it.cs.1, it.records_cs, false)) else {
                     continue;
@@ -8437,6 +8526,7 @@ impl State {
             let mut root = 0usize;
             let mut prev: Option<&DeferredMesh> = None;
             let mut prev_sig = 0usize;
+            let mut last_records_vs: Option<u32> = None;
             let mut sigs = crate::recordshortcuts::Reuse::new(shortcuts);
             for (k, (it, a)) in items.iter().zip(args).enumerate() {
                 let (Some((res, at, _)), Some((pso, rs)), Some(param)) = (a, &it.draw, it.records_vs) else {
@@ -8459,10 +8549,14 @@ impl State {
                     if !same_root {
                         l.SetGraphicsRootSignature(rs);
                         root = rs.as_raw() as usize;
+                        last_records_vs = None;
                     }
                     let prior = prev.filter(|_| skip_binds);
                     replay_args(l, false, &it.graphics_args, Some(param), prior.filter(|_| same_root).map(|p| before(p, false)));
-                    l.SetGraphicsRootUnorderedAccessView(param, buffer.gpu);
+                    if !skip_binds || last_records_vs != Some(param) {
+                        l.SetGraphicsRootUnorderedAccessView(param, buffer.gpu);
+                        last_records_vs = Some(param);
+                    }
                     l.SetGraphicsRootUnorderedAccessView(place, gpu);
                     it.set_draw_pipeline(list, pso, prior);
                     mesh_zone(list, it, true);
@@ -8471,6 +8565,7 @@ impl State {
                     prev = Some(it);
                     continue;
                 }
+                last_records_vs = None;
                 let key = (rs.as_raw() as usize, param, true);
                 let Some(signature) = sigs.get(key, || crate::meshrecords::batch_signature(rs, param, true)) else {
                     continue;
@@ -8502,9 +8597,149 @@ impl State {
         }
         if again {
             crate::cardzones::own(list, "layer: mesh records batch, what had no room");
-            for (k, (it, a)) in items.iter().zip(args).enumerate() {
-                let Some((res, _, at)) = a else { continue };
-                self.run_again(list, buffer, it, (res, *at), crate::indirect::mesh_place(Some(places_from + k)), &plain);
+            if !room.again_chunks.is_empty() {
+                let again_places_from = places_from + crate::indirect::again_place_delta(pair.early);
+                for range in &room.again_chunks {
+                    let any = range.clone().any(|k| args[k].is_some());
+                    if !any {
+                        continue;
+                    }
+                    crate::meshrecords::before_compute(list, buffer, true, None);
+                    // SAFETY: an open list; the pipelines, root signatures, and arguments are held by the items
+                    // and scratch as in the main batch above.
+                    unsafe {
+                        let mut root = 0usize;
+                        let mut prev: Option<&DeferredMesh> = None;
+                        let mut last_records_cs: Option<u32> = None;
+                        let mut sigs = crate::recordshortcuts::Reuse::new(shortcuts);
+                        for k in range.clone() {
+                            let Some((res, _, at)) = args[k].as_ref() else { continue };
+                            let it = &items[k];
+                            if let (Some(place), Some(signature), Some(gpu)) = (
+                                it.place_cs,
+                                plain.0.as_ref(),
+                                crate::indirect::mesh_place(Some(again_places_from + k)),
+                            ) {
+                                let same_root = it.cs.1.as_raw() as usize == root;
+                                if !same_root {
+                                    l.SetComputeRootSignature(&it.cs.1);
+                                    root = it.cs.1.as_raw() as usize;
+                                    last_records_cs = None;
+                                }
+                                let prior = prev.filter(|_| skip_binds);
+                                replay_args(l, true, &it.compute_args, Some(it.records_cs), prior.filter(|_| same_root).map(|p| before(p, true)));
+                                if !skip_binds || last_records_cs != Some(it.records_cs) {
+                                    l.SetComputeRootUnorderedAccessView(it.records_cs, buffer.gpu);
+                                    last_records_cs = Some(it.records_cs);
+                                }
+                                l.SetComputeRootUnorderedAccessView(place, gpu);
+                                if let Some((param, dword)) = it.base {
+                                    l.SetComputeRoot32BitConstant(param, 0, dword);
+                                }
+                                if !prior.is_some_and(|p| p.cs.0.as_raw() == it.cs.0.as_raw()) {
+                                    it.first[0].run(|| l.SetPipelineState(&it.cs.0));
+                                }
+                                mesh_zone(list, it, false);
+                                note_batched(list, it, "compute, again");
+                                l.ExecuteIndirect(signature, 1, res, *at + crate::indirect::BATCH_DISPATCH_WORDS_AT, None, 0);
+                                prev = Some(it);
+                                continue;
+                            }
+                            last_records_cs = None;
+                            let key = (it.cs.1.as_raw() as usize, it.records_cs, false);
+                            let Some(signature) = sigs.get(key, || crate::meshrecords::batch_signature(&it.cs.1, it.records_cs, false)) else {
+                                continue;
+                            };
+                            let same_root = it.cs.1.as_raw() as usize == root;
+                            if !same_root {
+                                l.SetComputeRootSignature(&it.cs.1);
+                                root = it.cs.1.as_raw() as usize;
+                            }
+                            let prior = prev.filter(|_| skip_binds);
+                            replay_args(l, true, &it.compute_args, Some(it.records_cs), prior.filter(|_| same_root).map(|p| before(p, true)));
+                            if let Some((param, dword)) = it.base {
+                                l.SetComputeRoot32BitConstant(param, 0, dword);
+                            }
+                            if !prior.is_some_and(|p| p.cs.0.as_raw() == it.cs.0.as_raw()) {
+                                it.first[0].run(|| l.SetPipelineState(&it.cs.0));
+                            }
+                            mesh_zone(list, it, false);
+                            note_batched(list, it, "compute, again");
+                            l.ExecuteIndirect(signature, 1, res, *at, None, 0);
+                            prev = Some(it);
+                        }
+                    }
+                    crate::meshrecords::after_compute(list, buffer, None);
+                    // SAFETY: as above.
+                    unsafe {
+                        let mut root = 0usize;
+                        let mut prev: Option<&DeferredMesh> = None;
+                        let mut last_records_vs: Option<u32> = None;
+                        let mut sigs = crate::recordshortcuts::Reuse::new(shortcuts);
+                        for k in range.clone() {
+                            let (Some((res, _, at)), Some((pso, rs)), Some(param)) =
+                                (args[k].as_ref(), &items[k].draw, items[k].records_vs)
+                            else {
+                                continue;
+                            };
+                            let it = &items[k];
+                            if let Some(reference) = it.stencil
+                                && self.stencil_batched != Some(reference)
+                            {
+                                crate::draw::stencil_ref(list, reference);
+                                self.stencil_batched = Some(reference);
+                            }
+                            if let (Some(_), Some(place), Some(signature), Some(gpu)) = (
+                                it.place_cs,
+                                it.place_vs,
+                                plain.1.as_ref(),
+                                crate::indirect::mesh_place(Some(again_places_from + k)),
+                            ) {
+                                let same_root = rs.as_raw() as usize == root;
+                                if !same_root {
+                                    l.SetGraphicsRootSignature(rs);
+                                    root = rs.as_raw() as usize;
+                                    last_records_vs = None;
+                                }
+                                let prior = prev.filter(|_| skip_binds);
+                                replay_args(l, false, &it.graphics_args, Some(param), prior.filter(|_| same_root).map(|p| before(p, false)));
+                                if !skip_binds || last_records_vs != Some(param) {
+                                    l.SetGraphicsRootUnorderedAccessView(param, buffer.gpu);
+                                    last_records_vs = Some(param);
+                                }
+                                l.SetGraphicsRootUnorderedAccessView(place, gpu);
+                                it.set_draw_pipeline(list, pso, prior);
+                                mesh_zone(list, it, true);
+                                note_batched(list, it, "draw, again");
+                                l.ExecuteIndirect(signature, 1, res, *at + crate::indirect::BATCH_DRAW_WORDS_AT, None, 0);
+                                prev = Some(it);
+                                continue;
+                            }
+                            last_records_vs = None;
+                            let key = (rs.as_raw() as usize, param, true);
+                            let Some(signature) = sigs.get(key, || crate::meshrecords::batch_signature(rs, param, true)) else {
+                                continue;
+                            };
+                            let same_root = rs.as_raw() as usize == root;
+                            if !same_root {
+                                l.SetGraphicsRootSignature(rs);
+                                root = rs.as_raw() as usize;
+                            }
+                            let prior = prev.filter(|_| skip_binds);
+                            replay_args(l, false, &it.graphics_args, Some(param), prior.filter(|_| same_root).map(|p| before(p, false)));
+                            it.set_draw_pipeline(list, pso, prior);
+                            mesh_zone(list, it, true);
+                            note_batched(list, it, "draw, again");
+                            l.ExecuteIndirect(signature, 1, res, *at + crate::indirect::BATCH_DRAW_AT, None, 0);
+                            prev = Some(it);
+                        }
+                    }
+                }
+            } else {
+                for (k, (it, a)) in items.iter().zip(args).enumerate() {
+                    let Some((res, _, at)) = a else { continue };
+                    self.run_again(list, buffer, it, (res, *at), crate::indirect::mesh_place(Some(places_from + k)), &plain);
+                }
             }
             // (their records are at the buffer's start: the next batch waits)
             self.records_halves.2 = false;
@@ -12490,6 +12725,37 @@ mod fixed_state_tests {
         assert!(state.cache_blend_factor(Some(&blend)));
         assert!(state.cache_stencil_ref(0x7F));
         assert!(state.cache_depth_bounds(0.1, 0.9));
+    }
+
+    #[test]
+    fn reset_concat_state_clears_upload_blocks_while_keeping_live_descriptors() {
+        let mut state = State::default();
+        state.upload_block(0x1000, 256);
+        assert!(state.in_upload_block(0x1080));
+
+        state.dynamic.push((0, 1, 2));
+        state.singles = (0x1234, vec![7, 8]);
+        state.list_views.insert((0x1234, 0x5678), 9);
+        state.root_uav_slots.insert((0x1234, 0x2000, 0), (11, None));
+
+        assert!(state.cache_topology(4));
+        assert!(state.cache_blend_factor(Some(&[0.25; 4])));
+        assert!(state.cache_stencil_ref(3));
+
+        state.reset_concat_state(0xCAFE as crate::object::This);
+
+        assert!(!state.in_upload_block(0x1080));
+        assert!(state.upload_blocks.is_empty());
+        assert_eq!(state.dynamic, [(0, 1, 2)]);
+        assert_eq!(state.singles, (0x1234, vec![7, 8]));
+        assert_eq!(state.list_views.get(&(0x1234, 0x5678)), Some(&9));
+        assert!(state.root_uav_slots.contains_key(&(0x1234, 0x2000, 0)));
+        assert_eq!(state.pipeline, 0xCAFE);
+        assert!(state.blend.is_none());
+        assert!(state.stencil.is_none());
+        assert!(state.cache_topology(4));
+
+        state.dynamic.clear();
     }
 
     #[test]

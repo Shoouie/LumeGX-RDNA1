@@ -100,4 +100,20 @@ impl AheadList {
     pub(crate) fn again(&self, list: &ID3D12GraphicsCommandList) {
         self.kept.ops.borrow().iter().for_each(|op| op.record(list));
     }
+
+    /// Unique raw `ID3D12Resource` pointers touched by texture barriers in this list.
+    pub(crate) fn texture_resources(&self) -> Vec<usize> {
+        let mut res = Vec::new();
+        for op in self.kept.ops.borrow().iter() {
+            if let Op::Textures(texs) = op {
+                for t in texs {
+                    let raw = t.resource_raw();
+                    if raw != 0 && !res.contains(&raw) {
+                        res.push(raw);
+                    }
+                }
+            }
+        }
+        res
+    }
 }

@@ -610,28 +610,52 @@ fn in_one_call(list: &crate::host::HostList, globals: &[D3D12_GLOBAL_BARRIER], r
         Offset: 0,
         Size: u64::MAX,
     });
-    let mut groups = vec![D3D12_BARRIER_GROUP {
-        Type: D3D12_BARRIER_TYPE_GLOBAL,
-        NumBarriers: globals.len() as u32,
-        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: globals.as_ptr() },
-    }];
+    let mut groups = [
+        D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: globals.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: globals.as_ptr() },
+        },
+        D3D12_BARRIER_GROUP::default(),
+    ];
+    let mut count = 1usize;
     if let Some(own) = &own {
-        groups.push(D3D12_BARRIER_GROUP {
+        groups[1] = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_BUFFER,
             NumBarriers: 1,
             Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: own },
-        });
+        };
+        count = 2;
     }
     // SAFETY: an open list; the barriers live through the call, the buffer as long as the process.
-    unsafe { list.list7().Barrier(&groups) };
+    unsafe { list.list7().Barrier(&groups[..count]) };
 }
+
+/// Merged post-clamp global barrier: replaces separate `TO_ARGUMENTS` and `TO_PLACES` barriers
+/// (both transition from `COMPUTE_SHADING / UAV`).
+const TO_ARGUMENTS_AND_PLACES: D3D12_GLOBAL_BARRIER = global(
+    [
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        D3D12_BARRIER_SYNC(
+            D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0
+                | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0
+                | D3D12_BARRIER_SYNC_VERTEX_SHADING.0,
+        ),
+    ],
+    [
+        D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        D3D12_BARRIER_ACCESS(
+            D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0,
+        ),
+    ],
+);
 
 /// After the clamps of a batch that did not wait before them ([`early_now`]): what they wrote before
 /// the batch reads it and, with `wait`, the earlier uses of the records' buffer finished before its
 /// passes write there.
 pub(crate) fn clamped_early(list: &crate::host::HostList, r: &Records, wait: bool) {
     let before = D3D12_BARRIER_SYNC_VERTEX_SHADING | D3D12_BARRIER_SYNC_COMPUTE_SHADING;
-    in_one_call(list, &[TO_ARGUMENTS, TO_PLACES], wait.then_some((r, before, D3D12_BARRIER_SYNC_COMPUTE_SHADING)));
+    in_one_call(list, &[TO_ARGUMENTS_AND_PLACES], wait.then_some((r, before, D3D12_BARRIER_SYNC_COMPUTE_SHADING)));
 }
 
 /// After a part's compute pass: its records written before its draw reads them, and `other` (a
@@ -678,7 +702,7 @@ fn batch_for(set: Option<usize>, half: u64) -> usize {
     match set {
         Some(n) => n.min(1024),
         None if half >= HALF => 128,
-        None if half >= HALF_8GB => 64,
+        None if half >= HALF_8GB => 96,
         None => ((half >> 21) as usize).clamp(BATCH_EASY, 128),
     }
 }
@@ -923,6 +947,47 @@ pub(crate) fn clamp_to_records(list: &crate::host::HostList) {
     unsafe { list.list7().Barrier(&[group]) };
 }
 
+/// Whether the post-clamp indirect-argument barrier (`Wait::ClampAfter`) and the
+/// records/place-words barrier ([`clamp_to_records`]) are emitted as one merged
+/// enhanced barrier (`LARP_CLAMP_BARRIER_MERGE`, on unless `0` or `off`).
+pub(crate) fn merge_clamp_barrier() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !std::env::var("LARP_CLAMP_BARRIER_MERGE").is_ok_and(|v| {
+            let v = v.trim();
+            v == "0" || v.eq_ignore_ascii_case("off")
+        });
+        tracing::info!(on, "mesh records: merged post-clamp barrier (LARP_CLAMP_BARRIER_MERGE)");
+        on
+    })
+}
+
+/// Combined post-clamp barrier: replaces back-to-back `Wait::ClampAfter` and
+/// [`clamp_to_records`] with a single `ID3D12GraphicsCommandList7::Barrier` call.
+pub(crate) fn clamp_after_merged(list: &crate::host::HostList) {
+    if !merge_clamp_barrier() {
+        crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
+        clamp_to_records(list);
+        return;
+    }
+    list.noted_barrier();
+    let b = D3D12_GLOBAL_BARRIER {
+        SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        SyncAfter: D3D12_BARRIER_SYNC_EXECUTE_INDIRECT
+            | D3D12_BARRIER_SYNC_COMPUTE_SHADING
+            | D3D12_BARRIER_SYNC_VERTEX_SHADING,
+        AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        AccessAfter: D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+    };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &b },
+    };
+    // SAFETY: an open list.
+    unsafe { list.list7().Barrier(&[group]) };
+}
+
 /// `LARP_MESH_DEPTH_BIND` (on; `0` goes back to two binds): a gathered mesh execution whose draw takes nothing of the
 /// title's (depth only: our vertex shader reads the records, and there is no pixel program) is
 /// bound for its compute pass alone (`crate::draw`, `State::bind_mesh_records_once`). As it was,
@@ -1065,7 +1130,7 @@ mod tests {
         assert_eq!(half_for(Some(128), Gb4), 128 << 20);
         assert_eq!(half_for(Some(64), Larger), 64 << 20);
         assert_eq!(half_for(Some(1), Gb4), 16 << 20);
-        assert_eq!([128 << 20, 96 << 20, 64 << 20, 32 << 20, 16 << 20].map(|h| batch_for(None, h)), [128, 64, 32, 16, 8]);
+        assert_eq!([128 << 20, 96 << 20, 64 << 20, 32 << 20, 16 << 20].map(|h| batch_for(None, h)), [128, 96, 32, 16, 8]);
         assert_eq!(batch_for(None, 1 << 30), 128);
         assert_eq!(batch_for(Some(128), 64 << 20), 128);
         assert_eq!(batch_for(Some(0), 64 << 20), 0);

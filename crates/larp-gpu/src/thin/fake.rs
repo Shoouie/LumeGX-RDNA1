@@ -5,6 +5,7 @@
 //! thread-carried state its call takes (the fill note, the root view size, the view slots).
 
 use super::*;
+use std::sync::atomic::AtomicU32;
 use std::sync::mpsc;
 use std::thread::ThreadId;
 
@@ -20,6 +21,9 @@ pub(super) struct Fake {
     phases: Mutex<Vec<Option<u32>>>,
     /// Four view slots of 128 bytes; a record's resource at +8.
     slots: *mut [[u64; 16]; 4],
+    concat_test: AtomicBool,
+    kind: AtomicU32,
+    side_effects: AtomicBool,
 }
 
 // SAFETY: `slots` is written by the list's producer alone, between its calls.
@@ -47,6 +51,8 @@ pub(super) enum Rec {
     },
     DepthBounds(u32, u32),
     Reset(u64, u64),
+    ConcatReset(u64),
+    ConcatClose,
     Upload(u64, u64),
     /// A test's own mark, by the producer, at a look at the host side.
     Mark(u64),
@@ -68,10 +74,52 @@ fn fake(paged: bool) -> &'static Fake {
         by: Mutex::new(Vec::new()),
         phases: Mutex::new(Vec::new()),
         slots: Box::into_raw(Box::new([[0u64; 16]; 4])),
+        concat_test: AtomicBool::new(false),
+        kind: AtomicU32::new(0),
+        side_effects: AtomicBool::new(false),
     }));
     *f.on.test_mode.lock().unwrap() = Some(paged);
     FAKES.lock().unwrap().push(f as *const Fake as usize);
     f
+}
+
+pub(super) fn concat_kind(this: This) -> u32 {
+    // SAFETY: a test list (`testing`).
+    unsafe { &*(this as *const Fake) }.kind.load(Relaxed)
+}
+
+pub(super) fn concat_eligible(this: This) -> bool {
+    // SAFETY: a test list (`testing`).
+    unsafe { &*(this as *const Fake) }.concat_test.load(Relaxed)
+}
+
+pub(super) fn concat_has_side_effects(this: This) -> bool {
+    // SAFETY: a test list (`testing`).
+    unsafe { &*(this as *const Fake) }.side_effects.load(Relaxed)
+}
+
+pub(super) fn concat_reset(this: This, pipeline: This) {
+    // Mirrors `list::concat_reset -> with_state -> host_list`, which calls `thin::settle`
+    // if `pending()` and `RECORDS.get() != this`.
+    let on = on_of(this);
+    if on.pending() {
+        super::settle(this, on);
+    }
+    // SAFETY: a test list (`testing`).
+    let f = unsafe { &*(this as *const Fake) };
+    f.recs.lock().unwrap().push(Rec::ConcatReset(pipeline as u64));
+}
+
+pub(super) fn concat_close(this: This) {
+    // Mirrors `list::concat_close -> close -> host_list`, which deadlocks if `RECORDS` is not
+    // still held on `this` while `on.pending()` is true.
+    let on = on_of(this);
+    if on.pending() {
+        super::settle(this, on);
+    }
+    // SAFETY: a test list (`testing`).
+    let f = unsafe { &*(this as *const Fake) };
+    f.recs.lock().unwrap().push(Rec::ConcatClose);
 }
 
 impl Fake {
@@ -818,4 +866,75 @@ fn lists_record_into_host_lists_on_the_card_beside_their_producers() {
         assert!(!host.checked().1, "paged {paged}: device removed");
         assert_eq!(host.log_messages(), None, "paged {paged}: debug layer error");
     }
+}
+
+#[test]
+fn small_eligible_lists_concatenate_without_deadlock_and_respect_boundaries() {
+    let f0 = fake(false);
+    let f1 = fake(false);
+    let f2 = fake(false);
+    let f3 = fake(false);
+    let f4 = fake(false);
+    for f in [f0, f1, f2, f3, f4] {
+        f.concat_test.store(true, Relaxed);
+    }
+    f3.kind.store(2, Relaxed); // Compute list breaks graphics concat run.
+
+    let t = crate::list::thin_functions();
+    type Reset = extern "system" fn(This, This, This, u32) -> i32;
+    type Close = extern "system" fn(This) -> i32;
+    type Draw = extern "system" fn(This, u32, u32, u32, u32);
+    type DepthBounds = extern "system" fn(This, f32, f32);
+    // SAFETY: real method signatures of the thin table.
+    let reset: Reset = unsafe { std::mem::transmute(t[RESET]) };
+    let close_fn: Close = unsafe { std::mem::transmute(t[CLOSE]) };
+    let draw: Draw = unsafe { std::mem::transmute(t[12]) };
+    let depth_bounds: DepthBounds = unsafe { std::mem::transmute(t[DEPTH_BOUNDS]) };
+
+    let alloc = 1usize as This;
+    for (idx, f) in [f0, f1, f2, f3].iter().enumerate() {
+        reset(f.this(), alloc, (0x100 + idx) as This, 0);
+        draw(f.this(), 3 + idx as u32, 1, 0, 0);
+        assert_eq!(close_fn(f.this()), 0);
+    }
+    // f4 has DepthBounds, so it is ineligible for concatenation.
+    reset(f4.this(), alloc, 0x200 as This, 0);
+    depth_bounds(f4.this(), 0.1, 0.9);
+    draw(f4.this(), 9, 1, 0, 0);
+    assert_eq!(close_fn(f4.this()), 0);
+
+    // f0, f1, f2 should remain QUEUED until settle_lists concatenates them; f3 has different
+    // kind (2), and f4 is ineligible.
+    settle_lists(&[f0.this(), f1.this(), f2.this(), f3.this(), f4.this()], 0, 0);
+    for f in [f0, f1, f2, f3, f4] {
+        assert!(!on_of(f.this()).pending());
+    }
+    let recs0 = f0.recs();
+    assert!(recs0.iter().any(|r| matches!(r, Rec::Reset(1, 0x100))));
+    assert!(recs0.iter().any(|r| matches!(r, Rec::ConcatReset(0x101))));
+    assert!(recs0.iter().any(|r| matches!(r, Rec::ConcatReset(0x102))));
+    assert_eq!(recs0.last(), Some(&Rec::ConcatClose));
+    assert!(recs0.iter().any(|r| matches!(r, Rec::Call { slot: 12, args, .. } if args[0] == 3)));
+    assert!(recs0.iter().any(|r| matches!(r, Rec::Call { slot: 12, args, .. } if args[0] == 4)));
+    assert!(recs0.iter().any(|r| matches!(r, Rec::Call { slot: 12, args, .. } if args[0] == 5)));
+    assert!(f1.recs().is_empty());
+    assert!(f2.recs().is_empty());
+    // f3 (kind 2) and f4 (DepthBounds) ran independently.
+    assert!(f3.recs().iter().any(|r| matches!(r, Rec::Call { slot: 12, args, .. } if args[0] == 6)));
+    assert!(f4.recs().iter().any(|r| matches!(r, Rec::DepthBounds(..))));
+
+    // Submitting a list twice in one call must NOT concatenate it.
+    let g0 = fake(false);
+    let g1 = fake(false);
+    g0.concat_test.store(true, Relaxed);
+    g1.concat_test.store(true, Relaxed);
+    reset(g0.this(), alloc, 0x300 as This, 0);
+    draw(g0.this(), 10, 1, 0, 0);
+    close_fn(g0.this());
+    reset(g1.this(), alloc, 0x301 as This, 0);
+    draw(g1.this(), 11, 1, 0, 0);
+    close_fn(g1.this());
+    settle_lists(&[g0.this(), g1.this(), g0.this()], 0, 0);
+    assert!(!g0.recs().iter().any(|r| matches!(r, Rec::ConcatReset(_))));
+    assert!(!g1.recs().is_empty());
 }

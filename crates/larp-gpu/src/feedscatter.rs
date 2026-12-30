@@ -29,6 +29,7 @@
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::core::Interface;
 
 use crate::staging::{Made, Staging};
 
@@ -65,8 +66,9 @@ pub(crate) struct Plan {
 
 /// A run's bytes a group of the program writes at most: a run longer is
 /// cut, at destination offsets on four bytes, so that no two pieces share
-/// a dword.
-const CHUNK: u64 = 1024;
+/// a dword. 4 KiB balances GPU occupancy across all CUs against threadgroup
+/// launch overhead (1 KiB created 23k+ groups/frame; 64 KiB under-utilized CUs).
+const CHUNK: u64 = 4096;
 /// Groups a dispatch takes at most.
 const MOST_GROUPS: usize = 65_535;
 
@@ -161,7 +163,43 @@ uint src_byte(uint s) { return (src[s >> 2] >> ((s & 3) * 8)) & 0xFF; }
 void main(uint3 g : SV_GroupID, uint3 t : SV_GroupThreadID) {
     uint4 r = runs[first + g.x];
     uint d0 = r.x, s0 = r.y, n = r.z;
+    if (n == 0) {
+        return;
+    }
     uint end = d0 + n;
+    // Fast path: dword-aligned destination, source, and length.
+    // Copy 4 dwords per thread per loop step where aligned to 16 bytes for
+    // better memory bandwidth utilization on RDNA 1.
+    if (((d0 | s0 | n) & 3) == 0) {
+        uint d_word = d0 >> 2;
+        uint s_word = s0 >> 2;
+        uint count = n >> 2;
+        if (count >= 256) {
+            uint vec_count = count >> 2;
+            uint d_base = d_word;
+            uint s_base = s_word;
+            for (uint i = t.x; i < vec_count; i += 64) {
+                uint di = d_base + (i << 2);
+                uint si = s_base + (i << 2);
+                uint a = src[si];
+                uint b = src[si + 1];
+                uint c = src[si + 2];
+                uint d = src[si + 3];
+                dst[di] = a;
+                dst[di + 1] = b;
+                dst[di + 2] = c;
+                dst[di + 3] = d;
+            }
+            for (uint r_i = (vec_count << 2) + t.x; r_i < count; r_i += 64) {
+                dst[d_base + r_i] = src[s_base + r_i];
+            }
+        } else {
+            for (uint i = t.x; i < count; i += 64) {
+                dst[d_word + i] = src[s_word + i];
+            }
+        }
+        return;
+    }
     uint last = (end + 3) >> 2;
     for (uint w = (d0 >> 2) + t.x; w < last; w += 64) {
         uint base = w << 2;
@@ -328,6 +366,7 @@ pub(crate) fn prepared(
             sources.iter().map(|s| s.GetGPUVirtualAddress()).collect::<Vec<u64>>(),
         )
     };
+    let dst_res = dst.clone();
     let dispatches = plan.dispatches;
     Some(Box::new(move |list| {
         // SAFETY: an open list; the buffers as above.
@@ -336,7 +375,15 @@ pub(crate) fn prepared(
             list.SetPipelineState(&pipe.pso);
             list.SetComputeRootShaderResourceView(1, table_at);
             list.SetComputeRootUnorderedAccessView(3, dst_at);
-            let uav = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
+            let uav = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        pResource: std::mem::transmute_copy(&dst_res),
+                    }),
+                },
+            };
             let mut source = usize::MAX;
             for d in &dispatches {
                 if d.barrier {
@@ -354,11 +401,165 @@ pub(crate) fn prepared(
     }))
 }
 
-/// `LARP_FEED_SCATTER`, on unless `0`: the fed heap's copies of a send as one pass on
-/// the card ([`prepared`]); off unless `1`.
+/// One coalesced copy of [`DirectPlan`]: `len` bytes from `offset` of
+/// `sources[source]` to `at` of the fed heap's card buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DirectRun {
+    pub(crate) source: usize,
+    pub(crate) offset: u64,
+    pub(crate) at: u64,
+    pub(crate) len: u64,
+}
+
+/// A send's coalesced `CopyBufferRegion` batches for the graphics queue's
+/// `ahead_list` (`LARP_FEED_DIRECT`): no `CHUNK` splitting, no 32-bit offset
+/// cap, no upload table, no compute shader, and no UAV barrier.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct DirectPlan {
+    pub(crate) runs: Vec<DirectRun>,
+    /// Exclusive end index in `runs` for each batch of pairwise-disjoint writes.
+    /// Consecutive batches are separated by a `COPY_DEST -> COPY_DEST` buffer
+    /// barrier on `dst`.
+    pub(crate) batch_ends: Vec<usize>,
+    pub(crate) bytes: u64,
+}
+
+/// Plans coalesced, non-overlapping `CopyBufferRegion` batches for `copies`
+/// in submission order (dropping fully overwritten copies and ordering
+/// partial overlaps across batches via [`crate::host::plan_copy_runs`]).
+pub(crate) fn plan_direct(copies: &[Copy]) -> DirectPlan {
+    let live: Vec<&Copy> = copies.iter().filter(|c| c.len > 0).collect();
+    let mut out = DirectPlan::default();
+    if live.is_empty() {
+        return out;
+    }
+    let (batches, _) = crate::host::plan_copy_runs(live.len(), true, |i| (0, live[i].at, live[i].len));
+    let mut order: Vec<usize> = Vec::new();
+    for batch in batches {
+        if batch.is_empty() {
+            continue;
+        }
+        order.clear();
+        order.extend_from_slice(&batch);
+        order.sort_unstable_by_key(|&i| (live[i].source, live[i].at));
+        let mut cur: Option<DirectRun> = None;
+        for &idx in &order {
+            let c = *live[idx];
+            cur = match cur {
+                Some(p)
+                    if p.source == c.source
+                        && p.at.checked_add(p.len) == Some(c.at)
+                        && p.offset.checked_add(p.len) == Some(c.offset) =>
+                {
+                    Some(DirectRun { len: p.len + c.len, ..p })
+                }
+                Some(p) => {
+                    out.bytes += p.len;
+                    out.runs.push(p);
+                    Some(DirectRun { source: c.source, offset: c.offset, at: c.at, len: c.len })
+                }
+                None => Some(DirectRun { source: c.source, offset: c.offset, at: c.at, len: c.len }),
+            };
+        }
+        if let Some(p) = cur {
+            out.bytes += p.len;
+            out.runs.push(p);
+        }
+        out.batch_ends.push(out.runs.len());
+    }
+    out
+}
+
+/// Returns a recorder that emits `plan`'s coalesced `CopyBufferRegion` calls
+/// directly into an open `DIRECT` `ahead_list` on the graphics queue.
+///
+/// When `plan.batch_ends.len() > 1`, the caller must ensure the target list
+/// implements `ID3D12GraphicsCommandList7` (guaranteed for host `DIRECT` lists
+/// by `enhanced_barriers`).
+pub(crate) fn prepared_direct(
+    dst: &ID3D12Resource,
+    sources: &[&ID3D12Resource],
+    plan: DirectPlan,
+) -> crate::aheadlist::Scatter {
+    if plan.runs.is_empty() {
+        return Box::new(|_| ());
+    }
+    crate::submitwork::add(crate::submitwork::SCATTER_SENDS, 1);
+    crate::submitwork::add(crate::submitwork::SCATTER_RUNS, plan.runs.len() as u64);
+    crate::submitwork::add(crate::submitwork::SCATTER_BYTES, plan.bytes);
+    crate::submitwork::add(crate::submitwork::SCATTER_DISPATCHES, plan.batch_ends.len() as u64);
+    let dst_res = dst.clone();
+    let source_res: Vec<ID3D12Resource> = sources.iter().map(|s| (*s).clone()).collect();
+    let runs = plan.runs;
+    let batch_ends = plan.batch_ends;
+    Box::new(move |list| {
+        // SAFETY: an open direct command list; `dst_res` and `source_res` are
+        // kept alive by this closure until the submission finishes and across
+        // any `aheadlist::again` replay.
+        unsafe {
+            let list7 = if batch_ends.len() > 1 {
+                Some(list.cast::<ID3D12GraphicsCommandList7>().expect("direct ahead_list implements ID3D12GraphicsCommandList7"))
+            } else {
+                None
+            };
+            let mut start = 0usize;
+            for (b, &end) in batch_ends.iter().enumerate() {
+                if b > 0 {
+                    let l7 = list7.as_ref().expect("list7 checked for multi-batch direct copy");
+                    let barrier = D3D12_BUFFER_BARRIER {
+                        SyncBefore: D3D12_BARRIER_SYNC_COPY,
+                        SyncAfter: D3D12_BARRIER_SYNC_COPY,
+                        AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
+                        AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST,
+                        pResource: std::mem::transmute_copy(&dst_res),
+                        Offset: 0,
+                        Size: u64::MAX,
+                    };
+                    let group = D3D12_BARRIER_GROUP {
+                        Type: D3D12_BARRIER_TYPE_BUFFER,
+                        NumBarriers: 1,
+                        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: &barrier },
+                    };
+                    l7.Barrier(&[group]);
+                }
+                for r in &runs[start..end] {
+                    list.CopyBufferRegion(&dst_res, r.at, &source_res[r.source], r.offset, r.len);
+                }
+                start = end;
+            }
+        }
+    })
+}
+
+/// `LARP_FEED_SCATTER`, off unless `1`: opt-in path that puts the fed heap's
+/// copies on the graphics queue's `ahead_list` (direct `CopyBufferRegion` when
+/// [`direct_on`] is true, else [`prepared`] compute scatter). Default is off
+/// (copy queue), which measured fastest on RX 5700 XT without ReBAR because
+/// uploads overlap with the graphics queue (`8.2 ms` vs `11.2 ms` direct vs
+/// `19.9 ms` scatter).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::perf_flags::speed_on("LARP_FEED_SCATTER"))
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_FEED_SCATTER").is_ok_and(|v| v.trim() == "1");
+        if !on {
+            tracing::info!("the fed heap's copies: copy queue (default; set LARP_FEED_SCATTER=1 for graphics queue)");
+        }
+        on
+    })
+}
+
+/// `LARP_FEED_DIRECT`, on unless `0`: when [`on`] is true, record coalesced
+/// `CopyBufferRegion` calls directly on the graphics queue's `ahead_list`
+/// instead of running the compute scatter shader.
+pub(crate) fn direct_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::perf_flags::speed_on("LARP_FEED_DIRECT");
+        if on {
+            tracing::info!("the fed heap's copies: direct CopyBufferRegion on the graphics queue (LARP_FEED_DIRECT)");
+        }
+        on
+    })
 }
 
 #[cfg(test)]

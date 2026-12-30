@@ -445,13 +445,23 @@ pub(crate) struct Layer {
     /// Sent to the graphics queue at once, ahead of its submission's
     /// lists; else among them, on the submission's queue.
     ahead: bool,
+    /// Fused into the graphics submission's `ExecuteCommandLists` instead
+    /// of sent ahead separately: sorted before `run 0`, but lands with the
+    /// unified submission's [`Sending`].
+    fused: bool,
     /// Among them: before the submission's title list of this place in
     /// the order they run (their number: behind all of them). Set by
     /// [`layers_before`].
     at: Option<usize>,
-    /// Sent ahead: how it was sent, a submission of its own. Among the
-    /// submission's lists, it is sent as they are.
+    /// Sent ahead separately: how it was sent, a submission of its own.
+    /// Fused or among the submission's lists, it is sent as they are.
     sent: Sending,
+}
+
+impl Layer {
+    fn sending_for_landing(&self, unified: Sending) -> Sending {
+        if self.ahead && !self.fused { self.sent } else { unified }
+    }
 }
 
 thread_local! {
@@ -486,11 +496,12 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
             };
             let zones = OnList::default();
             zones.marks().stamps = Some(stamps);
-            Layer { list: 0, zones, queue: 0, ahead: false, at: None, sent: Sending::default() }
+            Layer { list: 0, zones, queue: 0, ahead: false, fused: false, at: None, sent: Sending::default() }
         }
     };
     layer.zones.reset();
-    (layer.list, layer.queue, layer.ahead, layer.at) = (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, None);
+    (layer.list, layer.queue, layer.ahead, layer.fused, layer.at) =
+        (list.as_raw() as usize, crate::queues::GRAPHICS, ahead, false, None);
     layer.sent = Sending::default();
     marked(|| list, &layer.zones, name.as_ptr() as u64 | 1, None, Cow::Borrowed(name));
     LAYERS.with(|l| l.borrow_mut().push(layer));
@@ -499,6 +510,18 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
 /// Before `list`, a list of the layer's own that [`layer`] began, is
 /// closed: [`close`] for it.
 pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
+    close_layer(list, false);
+}
+
+/// [`layer_close`] for an `ahead` list fused into the graphics submission's
+/// `ExecuteCommandLists` instead of sent ahead separately: keeps its
+/// position before `run 0`, without recording a separate [`Sending`] before
+/// `behind_copies`.
+pub(crate) fn layer_close_fused(list: &ID3D12GraphicsCommandList) {
+    close_layer(list, true);
+}
+
+fn close_layer(list: &ID3D12GraphicsCommandList, fused: bool) {
     crate::cardmarks::layer_close(list);
     if !on() {
         return;
@@ -507,11 +530,13 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
     LAYERS.with(|layers| {
         if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && x.zones.marks().closed == 0) {
             close_on(|| list, &layer.zones);
-            // (A send ahead goes to its queue right after its close.)
-            if layer.ahead
+            if fused {
+                layer.fused = true;
+            } else if layer.ahead
                 && times()
                 && let Some(host) = crate::host::host()
             {
+                // (A send ahead goes to its queue right after its close.)
                 layer.sent = Sending::now(host, crate::queues::GRAPHICS);
             }
         }
@@ -642,7 +667,7 @@ pub(crate) fn layers_sent(runs: usize, queue: usize, delivery: crate::submitgap:
     layers_before(runs, queue);
     let mut layers = LAYERS.with(|l| std::mem::take(&mut *l.borrow_mut()));
     if crate::submitgap::on() {
-        for layer in layers.iter_mut().filter(|layer| layer.ahead) {
+        for layer in layers.iter_mut().filter(|layer| layer.ahead && !layer.fused) {
             layer.sent.delivery.ahead(delivery, queue);
         }
     }
@@ -673,7 +698,7 @@ pub(crate) fn layers_landed(layers: &mut Vec<Layer>, run: usize, sent: Sending) 
     let n = layers.iter().take_while(|l| l.at.unwrap_or(0) <= run).count();
     let done: Vec<Layer> = layers.drain(..n).collect();
     for layer in &done {
-        landed_on(layer.queue, &layer.zones, if layer.ahead { layer.sent } else { sent }, 0);
+        landed_on(layer.queue, &layer.zones, layer.sending_for_landing(sent), 0);
     }
     SPARE.lock().unwrap_or_else(|e| e.into_inner()).extend(done);
 }
@@ -980,7 +1005,11 @@ const SENT_LATE_MS: u64 = 1;
 /// `late`: [`SENT_LATE_MS`] in the queue's ticks.
 fn between(queue: usize, late: u64, hz: u64) -> Gaps {
     let mut spans = SPANS[queue].lock().unwrap_or_else(|e| e.into_inner());
-    let mut landed = std::mem::take(&mut spans.spans);
+    let landed = std::mem::take(&mut spans.spans);
+    between_on(&mut spans, landed, queue, late, hz)
+}
+
+fn between_on(spans: &mut Spans, mut landed: Vec<Span>, queue: usize, late: u64, hz: u64) -> Gaps {
     landed.sort_unstable_by_key(|s| s.start);
     let mut gaps = Gaps::default();
     for s in landed {
@@ -1227,4 +1256,75 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
 fn a_lost_cards_report_names_the_layers_passes() {
     assert!(reported("layer: screen probes, trace") && reported("layer: ambient fill"));
     assert!(!reported("layer: mesh records batch, draws") && !reported(START));
+}
+
+#[cfg(test)]
+#[test]
+fn fused_ahead_layer_sorts_before_run_zero_and_uses_unified_sending() {
+    let stale_ahead = Sending {
+        submission: 41,
+        clock: 110,
+        behind: 0,
+        delivery: crate::submitgap::Trace::EMPTY,
+    };
+    let unified = Sending {
+        submission: 42,
+        clock: 120,
+        behind: WAIT_COPY,
+        delivery: crate::submitgap::Trace::EMPTY,
+    };
+    let make = |list, ahead, fused, at, sent| Layer {
+        list,
+        zones: OnList::default(),
+        queue: crate::queues::GRAPHICS,
+        ahead,
+        fused,
+        at,
+        sent,
+    };
+    let mut layers = vec![
+        make(1, false, false, Some(0), Sending::default()),
+        make(2, false, false, Some(1), Sending::default()),
+        make(3, true, true, None, stale_ahead),
+    ];
+    layers.sort_by_key(|l| (l.at.unwrap_or(0), !l.ahead));
+    let ordered: Vec<usize> = layers.iter().map(|l| l.list).collect();
+    assert_eq!(ordered, [3, 1, 2]);
+    assert_eq!(layers[0].sending_for_landing(unified).submission, 42);
+    assert_eq!(layers[0].sending_for_landing(unified).behind, WAIT_COPY);
+    assert_eq!(layers[1].sending_for_landing(unified).submission, 42);
+
+    let separate = make(4, true, false, None, stale_ahead);
+    assert_eq!(separate.sending_for_landing(unified).submission, 41);
+    assert_eq!(separate.sending_for_landing(unified).behind, 0);
+
+    let mut spans = Spans {
+        spans: Vec::new(),
+        reach: 100,
+        last: Cow::Borrowed("prior"),
+        submission: 40,
+    };
+    let fused_sent = layers[0].sending_for_landing(unified);
+    let landed = vec![
+        Span {
+            list: 0,
+            start: 200,
+            end: 250,
+            sent: fused_sent,
+            last: Cow::Borrowed("layer: sends ahead of a submission"),
+        },
+        Span {
+            list: 1,
+            start: 260,
+            end: 400,
+            sent: unified,
+            last: Cow::Borrowed("draws: title"),
+        },
+    ];
+    let gaps = between_on(&mut spans, landed, crate::queues::GRAPHICS, 10, 10_000);
+    assert_eq!(gaps.unsent.ticks, 20);
+    assert_eq!(gaps.sent.ticks, 80);
+    assert_eq!(gaps.sent_behind[usize::from(WAIT_COPY)].ticks, 80);
+    assert_eq!(gaps.sent_behind[0].ticks, 0);
+    assert_eq!(gaps.inside.ticks, 10);
 }

@@ -1120,9 +1120,9 @@ fn plan(r: &mut Registry, now: u64, stands: u64, rays: Rays) -> Plan {
 /// (`Host::submit`, under the submission lock): every taken chunk mapped; every chunk idle for
 /// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL or to zeros, its piece going
 /// back once this submission has finished (and an ended buffer with it). Ray tracing's wait longer with [`rays`].
-pub(crate) fn send(host: &crate::host::Host) {
+pub(crate) fn send(host: &crate::host::Host) -> bool {
     if !PENDING.load(Ordering::Acquire) {
-        return;
+        return false;
     }
     let Plan { mut fresh, mut maps, mut unmaps, geometry, geometry_any, back, ended } =
         plan(
@@ -1131,6 +1131,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             idle_us(),
             Rays { stay: rays(host), short: SHORT.load(Ordering::Relaxed), finished: crate::host::submissions().1 },
         );
+    let any_sent = !fresh.is_empty() || !unmaps.is_empty() || !maps.is_empty();
     // The copy queue writes other chunks of the pieces' buffers while the graphics queue maps
     // or unmaps theirs. D3D12's debug layer calls a mapping of a resource while another queue
     // has writes to it in the air a race (message 1047; issue 698 saw 41 of them before a
@@ -1160,6 +1161,7 @@ pub(crate) fn send(host: &crate::host::Host) {
     if !back.is_empty() || !ended.is_empty() {
         crate::host::retire((ended, back));
     }
+    any_sent
 }
 
 /// Whether the pieces' mappings go behind the copy queue's writes ([`send`]): on unless

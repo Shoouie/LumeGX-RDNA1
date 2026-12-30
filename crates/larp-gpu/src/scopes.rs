@@ -142,6 +142,24 @@ impl Scope {
         self.cuts.push(place);
     }
 
+    /// Shifts all cut places by `by` (when a fused ahead list is prepended).
+    pub(crate) fn shift(&mut self, by: usize) {
+        if by != 0 {
+            for c in &mut self.cuts {
+                *c += by;
+            }
+        }
+    }
+
+    /// Inserts a cut at `place` in rising order (used if a prepended ahead list
+    /// touches a texture that a following list begins with `SyncBefore = NONE`).
+    pub(crate) fn cut_front(&mut self, place: usize) {
+        if !self.cuts.contains(&place) {
+            self.cuts.push(place);
+            self.cuts.sort_unstable();
+        }
+    }
+
     /// Whether `e` names something the scope's lists ended.
     fn over(&self, e: &Entry) -> bool {
         if self.at.is_empty() {
@@ -180,6 +198,11 @@ impl Scope {
         } else {
             self.at.insert(e.key, head);
         }
+    }
+
+    /// The submission's cuts without updating diagnostic counters.
+    pub(crate) fn cuts(&self) -> &[usize] {
+        &self.cuts
     }
 
     /// The submission's cuts, counted: how it was parted, for [`calls`].
@@ -355,6 +378,21 @@ mod tests {
         assert_eq!(all(&[0, 3, 5], 0, 5), [0..3, 3..5]);
         assert_eq!(all(&[2, 2], 0, 3), [0..2, 2..3]);
         assert!(all(&[2], 3, 3).is_empty());
+    }
+
+    #[test]
+    fn shifting_and_front_cut_preserve_ahead_list_isolation() {
+        let mut scope = Scope::default();
+        scope.begin();
+        scope.take(0, 0, [ends(1, WHOLE)].into_iter(), |_, _| true, |_, _| false);
+        scope.take(1, 1, [begins(1, WHOLE)].into_iter(), |_, _| true, |_, _| true);
+        assert_eq!(scope.cuts, [1]);
+        scope.shift(1);
+        assert_eq!(scope.cuts, [2]);
+        scope.cut_front(1);
+        assert_eq!(scope.cuts(), [1, 2]);
+        let ranges: Vec<_> = calls(scope.parted(), 0, 3).collect();
+        assert_eq!(ranges, [0..1, 1..2, 2..3]);
     }
 }
 

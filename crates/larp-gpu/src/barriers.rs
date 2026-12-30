@@ -211,6 +211,12 @@ pub(crate) struct Texture {
     flags: u32,
 }
 
+impl Texture {
+    pub(crate) fn resource_raw(&self) -> usize {
+        self.resource as usize
+    }
+}
+
 /// Every subresource of a texture, as a barrier's range.
 pub(crate) const WHOLE: [u32; 6] = [ALL_SUBRESOURCES, 0, 0, 0, 0, 0];
 

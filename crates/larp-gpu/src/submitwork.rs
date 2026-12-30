@@ -93,10 +93,10 @@ pub(crate) fn report(frames: f64) {
         "submission work per submission ({:.1} a frame): executes graphics {:.2} compute {:.2} copy {:.2} (lists {:.1}/{:.1}/{:.1}), \
          signals {:.2}, waits {:.2}, lists sent ahead {:.2}; copies {:.1} in {:.2} runs, {:.1} KB; per frame: freed-slot \
          entries visited {:.0} stamped {:.0} pushed {:.0}, lingering slots visited {:.1} let go {:.1}, waiting objects \
-         visited {:.0} dropped {:.0} buckets retired {:.1}, mip batches in a list of their own {:.2} in the sends ahead {:.2}, fed heap scatter per submission: \
-         sends {:.2} runs {:.1} {:.1} KB dispatches {:.2} fallbacks {:.2} \
+         visited {:.0} dropped {:.0} buckets retired {:.1}, mip batches in a list of their own {:.2} in the sends ahead {:.2}, fed heap {} per submission: \
+         sends {:.2} runs {:.1} {:.1} KB batches/dispatches {:.2} fallbacks {:.2} \
          (LARP_SUBMIT_SLOTFREE_CURSOR {}, LARP_SUBMIT_LINGER_ORDERED {}, LARP_SUBMIT_MIPS_AHEAD {}, LARP_SUBMIT_BURY_INPLACE {}, \
-         LARP_FEED_SCATTER {})",
+         LARP_FEED_SCATTER {}, LARP_FEED_DIRECT {})",
         frame(n),
         per(c[EXEC]),
         per(c[EXEC + 1]),
@@ -120,6 +120,7 @@ pub(crate) fn report(frames: f64) {
         frame(c[BURY_BUCKETS]),
         frame(c[MIPS_OWN]),
         frame(c[MIPS_AHEAD]),
+        if crate::feedscatter::direct_on() { "direct" } else { "scatter" },
         per(c[SCATTER_SENDS]),
         per(c[SCATTER_RUNS]),
         per(c[SCATTER_BYTES]) / 1e3,
@@ -130,6 +131,7 @@ pub(crate) fn report(frames: f64) {
         u8::from(mips_ahead()),
         u8::from(bury_inplace()),
         u8::from(crate::feedscatter::on()),
+        u8::from(crate::feedscatter::direct_on()),
     );
 }
 

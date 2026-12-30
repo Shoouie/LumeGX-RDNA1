@@ -1,4 +1,20 @@
-use super::{CHUNK, Copy, Plan, plan};
+use super::{CHUNK, Copy, DirectPlan, Plan, plan, plan_direct};
+
+fn emulate_direct(plan: &DirectPlan, sources: &[Vec<u8>], dst: &mut [u8]) {
+    let mut written = vec![usize::MAX; dst.len()];
+    let mut start = 0;
+    for (batch, &end) in plan.batch_ends.iter().enumerate() {
+        for r in &plan.runs[start..end] {
+            let (at, from, n) = (r.at as usize, r.offset as usize, r.len as usize);
+            for k in 0..n {
+                assert_ne!(written[at + k], batch, "two direct runs of one batch share byte {}", at + k);
+                written[at + k] = batch;
+                dst[at + k] = sources[r.source][from + k];
+            }
+        }
+        start = end;
+    }
+}
 
 /// What the program writes for `plan`, run on the CPU: each dispatch's
 /// runs in turn, byte by byte, from `sources` into `dst`. Checks on the
@@ -48,7 +64,7 @@ pub(super) fn random_send(seed: &mut u64, n: usize, size: u64) -> (Vec<Copy>, Ve
         let len = match xorshift(seed) % 8 {
             0 => 4,
             1 => 1 + xorshift(seed) % 3,
-            2 => CHUNK + xorshift(seed) % 3000,
+            2 => (CHUNK + xorshift(seed) % 3000).min(1 << 16),
             _ => 1 + xorshift(seed) % 200,
         };
         let at = match (xorshift(seed) % 5, copies.last()) {
@@ -70,7 +86,7 @@ pub(super) fn random_send(seed: &mut u64, n: usize, size: u64) -> (Vec<Copy>, Ve
 fn the_plan_writes_what_the_copies_write_in_order_and_leaves_the_gaps() {
     let mut seed = 0x5DEE_CE66_D1CE_4E5Bu64;
     for round in 0..200 {
-        let size = 1 << 16;
+        let size = 1 << 18;
         let (copies, sources) = random_send(&mut seed, 1 + round * 3, size);
         let start: Vec<u8> = (0..size).map(|_| xorshift(&mut seed) as u8).collect();
         let (mut want, mut got) = (start.clone(), start.clone());
@@ -97,9 +113,13 @@ fn runs_that_continue_one_another_are_one_and_long_ones_are_cut_on_four_bytes() 
     assert_eq!(p.table, vec![[10, 0, 18, 0]]);
     assert_eq!(p.dispatches.len(), 1);
     assert!(!p.dispatches[0].barrier);
-    let p = plan(&[c(3, 0, 3000)]).unwrap();
-    assert_eq!(p.table, vec![[3, 0, 1021, 0], [1024, 1021, 1024, 0], [2048, 2045, 955, 0]]);
-    assert_eq!(p.bytes, 3000);
+    let long = CHUNK * 2 + 952;
+    let p = plan(&[c(3, 0, long)]).unwrap();
+    let first = (CHUNK - 3) as u32;
+    let mid = CHUNK as u32;
+    let tail = (long - u64::from(first) - u64::from(mid)) as u32;
+    assert_eq!(p.table, vec![[3, 0, first, 0], [CHUNK as u32, first, mid, 0], [(CHUNK * 2) as u32, first + mid, tail, 0]]);
+    assert_eq!(p.bytes, long);
 }
 
 #[test]
@@ -123,6 +143,98 @@ fn nothing_or_too_far_is_no_pass() {
     assert_eq!(plan(&[]).unwrap(), Plan::default());
     assert_eq!(plan(&[Copy { source: 0, offset: 0, at: 5, len: 0 }]).unwrap().dispatches.len(), 0);
     assert!(plan(&[Copy { source: 0, offset: 0, at: u64::from(u32::MAX) - 2, len: 8 }]).is_none());
+}
+
+#[test]
+fn direct_plan_writes_what_the_copies_write_without_chunk_splitting() {
+    let mut seed = 0x5DEE_CE66_D1CE_4E5Bu64;
+    for round in 0..200 {
+        let size = 1 << 18;
+        let (copies, sources) = random_send(&mut seed, 1 + round * 3, size);
+        let start: Vec<u8> = (0..size).map(|_| xorshift(&mut seed) as u8).collect();
+        let (mut want, mut got) = (start.clone(), start.clone());
+        sequential(&copies, &sources, &mut want);
+        let p = plan_direct(&copies);
+        emulate_direct(&p, &sources, &mut got);
+        assert_eq!(want, got, "round {round}");
+    }
+    let c = |at, offset, len| Copy { source: 0, offset, at, len };
+    let long = CHUNK * 2 + 952;
+    let p = plan_direct(&[c(3, 0, long)]);
+    assert_eq!(p.runs.len(), 1);
+    assert_eq!(p.runs[0].len, long);
+    assert_eq!(p.batch_ends, vec![1]);
+    assert_eq!(p.bytes, long);
+    // 64-bit offsets fit in direct plan (unlike 32-bit scatter table).
+    let high = u64::from(u32::MAX) + 16;
+    let p = plan_direct(&[c(high, high, 8)]);
+    assert_eq!(p.runs.len(), 1);
+    assert_eq!(p.runs[0].at, high);
+    // Empty and zero-length copies produce an empty plan.
+    assert_eq!(plan_direct(&[]), DirectPlan::default());
+    assert_eq!(plan_direct(&[Copy { source: 0, offset: 0, at: 5, len: 0 }]), DirectPlan::default());
+    // Contiguous copies from same source coalesce; overlaps split batches.
+    let p = plan_direct(&[c(10, 0, 6), c(16, 6, 10), c(26, 16, 2)]);
+    assert_eq!(p.runs.len(), 1);
+    assert_eq!((p.runs[0].at, p.runs[0].offset, p.runs[0].len), (10, 0, 18));
+    let p = plan_direct(&[c(0, 0, 8), c(4, 16, 8)]);
+    assert_eq!(p.batch_ends.len(), 2);
+}
+
+/// On the card: coalesced `CopyBufferRegion` batches on a direct list (with
+/// `D3D12_BUFFER_BARRIER` between overlapping batches and replay via
+/// `AheadList::again`) produce the exact bytes of the sequential copies, gaps
+/// preserved.
+#[test]
+#[ignore = "requires D3D12, no title"]
+fn direct_copies_on_the_card_give_the_copies_bytes() {
+    use crate::hostmem::Pool;
+    use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+    let host = crate::host::host().expect("D3D12");
+    let size: u64 = 1 << 16;
+    let mut seed = 0xA076_1D64_78BD_642Fu64;
+    let (copies, sources) = random_send(&mut seed, 600, size);
+    let start: Vec<u8> = (0..size).map(|_| xorshift(&mut seed) as u8).collect();
+    let mut want = start.clone();
+    sequential(&copies, &sources, &mut want);
+    // SAFETY: mapped upload buffers written before any list reads them;
+    // every list is executed and waited for before its buffers are read or
+    // dropped.
+    unsafe {
+        let upload = |bytes: &[u8]| -> ID3D12Resource {
+            let (buffer, data) = host.upload_buffer(Pool::Bind, bytes.len() as u64).unwrap();
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
+            buffer
+        };
+        let srcs: Vec<ID3D12Resource> = sources.iter().map(|s| upload(s)).collect();
+        let first = upload(&start);
+        let by_direct = host.uav_buffer(Pool::Bind, size).unwrap();
+        let run = |record: &dyn Fn(&windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList)| {
+            let list = host.new_list().unwrap();
+            record(list.list());
+            list.close();
+            host.execute(&[&list]);
+            list.release();
+        };
+        run(&|l| l.CopyBufferRegion(&by_direct, 0, &first, 0, size));
+        let plan = plan_direct(&copies);
+        assert!(plan.batch_ends.len() > 1 && plan.runs.len() > 200, "{} batches, {} runs", plan.batch_ends.len(), plan.runs.len());
+        let source_refs: Vec<&ID3D12Resource> = srcs.iter().collect();
+        let direct = super::prepared_direct(&by_direct, &source_refs, plan);
+        let lost = host.new_list().unwrap();
+        let ahead = crate::aheadlist::AheadList::new(lost.list().clone());
+        ahead.scatter(direct);
+        lost.close();
+        run(&|l| ahead.again(l));
+        let back = host.read_back_buffer(Pool::Bind, size).unwrap();
+        run(&|l| l.CopyBufferRegion(&back, 0, &by_direct, 0, size));
+        let mut ptr = std::ptr::null_mut();
+        back.Map(0, None, Some(&mut ptr)).unwrap();
+        let got = std::slice::from_raw_parts(ptr.cast::<u8>(), size as usize).to_vec();
+        back.Unmap(0, None);
+        let differ = got.iter().zip(&want).filter(|(x, y)| x != y).count();
+        assert_eq!(differ, 0, "direct CopyBufferRegion against sequential model: {differ} bytes differ");
+    }
 }
 
 /// On the card: a few hundred runs scattered into a buffer whose bytes the

@@ -107,7 +107,7 @@ static const uint BATCH_WORDS = 12;
 // pair's the word counts as 0, so that nothing has to set it back.
 RWStructuredBuffer<uint> alloc : register(u2); // reach: by its records
 static const uint PLACES = 16;
-static const uint COUNTERS = 2064;
+static const uint COUNTERS = 4112;
 static const uint TAG = 0xff000000u;
 // Bit 9 of has_count: a whole batch in one dispatch, one record a thread.
 // Per record: args offset, count offset, has count, place index, groups a
@@ -137,6 +137,7 @@ groupshared uint room_sums[8];
 groupshared uint room_at;
 groupshared uint room_whole;
 groupshared uint spots[64];
+groupshared uint again_rooms[64];
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
@@ -392,6 +393,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     // or not (`crate::meshrecords::asked`).
     bool again = batched && (has_count & 1024u) != 0;
     uint again_n = 0u;
+    uint again_spot = 0u;
     uint room_n = 0u;
     uint room_spot = 0u;
     if (batched) {
@@ -485,12 +487,31 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 room_spot = 0u;
             }
         }
+        if (again) {
+            uint r = again_n > 0u ? ((again_n * rbb + (ROOM - 1u)) / ROOM) : 0u;
+            again_rooms[gi] = r;
+            GroupMemoryBarrierWithGroupSync();
+            if (folded && r > 0u) {
+                uint base_gi = (fold[id.x * FOLD_WORDS + 2u] >> 1u) & 63u;
+                for (uint k = base_gi; k < gi; ++k) {
+                    again_spot += again_rooms[k];
+                }
+                uint end = ring_bytes / ROOM;
+                if (again_spot > end || end - again_spot < r) {
+                    again_n = 0u;
+                    again_spot = 0u;
+                }
+            }
+        }
     }
     if (!active) {
         // Records past the count still run (the CPU executes every part of
         // every record): as nothing.
         if (batched && id.x < records) {
             alloc[PLACES + sp] = 0u;
+            if (again && folded && spare != 0u) {
+                alloc[PLACES + sp + spare] = 0u;
+            }
             uint b = id.x * BATCH_WORDS;
             dst_args[b] = ring_lo; dst_args[b + 1u] = ring_hi; dst_args[b + 2u] = 0u; dst_args[b + 3u] = 0u; dst_args[b + 4u] = 0u;
             dst_args[b + 5u] = ring_lo; dst_args[b + 6u] = ring_hi; dst_args[b + 7u] = cn; dst_args[b + 8u] = 0u;
@@ -557,10 +578,15 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             dst_args[b + 5u] = lo; dst_args[b + 6u] = hi; dst_args[b + 7u] = cn; dst_args[b + 8u] = n;
             dst_args[b + 9u] = 0u; dst_args[b + 10u] = 0u; dst_args[b + 11u] = 0u;
             if (again) {
-                // (a record left out has its place, above, at the ring's start already)
+                // Each sub-batch packs its left-out records at disjoint offsets in the ring.
+                uint again_lo = ring_lo + again_spot * ROOM;
+                uint again_hi = ring_hi + (again_lo < ring_lo ? 1u : 0u);
+                if (folded && spare != 0u) {
+                    alloc[PLACES + sp + spare] = again_lo - ring_lo;
+                }
                 uint s = (records + id.x) * BATCH_WORDS;
-                dst_args[s] = ring_lo; dst_args[s + 1u] = ring_hi; dst_args[s + 2u] = again_n; dst_args[s + 3u] = 1u; dst_args[s + 4u] = 1u;
-                dst_args[s + 5u] = ring_lo; dst_args[s + 6u] = ring_hi; dst_args[s + 7u] = cn; dst_args[s + 8u] = again_n;
+                dst_args[s] = again_lo; dst_args[s + 1u] = again_hi; dst_args[s + 2u] = again_n; dst_args[s + 3u] = 1u; dst_args[s + 4u] = 1u;
+                dst_args[s + 5u] = again_lo; dst_args[s + 6u] = again_hi; dst_args[s + 7u] = cn; dst_args[s + 8u] = again_n;
                 dst_args[s + 9u] = 0u; dst_args[s + 10u] = 0u; dst_args[s + 11u] = 0u;
             }
             return;
@@ -1303,15 +1329,18 @@ pub(crate) const BATCH_DRAW_WORDS_AT: u64 = 28;
 const PLACES: u64 = 16;
 pub(crate) const MOST_PLACES: usize = 1024;
 const PLACE_WORDS: usize = 2 * MOST_PLACES;
+pub(crate) const AGAIN_PLACE_OFFSET: usize = PLACE_WORDS;
+const AGAIN_PLACE_WORDS: usize = 2 * MOST_PLACES;
 /// The pairs' counters after them, four words each (`COUNTERS` in the clamp).
 const PAIR_COUNTERS: u32 = 2048;
-const COUNTERS_AT: usize = PLACES as usize + PLACE_WORDS;
+const COUNTERS_AT: usize = PLACES as usize + PLACE_WORDS + AGAIN_PLACE_WORDS;
 const _: () = assert!((COUNTERS_AT + 4 * PAIR_COUNTERS as usize) * 4 <= PLACE_BYTES as usize);
-const PLACE_BYTES: u64 = 1 << 16;
+const PLACE_BYTES: u64 = 1 << 17;
 
 /// With `LARP_MESH_CLAMP_EARLY` (`crate::meshrecords::early_made`) each pair has places of its own,
 /// after all of those: no batch before still reads them, so a clamp may write them before the wait.
-/// So many pairs have them before they come round, each batch [`own_places`].
+/// So many pairs have them before they come round, each batch [`own_places`], plus a second region
+/// for `again` sub-batches.
 pub(crate) const OWN_PAIRS: usize = PAIR_COUNTERS as usize / 2;
 /// The most records a batch may have then.
 pub(crate) const MOST_OWN: usize = 128;
@@ -1323,7 +1352,12 @@ fn own_places() -> usize {
 }
 
 fn own_words() -> usize {
-    if crate::meshrecords::early_made() { OWN_PAIRS * 2 * own_places() } else { 0 }
+    if crate::meshrecords::early_made() { OWN_PAIRS * 4 * own_places() } else { 0 }
+}
+
+/// Offset from a batch's main `places_from` to its disjoint `again` place words.
+pub(crate) fn again_place_delta(early: bool) -> usize {
+    if early { OWN_PAIRS * 2 * own_places() } else { AGAIN_PLACE_OFFSET }
 }
 
 fn place_bytes() -> u64 {
@@ -1332,7 +1366,11 @@ fn place_bytes() -> u64 {
 
 /// Place index `k`, inside the buffer.
 fn place_index(k: usize) -> usize {
-    if k >= OWN_FROM && k - OWN_FROM < own_words() { k } else { k.min(PLACE_WORDS - 1) }
+    if k < PLACE_WORDS + AGAIN_PLACE_WORDS || (k >= OWN_FROM && k - OWN_FROM < own_words()) {
+        k
+    } else {
+        k.min(PLACE_WORDS - 1)
+    }
 }
 
 /// Address of record `k`'s place word, or of a word that is always 0.
@@ -1518,6 +1556,8 @@ const CORNERS: usize = 5;
 pub(crate) struct FoldRoom {
     /// Each record's arguments; None where it can't be clamped.
     pub out: Vec<Option<Clamped>>,
+    /// Sub-batch ranges for `again` execution (`0..count`), disjoint and bounded to `ring_bytes`.
+    pub again_chunks: Vec<std::ops::Range<usize>>,
     addressed: Vec<Option<(u64, u32, u64, u32, bool)>>,
     passes: Vec<Pass>,
     /// The numbers its records rest on.
@@ -1526,7 +1566,13 @@ pub(crate) struct FoldRoom {
 
 thread_local! {
     static FOLD_ROOM: std::cell::Cell<FoldRoom> = const {
-        std::cell::Cell::new(FoldRoom { out: Vec::new(), addressed: Vec::new(), passes: Vec::new(), used: Vec::new() })
+        std::cell::Cell::new(FoldRoom {
+            out: Vec::new(),
+            again_chunks: Vec::new(),
+            addressed: Vec::new(),
+            passes: Vec::new(),
+            used: Vec::new(),
+        })
     };
 }
 
@@ -1544,6 +1590,7 @@ impl FoldRoom {
 
     fn clear(&mut self) {
         self.out.clear();
+        self.again_chunks.clear();
         self.addressed.clear();
         self.passes.clear();
         self.used.clear();
@@ -1554,6 +1601,51 @@ impl FoldRoom {
 fn fold_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var("LARP_MESH_CLAMP_FOLD").is_ok_and(|v| v.trim() == "0"))
+}
+
+fn parse_again_subbatch(raw: Option<&str>) -> usize {
+    match raw.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v == "0" || v == "1" => 1,
+        Some(v) => v.parse::<usize>().ok().map_or(16, |n| n.clamp(1, 64)),
+        None => 16,
+    }
+}
+
+/// Maximum items grouped into a single `again` sub-batch (`LARP_MESH_AGAIN_SUBBATCH`, default `16`).
+pub(crate) fn again_subbatch_max() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| parse_again_subbatch(std::env::var("LARP_MESH_AGAIN_SUBBATCH").ok().as_deref()))
+}
+
+fn build_again_chunks(
+    base: usize,
+    n: usize,
+    sub_max: usize,
+    ring_bytes: u64,
+    mut max_bytes_at: impl FnMut(usize) -> u64,
+    out_chunks: &mut Vec<std::ops::Range<usize>>,
+    mut set_base_gi: impl FnMut(usize, u32),
+) {
+    let mut start = 0;
+    while start < n {
+        let wg = start / 64;
+        let mut end = start + 1;
+        let mut bytes = max_bytes_at(start);
+        while end < n && end - start < sub_max && end / 64 == wg {
+            let next_bytes = max_bytes_at(end);
+            if bytes.saturating_add(next_bytes) > ring_bytes {
+                break;
+            }
+            bytes += next_bytes;
+            end += 1;
+        }
+        let base_gi = (start % 64) as u32;
+        for m in start..end {
+            set_base_gi(m, base_gi);
+        }
+        out_chunks.push(base + start..base + end);
+        start = end;
+    }
 }
 
 /// Clamps a batch's records in as few dispatches as possible: records whose arguments (and
@@ -1570,7 +1662,7 @@ pub(crate) fn mesh_batch_clamps<'a>(
     room: &mut FoldRoom,
 ) {
     room.clear();
-    let FoldRoom { out, addressed, passes, used } = room;
+    let FoldRoom { out, again_chunks, addressed, passes, used } = room;
     if !fold_on() {
         out.extend((0..count).map(&item).map(|it| {
             mesh_records_batch_args(list, it.src, it.count, it.stride, it.sizes, (ring, ring_bytes), it.k, pair, again)
@@ -1579,10 +1671,19 @@ pub(crate) fn mesh_batch_clamps<'a>(
     }
     out.resize_with(count, || None);
     let (Some(c), Some(budget)) = (clamp(), list.budget()) else { return };
+    let mut last_src: (usize, u64) = (0, 0);
+    let mut last_count: (usize, u64) = (0, 0);
     addressed.extend((0..count).map(&item).map(|it| {
         let bytes = validate_layout((10, it.stride, 1), it.src.1, it.count.map(|(_, off)| off))?;
-        // SAFETY: a live D3D12 buffer resource.
-        let src_base = unsafe { it.src.0.GetGPUVirtualAddress() };
+        let src_raw = windows::core::Interface::as_raw(it.src.0) as usize;
+        let src_base = if last_src.0 == src_raw && src_raw != 0 {
+            last_src.1
+        } else {
+            // SAFETY: a live D3D12 buffer resource.
+            let base = unsafe { it.src.0.GetGPUVirtualAddress() };
+            last_src = (src_raw, base);
+            base
+        };
         if !src_base.is_multiple_of(4) {
             return None;
         }
@@ -1592,8 +1693,15 @@ pub(crate) fn mesh_batch_clamps<'a>(
         };
         let (count_gpu, count_off, has) = match it.count {
             Some((buf, off)) => {
-                // SAFETY: a live D3D12 buffer resource.
-                let base = unsafe { buf.GetGPUVirtualAddress() };
+                let cnt_raw = windows::core::Interface::as_raw(buf) as usize;
+                let base = if last_count.0 == cnt_raw && cnt_raw != 0 {
+                    last_count.1
+                } else {
+                    // SAFETY: a live D3D12 buffer resource.
+                    let b = unsafe { buf.GetGPUVirtualAddress() };
+                    last_count = (cnt_raw, b);
+                    b
+                };
                 if !base.is_multiple_of(4) {
                     return None;
                 }
@@ -1606,9 +1714,15 @@ pub(crate) fn mesh_batch_clamps<'a>(
         };
         Some((src_gpu, args_off, count_gpu, count_off, has))
     }));
+    let sub_max = if again { again_subbatch_max() } else { 1 };
+    let again_delta = if again && sub_max > 1 { again_place_delta(pair.early) as u32 } else { 0 };
+    let mut last_dst: (usize, u64) = (0, 0);
     let mut i = 0;
     while i < count {
         let Some((src_gpu, ..)) = addressed[i] else {
+            if again && sub_max > 1 {
+                again_chunks.push(i..i + 1);
+            }
             i += 1;
             continue;
         };
@@ -1629,6 +1743,9 @@ pub(crate) fn mesh_batch_clamps<'a>(
         let (Some((dst, at)), Some((table, words))) =
             (list.indirect_slot(BATCH_RECORD_BYTES * n as u64 * (1 + u64::from(again))), list.scratch((n * FOLD_WORDS * 4) as u64))
         else {
+            if again && sub_max > 1 {
+                again_chunks.push(i..j);
+            }
             i = j;
             continue;
         };
@@ -1640,7 +1757,7 @@ pub(crate) fn mesh_batch_clamps<'a>(
             table_words[m * FOLD_WORDS..(m + 1) * FOLD_WORDS].copy_from_slice(&[
                 args_off,
                 count_off,
-                u32::from(has),
+                u32::from(has) | (((m % 64) as u32) << 1),
                 place_index(it.k) as u32,
                 it.sizes.0.min(most_record_groups()),
                 it.fullest.map_or(it.sizes.1, |(corners, _)| corners),
@@ -1653,6 +1770,24 @@ pub(crate) fn mesh_batch_clamps<'a>(
                 used.push(crate::pieces::fullest::Used { number, word, all: it.sizes.1 });
             }
             out[i + m] = Some((dst.clone(), at + BATCH_RECORD_BYTES * m as u64, at + BATCH_RECORD_BYTES * (n + m) as u64));
+        }
+        if again && sub_max > 1 {
+            let most_groups = most_record_groups();
+            build_again_chunks(
+                i,
+                n,
+                sub_max,
+                ring_bytes,
+                |m| {
+                    let s = item(i + m).sizes;
+                    (u64::from(s.0.min(most_groups)) * u64::from(s.2)).next_multiple_of(256)
+                },
+                again_chunks,
+                |m, base_gi| {
+                    let w = &mut table_words[m * FOLD_WORDS + 2];
+                    *w = (*w & 1) | (base_gi << 1);
+                },
+            );
         }
         let first = item(i);
         let constants = [
@@ -1669,11 +1804,19 @@ pub(crate) fn mesh_batch_clamps<'a>(
             ring as u32,
             (ring >> 32) as u32,
             ring_bytes.min(u64::from(u32::MAX)) as u32,
-            0,
+            again_delta,
             pair.word,
         ];
-        // SAFETY: a live D3D12 buffer resource.
-        let dst_gpu = unsafe { dst.GetGPUVirtualAddress() } + at;
+        let dst_raw = windows::core::Interface::as_raw(&dst) as usize;
+        let dst_base = if last_dst.0 == dst_raw && dst_raw != 0 {
+            last_dst.1
+        } else {
+            // SAFETY: a live D3D12 buffer resource.
+            let b = unsafe { dst.GetGPUVirtualAddress() };
+            last_dst = (dst_raw, b);
+            b
+        };
+        let dst_gpu = dst_base + at;
         passes.push((src_gpu, run_count.unwrap_or(src_gpu), dst_gpu, constants, n as u32, table));
         i = j;
     }
@@ -2112,6 +2255,8 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
     // scratch destination stays `COMMON`, as the host copies do.
     unsafe {
         let mut bound = false;
+        let mut last_src = u64::MAX;
+        let mut last_count = u64::MAX;
         for &(src_gpu, count_gpu, dst_gpu, constants, records, fold_gpu) in passes {
             if records == 0 {
                 continue;
@@ -2128,8 +2273,14 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
                 crate::meshsteps::lap(crate::meshsteps::Step::F_A_STATE);
             }
             l.SetComputeRoot32BitConstants(0, CONSTANTS as u32, constants.as_ptr().cast(), 0);
-            l.SetComputeRootShaderResourceView(1, src_gpu);
-            l.SetComputeRootShaderResourceView(2, count_gpu);
+            if src_gpu != last_src {
+                l.SetComputeRootShaderResourceView(1, src_gpu);
+                last_src = src_gpu;
+            }
+            if count_gpu != last_count {
+                l.SetComputeRootShaderResourceView(2, count_gpu);
+                last_count = count_gpu;
+            }
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
             l.SetComputeRootShaderResourceView(6, fold_gpu);
             crate::meshsteps::lap(crate::meshsteps::Step::F_A_CONSTS);
@@ -2875,5 +3026,77 @@ mod tests {
             pairs_share_on(device);
             pairs_start_again_on(device);
         }
+    }
+
+    #[test]
+    fn again_places_and_counters_do_not_overlap() {
+        let mut taken = std::collections::HashSet::new();
+        for half in 0..2usize {
+            let main_from = half * MOST_PLACES;
+            let again_from = main_from + again_place_delta(false);
+            for k in 0..MOST_PLACES {
+                let m = place_index(main_from + k);
+                let a = place_index(again_from + k);
+                assert_ne!(m, a);
+                assert!(taken.insert(m) && taken.insert(a));
+                assert!(PLACES as usize + a < COUNTERS_AT);
+            }
+        }
+        for n in 0..OWN_PAIRS as u32 {
+            for second in [false, true] {
+                let pair = Pair { second, ..Pair::numbered(n) };
+                let from = pair.own_places();
+                let again_from = from + again_place_delta(true);
+                for k in 0..MOST_OWN {
+                    let m = place_index(from + k);
+                    let a = place_index(again_from + k);
+                    assert_eq!(m, from + k);
+                    assert_eq!(a, again_from + k);
+                    assert_ne!(m, a);
+                    assert!(taken.insert(a));
+                    assert!(PLACES as usize + a >= COUNTERS_AT + 4 * PAIR_COUNTERS as usize);
+                    assert!((PLACES as usize + a + 1) * 4 <= place_bytes() as usize);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn again_subbatch_chunking_respects_workgroup_and_ring_budget() {
+        assert_eq!(parse_again_subbatch(None), 16);
+        assert_eq!(parse_again_subbatch(Some("0")), 1);
+        assert_eq!(parse_again_subbatch(Some("off")), 1);
+        assert_eq!(parse_again_subbatch(Some("128")), 64);
+
+        let mut chunks = Vec::new();
+        let mut base_gis = vec![99u32; 70];
+        // Items are 256 KiB each except index 60 which is 900 KiB; ring is 1 MiB.
+        let sizes: Vec<u64> = (0..70).map(|i| if i == 60 { 900 * 1024 } else { 256 * 1024 }).collect();
+        build_again_chunks(
+            10,
+            70,
+            16,
+            1024 * 1024,
+            |m| sizes[m],
+            &mut chunks,
+            |m, b| base_gis[m] = b,
+        );
+        // 1 MiB fits 4 * 256 KiB at a time, stops at workgroup boundary 64, and isolates huge item 60.
+        for chunk in &chunks {
+            let local_start = chunk.start - 10;
+            let local_end = chunk.end - 10;
+            assert_eq!(local_start / 64, (local_end - 1) / 64);
+            assert!(local_end - local_start <= 16);
+            if local_end - local_start > 1 {
+                let sum: u64 = (local_start..local_end).map(|m| sizes[m]).sum();
+                assert!(sum <= 1024 * 1024);
+            }
+            for m in local_start..local_end {
+                assert_eq!(base_gis[m], (local_start % 64) as u32);
+            }
+        }
+        assert!(chunks.contains(&(10 + 60..10 + 61)));
+        assert_eq!(chunks.first().unwrap().start, 10);
+        assert_eq!(chunks.last().unwrap().end, 80);
     }
 }

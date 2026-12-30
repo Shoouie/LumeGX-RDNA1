@@ -201,6 +201,39 @@ pub(crate) struct Queued {
     pub(crate) arena: Option<usize>,
     pub(crate) at: u64,
     pub(crate) len: u64,
+    seq: u64,
+}
+
+/// A small announcement buffered in system RAM until submission so nearby
+/// announcements can be coalesced across small gaps into one staging piece.
+#[derive(Clone, Copy)]
+struct SmallOp {
+    seq: u64,
+    at: u64,
+    off: usize,
+    len: usize,
+}
+
+/// Maximum announcement byte length buffered in `small_ops` for gap coalescing.
+const SMALL_OP_MAX: usize = 4096;
+/// Default maximum gap in card-buffer bytes bridged between two small copies.
+const GAP_COALESCE_DEFAULT: u64 = 256;
+/// Maximum byte length of a single coalesced staging piece (always <= ARENA_PIECE_MOST).
+const MAX_COALESCE_BYTES: u64 = 1 << 20;
+
+/// Maximum gap (in bytes) bridged between two fed-heap copies
+/// (`LARP_FEED_GAP_COALESCE`: `0`/`off` disables, unset/`1` uses 256 B, or a custom byte count).
+fn gap_coalesce_limit() -> u64 {
+    static LIMIT: OnceLock<u64> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let limit = match std::env::var("LARP_FEED_GAP_COALESCE").ok().as_deref().map(str::trim) {
+            Some("0") | Some("off") | Some("OFF") => 0,
+            Some("1") | Some("") | None => GAP_COALESCE_DEFAULT,
+            Some(v) => v.parse::<u64>().unwrap_or(GAP_COALESCE_DEFAULT).clamp(0, 4096),
+        };
+        tracing::info!(limit, "fed graphics heap: gap coalescing limit in bytes (LARP_FEED_GAP_COALESCE)");
+        limit
+    })
 }
 
 /// The card buffer and what it is of.
@@ -229,6 +262,9 @@ struct Feed {
     /// but by [`DIRECT`] where that is set. 0: fed by copies.
     mapped: usize,
     queued: Vec<Queued>,
+    small_ops: Vec<SmallOp>,
+    small_buf: Vec<u8>,
+    seq: u64,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -302,6 +338,9 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     mapped: 0,
     queued: Vec::new(),
+    small_ops: Vec::new(),
+    small_buf: Vec::new(),
+    seq: 0,
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -420,7 +459,18 @@ impl Feed {
             written_through();
             return Ok(());
         }
-        let len = (to - from) as u64;
+        let bytes = to - from;
+        let len = bytes as u64;
+        if bytes <= SMALL_OP_MAX && gap_coalesce_limit() > 0 && !checking() {
+            let off = self.small_buf.len();
+            self.small_buf.resize(off + bytes, 0);
+            take(from, self.small_buf[off..].as_mut_ptr(), bytes);
+            let seq = self.seq;
+            self.seq += 1;
+            self.small_ops.push(SmallOp { seq, at: (from - start) as u64, off, len: bytes });
+            QUEUED.store(true, Ordering::Release);
+            return Ok(());
+        }
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
@@ -431,12 +481,16 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+            let seq = self.seq;
+            self.seq += 1;
+            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, seq });
             QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
         take(from, data, to - from);
-        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+        let seq = self.seq;
+        self.seq += 1;
+        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, seq });
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
@@ -777,7 +831,8 @@ fn goes_up(address: usize, len: usize, event: Event) -> bool {
         let waiting = crate::timeline::since();
         let mut feed = feed();
         crate::timeline::long(waiting, crate::timeline::FEED_WAITED + event as u32, len as u64);
-        let held = std::time::Instant::now();
+        let time_hold = crate::cardzones::times() || crate::safecopy::sizes::on();
+        let held = time_hold.then(std::time::Instant::now);
         let since = crate::timeline::since();
         let Some(heap) = &feed.heap else {
             drop(feed);
@@ -797,24 +852,43 @@ fn goes_up(address: usize, len: usize, event: Event) -> bool {
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
-            for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
+            let overlaps_own = feed.cards_own.iter().any(|&(a, b)| a < to && b > from);
+            if !overlaps_own {
+                match feed.queue(start, from, to, &mut made) {
                     Ok(()) => {
-                        kept += b - a;
+                        kept = to - from;
                         count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
-                        // With the check: the differing runs this covers are stated.
+                        count(2 * event as usize + 1, (to - from) as u64);
                         #[cfg(feature = "diagnostics")]
                         if let Feed { follow, records, model: Some(model), .. } = &mut *feed {
-                            follow.stated(a, b, event, model, start);
-                            records.covered(a, b);
+                            follow.stated(from, to, event, model, start);
+                            records.covered(from, to);
                         }
                     }
                     Err(want) => {
-                        wanted = Some((want, a));
-                        break;
+                        wanted = Some((want, from));
+                    }
+                }
+            } else {
+                let pieces = outside(from, to, &feed.cards_own);
+                for (a, b) in pieces {
+                    match feed.queue(start, a, b, &mut made) {
+                        Ok(()) => {
+                            kept += b - a;
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, (b - a) as u64);
+                            // With the check: the differing runs this covers are stated.
+                            #[cfg(feature = "diagnostics")]
+                            if let Feed { follow, records, model: Some(model), .. } = &mut *feed {
+                                follow.stated(a, b, event, model, start);
+                                records.covered(a, b);
+                            }
+                        }
+                        Err(want) => {
+                            wanted = Some((want, a));
+                            break;
+                        }
                     }
                 }
             }
@@ -829,7 +903,9 @@ fn goes_up(address: usize, len: usize, event: Event) -> bool {
             }
         }
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        if let Some(held) = held {
+            count(HELD_US, held.elapsed().as_micros() as u64);
+        }
         crate::timeline::long(since, crate::timeline::FEED_HELD + event as u32, (to.max(from) - from) as u64);
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
@@ -1939,8 +2015,10 @@ pub(crate) fn line(frames: f64) {
         waits[2] as f64 / 1e3,
         n(c[FAULTED]),
     );
-    if crate::safecopy::sizes::on() {
+    if crate::safecopy::sizes::on() || crate::cardzones::times() {
         tracing::info!("{text}");
+    }
+    if crate::safecopy::sizes::on() {
         let names = ["write-backs", "flips", "transient releases", "transient kicks", "retired transient", "materials", "record pool", "instance lists", "layer"];
         let repeats: Vec<String> = names
             .iter()
@@ -1948,7 +2026,7 @@ pub(crate) fn line(frames: f64) {
             .map(|(i, name)| format!("{name} {:.1} ({:.2} MB)", n(REPEATED[2 * i].swap(0, Ordering::Relaxed)), mb(REPEATED[2 * i + 1].swap(0, Ordering::Relaxed))))
             .collect();
         tracing::info!("announced again in the same frame (large announcements, last {REPEAT_RANGES} kept): {}", repeats.join(", "));
-    } else {
+    } else if !crate::cardzones::times() {
         tracing::debug!("{text}");
     }
     lie_line(frames);
@@ -2027,29 +2105,264 @@ pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
 }
 
-/// Drains queued fed-heap copies for submission `number` so `Host::submit`
-/// can batch them with disjoint `small_send` copies in one `copy_send` call.
-pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer, idle) = {
+/// Whether `[from, to)` overlaps any sorted disjoint interval in `ranges`.
+fn overlaps_sorted(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
+    if from >= to || ranges.is_empty() {
+        return false;
+    }
+    let i = ranges.partition_point(|&(_, b)| b <= from);
+    ranges.get(i).is_some_and(|&(a, _)| a < to)
+}
+
+/// Whether `[from, to)` overlaps any surviving span `(at, end, batch)` from a batch != `batch_id`.
+fn overlaps_other_batch(spans: &[(u64, u64, usize)], from: u64, to: u64, batch_id: usize) -> bool {
+    if from >= to || spans.is_empty() {
+        return false;
+    }
+    // `spans` is sorted by `at`; any span starting `< to` could extend `> from`.
+    let stop = spans.partition_point(|&(at, _, _)| at < to);
+    spans[..stop].iter().any(|&(at, end, b)| b != batch_id && end > from && at < to)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChunkSource {
+    Data { off: usize, len: usize },
+    Gap { title_from: usize, len: usize },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CoalescedGroup {
+    at: u64,
+    len: u64,
+    seq: u64,
+    chunks: Vec<ChunkSource>,
+}
+
+enum PlannedOp {
+    Large(usize),
+    Group(CoalescedGroup),
+}
+
+/// Merges `large_meta` `(at, len, seq)` and `small_ops` in chronological `seq` order,
+/// drops overwritten copies via `plan_copy_runs`, and coalesces adjacent/near-gap
+/// small copies within each batch when the gap does not touch `cards_own` or any
+/// other batch's surviving write.
+fn plan_coalesced_ops(
+    large_meta: &[(u64, u64, u64)],
+    small_ops: &[SmallOp],
+    cards_own: &[(usize, usize)],
+    heap_start: usize,
+    gap_limit: u64,
+) -> (Vec<PlannedOp>, Vec<bool>) {
+    #[derive(Clone, Copy)]
+    struct Entry {
+        seq: u64,
+        at: u64,
+        len: u64,
+        large_idx: Option<usize>,
+        small_idx: usize,
+    }
+    let mut all: Vec<Entry> = Vec::with_capacity(large_meta.len() + small_ops.len());
+    for (idx, &(at, len, seq)) in large_meta.iter().enumerate() {
+        all.push(Entry { seq, at, len, large_idx: Some(idx), small_idx: 0 });
+    }
+    for (idx, s) in small_ops.iter().enumerate() {
+        all.push(Entry { seq: s.seq, at: s.at, len: s.len as u64, large_idx: None, small_idx: idx });
+    }
+    all.sort_unstable_by_key(|e| e.seq);
+
+    let (batches, _) = crate::host::plan_copy_runs(all.len(), false, |i| (0, all[i].at, all[i].len));
+    let mut large_kept = vec![false; large_meta.len()];
+    let mut spans: Vec<(u64, u64, usize)> = Vec::new();
+    for (batch_id, batch) in batches.iter().enumerate() {
+        for &idx in batch {
+            let e = all[idx];
+            if e.len > 0 {
+                spans.push((e.at, e.at + e.len, batch_id));
+            }
+            if let Some(li) = e.large_idx {
+                large_kept[li] = true;
+            }
+        }
+    }
+    spans.sort_unstable_by_key(|&(at, _, _)| at);
+
+    let mut ops = Vec::with_capacity(all.len());
+    let mut order: Vec<usize> = Vec::new();
+    for (batch_id, batch) in batches.iter().enumerate() {
+        order.clear();
+        order.extend_from_slice(batch);
+        order.sort_unstable_by_key(|&idx| all[idx].at);
+        let mut open: Option<CoalescedGroup> = None;
+        for &idx in &order {
+            let e = all[idx];
+            if e.len == 0 {
+                continue;
+            }
+            if let Some(li) = e.large_idx {
+                if let Some(g) = open.take() {
+                    ops.push(PlannedOp::Group(g));
+                }
+                ops.push(PlannedOp::Large(li));
+                continue;
+            }
+            let s = small_ops[e.small_idx];
+            if let Some(g) = &mut open {
+                let g_end = g.at + g.len;
+                let gap = s.at.saturating_sub(g_end);
+                let title_from = heap_start + g_end as usize;
+                let title_to = heap_start + s.at as usize;
+                let can_merge = s.at >= g_end
+                    && gap <= gap_limit
+                    && g.len + gap + s.len as u64 <= MAX_COALESCE_BYTES
+                    && (gap == 0
+                        || (!overlaps_sorted(cards_own, title_from, title_to)
+                            && !overlaps_other_batch(&spans, g_end, s.at, batch_id)));
+                if can_merge {
+                    if gap > 0 {
+                        g.chunks.push(ChunkSource::Gap { title_from, len: gap as usize });
+                    }
+                    g.chunks.push(ChunkSource::Data { off: s.off, len: s.len });
+                    g.len += gap + s.len as u64;
+                    g.seq = g.seq.max(s.seq);
+                    continue;
+                }
+                ops.push(PlannedOp::Group(open.take().unwrap()));
+            }
+            open = Some(CoalescedGroup {
+                at: s.at,
+                len: s.len as u64,
+                seq: s.seq,
+                chunks: vec![ChunkSource::Data { off: s.off, len: s.len }],
+            });
+        }
+        if let Some(g) = open.take() {
+            ops.push(PlannedOp::Group(g));
+        }
+    }
+    (ops, large_kept)
+}
+
+/// Drains queued fed-heap copies and coalesced small announcements for submission `number`.
+fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    let (mut queued, small_ops, mut small_buf, cards_own, heap_info) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         let queued = std::mem::take(&mut feed.queued);
         for q in &queued {
             feed.staging.taken(q.arena, number);
         }
-        let idle = feed.staging.trim_now();
-        let buffer = feed.heap.as_ref().map(|heap| heap.shadow.buffer.clone());
-        (queued, buffer, idle)
+        let small_ops = std::mem::take(&mut feed.small_ops);
+        let small_buf = std::mem::take(&mut feed.small_buf);
+        let heap_info = feed.heap.as_ref().map(|h| (h.start, h.shadow.buffer.clone()));
+        if small_ops.is_empty() {
+            let idle = feed.staging.trim_now();
+            drop(feed);
+            crate::staging::let_go(idle);
+            let (_, buffer) = heap_info?;
+            if queued.is_empty() {
+                return None;
+            }
+            if crate::cardzones::times() {
+                lie(&queued);
+            }
+            return Some((queued, buffer));
+        }
+        let cards_own = feed.cards_own.clone();
+        (queued, small_ops, small_buf, cards_own, heap_info)
     };
+    let Some((heap_start, buffer)) = heap_info else {
+        let idle = feed().staging.trim_now();
+        crate::staging::let_go(idle);
+        return None;
+    };
+    let large_meta: Vec<(u64, u64, u64)> = queued.iter().map(|q| (q.at, q.len, q.seq)).collect();
+    let (planned, large_kept) = plan_coalesced_ops(&large_meta, &small_ops, &cards_own, heap_start, gap_coalesce_limit());
+    let mut large_slots: Vec<Option<Queued>> = queued.drain(..).zip(large_kept).map(|(q, keep)| keep.then_some(q)).collect();
+
+    let mut out = Vec::with_capacity(planned.len());
+    let mut made: Option<Made> = None;
+    for op in planned {
+        match op {
+            PlannedOp::Large(li) => {
+                if let Some(q) = large_slots[li].take() {
+                    out.push(q);
+                }
+            }
+            PlannedOp::Group(g) => loop {
+                let mut feed = feed();
+                match feed.staging.cut_from(g.len, &mut made) {
+                    Ok(piece) => {
+                        let mut dst_off = 0usize;
+                        for chunk in &g.chunks {
+                            match *chunk {
+                                ChunkSource::Data { off, len } => {
+                                    // SAFETY: `piece.data` has `g.len` mapped upload bytes; `off..off+len` lies in `small_buf`.
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(small_buf.as_ptr().add(off), piece.data.add(dst_off), len);
+                                    }
+                                    dst_off += len;
+                                }
+                                ChunkSource::Gap { title_from, len } => {
+                                    // SAFETY: `piece.data + dst_off` has `len` mapped upload bytes.
+                                    take(title_from, unsafe { piece.data.add(dst_off) }, len);
+                                    dst_off += len;
+                                }
+                            }
+                        }
+                        feed.staging.taken(piece.arena, number);
+                        out.push(Queued {
+                            buffer: piece.buffer,
+                            offset: piece.offset,
+                            arena: piece.arena,
+                            at: g.at,
+                            len: g.len,
+                            seq: g.seq,
+                        });
+                        break;
+                    }
+                    Err(want) => {
+                        drop(feed);
+                        drop(made.take());
+                        match want.make() {
+                            Some(m) => made = Some(m),
+                            None => {
+                                no_upload_memory();
+                                owe(heap_start + g.at as usize, heap_start + (g.at + g.len) as usize, Event::Layer);
+                                break;
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+    let idle = {
+        let mut feed = feed();
+        if feed.small_buf.is_empty() {
+            small_buf.clear();
+            if small_buf.capacity() > (4 << 20) {
+                small_buf.shrink_to(1 << 20);
+            }
+            feed.small_buf = small_buf;
+        }
+        feed.staging.trim_now()
+    };
+    drop(made);
     crate::staging::let_go(idle);
-    let buffer = buffer?;
-    if queued.is_empty() {
+    if out.is_empty() {
         return None;
     }
     if crate::cardzones::times() {
-        lie(&queued);
+        lie(&out);
     }
-    Some((queued, buffer))
+    Some((out, buffer))
+}
+
+/// Drains queued fed-heap copies for submission `number` so `Host::submit`
+/// can batch them with disjoint `small_send` copies in one `copy_send` call.
+pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    drain_for_send(number)
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
@@ -2057,25 +2370,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer, idle) = {
-        let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
-        for q in &queued {
-            feed.staging.taken(q.arena, number);
-        }
-        let idle = feed.staging.trim_now();
-        let buffer = feed.heap.as_ref().map(|heap| heap.shadow.buffer.clone());
-        (queued, buffer, idle)
-    };
-    crate::staging::let_go(idle);
-    let Some(buffer) = buffer else { return };
-    if queued.is_empty() {
-        return;
-    }
-    if crate::cardzones::times() {
-        lie(&queued);
-    }
+    let Some((queued, buffer)) = drain_for_send(number) else { return };
     let copies: Vec<CopyUp> = queued
         .iter()
         .map(|q| CopyUp {
@@ -2094,5 +2389,90 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         if q.arena.is_none() {
             crate::host::retire(q.buffer);
         }
+    }
+}
+
+#[cfg(test)]
+mod coalesce_tests {
+    use super::*;
+
+    #[test]
+    fn coalesces_across_small_gaps_respecting_cards_own_and_other_batches() {
+        let heap_start = 0x1_0000usize;
+        let small_ops = [
+            SmallOp { seq: 0, at: 0, off: 0, len: 64 },
+            // 32-byte gap (64..96) -> merged!
+            SmallOp { seq: 1, at: 96, off: 64, len: 64 },
+            // 64-byte gap (160..224) overlaps cards_own -> NOT merged!
+            SmallOp { seq: 2, at: 224, off: 128, len: 64 },
+            // 32-byte gap (288..320) -> merged!
+            SmallOp { seq: 3, at: 320, off: 192, len: 64 },
+            // Completely covered by seq 5, far past the 256-byte gap threshold (384 -> 800):
+            SmallOp { seq: 4, at: 820, off: 256, len: 32 },
+            SmallOp { seq: 5, at: 800, off: 288, len: 64 },
+        ];
+        let cards_own = [(heap_start + 180, heap_start + 200)];
+        let (ops, large_kept) = plan_coalesced_ops(&[], &small_ops, &cards_own, heap_start, 256);
+        assert!(large_kept.is_empty());
+        assert_eq!(ops.len(), 3);
+        let groups: Vec<&CoalescedGroup> = ops
+            .iter()
+            .map(|o| match o {
+                PlannedOp::Group(g) => g,
+                PlannedOp::Large(_) => unreachable!(),
+            })
+            .collect();
+        assert_eq!((groups[0].at, groups[0].len), (0, 160));
+        assert_eq!(
+            groups[0].chunks,
+            vec![
+                ChunkSource::Data { off: 0, len: 64 },
+                ChunkSource::Gap { title_from: heap_start + 64, len: 32 },
+                ChunkSource::Data { off: 64, len: 64 },
+            ]
+        );
+        assert_eq!((groups[1].at, groups[1].len), (224, 160));
+        // Overwritten seq 4 dropped; only seq 5 remains.
+        assert_eq!((groups[2].at, groups[2].len), (800, 64));
+        assert_eq!(groups[2].chunks, vec![ChunkSource::Data { off: 288, len: 64 }]);
+    }
+
+    #[test]
+    fn refuses_gap_bridge_across_another_batch_and_keeps_large_order() {
+        let heap_start = 0x2_0000usize;
+        // Batch 0: small(0..32) + small(64..96) (gap 32..64).
+        // Batch 1 (partial overlap with 64..96, and also writes 40..80):
+        // gap 32..64 overlaps batch 1's 40..80 so batch 0 must NOT bridge 32..64!
+        let small_ops = [
+            SmallOp { seq: 0, at: 0, off: 0, len: 32 },
+            SmallOp { seq: 1, at: 64, off: 32, len: 32 },
+            SmallOp { seq: 2, at: 40, off: 64, len: 40 },
+        ];
+        let (ops, _) = plan_coalesced_ops(&[], &small_ops, &[], heap_start, 256);
+        assert_eq!(ops.len(), 3);
+
+        // Large write completely overwritten by small write is marked not kept.
+        let (ops2, kept) = plan_coalesced_ops(
+            &[(100, 16, 0)],
+            &[SmallOp { seq: 1, at: 96, off: 0, len: 32 }],
+            &[],
+            heap_start,
+            256,
+        );
+        assert_eq!(kept, vec![false]);
+        assert_eq!(ops2.len(), 1);
+
+        // gap_limit = 0 disables bridging across any gap.
+        let (ops_no_gap, _) = plan_coalesced_ops(
+            &[],
+            &[
+                SmallOp { seq: 0, at: 0, off: 0, len: 64 },
+                SmallOp { seq: 1, at: 96, off: 64, len: 64 },
+            ],
+            &[],
+            heap_start,
+            0,
+        );
+        assert_eq!(ops_no_gap.len(), 2);
     }
 }
